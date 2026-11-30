@@ -124,13 +124,25 @@ def get_nav_history(code: str, start: str = None, end: str = None, *, require_da
     返回标准 DataFrame[date, unit_nav, acc_nav, daily_return](升序),失败 None。
     start/end: 'YYYY-MM-DD' 可选区间过滤。"""
     from data.datahub import fund_nav_history, fund_money_history
-    kind=fund_type(code)
-    if '货币' in (kind or ''):
-        df=fund_money_history(str(code).zfill(6), use_cache=require_date is None)
+    hk_share = str(code).startswith('968') and require_date
+    kind = None if hk_share else fund_type(code)
+    if hk_share or '货币' in (kind or ''):
+        if require_date:
+            from data.sources.eastmoney import recent_hk_nav, recent_money_income
+            fetch = recent_hk_nav if hk_share else recent_money_income
+            try:
+                df = fetch(str(code).zfill(6))
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                print(f'[fund_data] {fetch.__name__}({code}): {type(exc).__name__}')
+                return None
+        else:
+            df = fund_money_history(str(code).zfill(6))
         if df is None or df.empty:
             return df
-        if start: df=df[df['date']>=pd.Timestamp(start)]
-        if end: df=df[df['date']<=pd.Timestamp(end)]
+        if start:
+            df = df[df['date'] >= pd.Timestamp(start)]
+        if end:
+            df = df[df['date'] <= pd.Timestamp(end)]
         return df
     df = fund_nav_history(str(code).zfill(6), start=start, end=end,
                           require_date=require_date, use_cache=require_date is None)
@@ -173,11 +185,16 @@ def latest_nav(code: str) -> Optional[dict]:
         return {**recent, "cache": "recent", "timing_ms": {"lookup": round(1000 * (time.monotonic() - started))}}
 
     def fetch():
-        if "货币" in (fund_type(code) or ""):
-            from data.datahub import fund_money_history
-            frame = fund_money_history(code)
+        if code.startswith('968'):
+            frame = eastmoney.recent_hk_nav(code)
         else:
-            frame = eastmoney.fund_nav(code, recent_only=True)
+            kind = fund_type(code)
+            if not kind:
+                frame = None
+            elif '货币' in kind:
+                frame = eastmoney.recent_money_income(code)
+            else:
+                frame = eastmoney.fund_nav(code, recent_only=True)
         if frame is not None and not frame.empty:
             row = frame.iloc[-1]
             return {"date": day(row["date"]), "unit_nav": number(row["unit_nav"], positive=True),

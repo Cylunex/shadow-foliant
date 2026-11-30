@@ -36,3 +36,28 @@ def test_confirmed_nav_archive_skips_network(monkeypatch):
     result = fund_data.latest_nav('000999')
     assert result['unit_nav'] == cached['unit_nav'] and result['source'] == 'test'
     assert set(result['timing_ms']) == {'archive'}
+
+
+def test_money_income_is_not_an_observed_unit_price(monkeypatch):
+    from data.sources import eastmoney
+    row = {'NAVTYPE': '1', 'FSRQ': '2026-09-01', 'DWJZ': '0.234', 'LJJZ': '1.02'}
+    monkeypatch.setattr(eastmoney.C, 'http_get_json', lambda *a, **k: {'Data': {'LSJZList': [row]}})
+    frame = eastmoney.recent_money_income('000999')
+    assert frame.iloc[0]['unit_nav'] == 1 and frame.iloc[0]['income_per_10000'] == 0.234
+    assert frame.attrs['unit_nav_kind'] == 'accounting_reference'
+    row['NAVTYPE'] = '0'
+    assert eastmoney.recent_money_income('000999').empty
+
+
+def test_hk_share_class_uses_named_fields_and_currency(monkeypatch):
+    from data.sources import eastmoney
+    member = {'FCODE': '968999', 'CURRENCY': '人民币', 'HKFCODE': '12345'}
+    nav = {**member, 'PDATE': '2026-09-01', 'NAV': '9.23', 'ACCNAV': '', 'NAVCHGRT': '0.1'}
+    def response(url, **kwargs):
+        return {'Data': [member] if 'MethodFundList' in url else [nav]}
+    monkeypatch.setattr(eastmoney.C, 'http_get_json', response)
+    frame = eastmoney.recent_hk_nav('968999')
+    assert frame.iloc[0]['unit_nav'] == 9.23
+    assert frame.attrs['actions_status'] == 'unknown'
+    nav['FCODE'] = '968000'
+    assert eastmoney.recent_hk_nav('968999').empty

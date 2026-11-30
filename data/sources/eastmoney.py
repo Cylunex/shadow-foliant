@@ -159,6 +159,67 @@ def convertible_bonds() -> List[dict]:
 _LSJZ_URL = "https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex={page}&pageSize={ps}"
 
 
+def recent_money_income(code):
+    """LSJZ money-fund rows quote income per 10,000 units, including weekends."""
+    from fund.fund_contracts import now
+    data = C.http_get_json(_LSJZ_URL.format(code=code, page=1, ps=20),
+                           headers={'Referer': f'https://fundf10.eastmoney.com/jjjz_{code}.html'})
+    rows = (data.get('Data') or {}).get('LSJZList') or []
+    if not rows or any(str(row.get('NAVTYPE')) != '1' for row in rows):
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows).rename(columns={'FSRQ': 'date', 'DWJZ': 'income_per_10000', 'LJJZ': 'yield_7d'})
+    frame = frame[['date', 'income_per_10000', 'yield_7d']].copy()
+    frame['date'] = pd.to_datetime(frame['date'], errors='coerce')
+    for col in ('income_per_10000', 'yield_7d'):
+        frame[col] = pd.to_numeric(frame[col], errors='coerce')
+    frame = frame.dropna(subset=['date', 'income_per_10000']).sort_values('date').reset_index(drop=True)
+    if frame['date'].duplicated().any():
+        return pd.DataFrame()
+    frame['unit_nav'] = 1.
+    frame['daily_return'] = frame['income_per_10000'] / 100
+    frame.attrs.update(source='eastmoney_lsjz_money', upstream='eastmoney', recent_only=True,
+                       retrieved_at=now(), unit_nav_kind='accounting_reference', actions_status='ready',
+                       quality={'status': 'ready', 'reasons': []})
+    return frame
+
+
+def recent_hk_nav(code):
+    """Resolve the exact RMB share class before reading its dated HKFDApi NAVs."""
+    from urllib.parse import urlencode
+    from fund.fund_contracts import now
+    def fetch(params):
+        url = 'https://overseas.1234567.com.cn/overseasapi/OpenApiHander.ashx'
+        return C.http_get_json(url + '?' + urlencode({'api': 'HKFDApi', **params}),
+                               headers={'Referer': 'https://overseas.1234567.com.cn/FundList'})['Data']
+
+    day = now()[:10]
+    directory = fetch(dict(m='MethodFundList', action=1, pageindex=0, pagesize=5000, dy=1,
+                           date1=day, date2=day, sortfield='Y', sorttype=-1, isbuy=0))
+    ids = {row['HKFCODE'] for row in directory if str(row.get('FCODE')) == code and
+           row.get('CURRENCY') == '人民币' and row.get('HKFCODE')}
+    if len(ids) != 1:
+        return pd.DataFrame()
+    identity = ids.pop()
+    rows = fetch(dict(m='MethodJZ', action=2, hkfcode=identity, pageindex=0, pagesize=40, date1='', date2=''))
+    if not rows or any(str(row.get('FCODE')) != code or row.get('HKFCODE') != identity or
+                       row.get('CURRENCY') not in ('人民币', '元') for row in rows):
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows).rename(columns={'PDATE':'date', 'NAV':'unit_nav', 'ACCNAV':'acc_nav',
+                                                'NAVCHGRT':'daily_return'})
+    frame = frame[['date', 'unit_nav', 'acc_nav', 'daily_return']].copy()
+    frame['date'] = pd.to_datetime(frame['date'], errors='coerce')
+    for col in ('unit_nav', 'acc_nav', 'daily_return'):
+        frame[col] = pd.to_numeric(frame[col], errors='coerce')
+    frame = frame.dropna(subset=['date', 'unit_nav']).sort_values('date').reset_index(drop=True)
+    if frame['date'].duplicated().any() or (frame['unit_nav'] <= 0).any():
+        return pd.DataFrame()
+    frame.attrs.update(source='eastmoney_hk_nav', upstream='eastmoney', recent_only=True,
+                       retrieved_at=now(), actions_status='unknown', unit_nav_kind='confirmed',
+                       actions={'reasons': ['hk_corporate_actions_unverified']},
+                       quality={'status':'ready', 'reasons':[]})
+    return frame
+
+
 def fund_nav(code: str, checkpoint=None, *, recent_only: bool = False) -> pd.DataFrame:
     """东财 f10/lsjz JSON 翻页拉全部历史净值(纯 HTTP,无 JS exec)。
     返回标准列 DataFrame[date, unit_nav, acc_nav, daily_return] 升序;空/异常 → 空 DF。
