@@ -145,24 +145,70 @@ def get_nav_history(code: str, start: str = None, end: str = None, *, require_da
 
 
 def latest_nav(code: str) -> Optional[dict]:
-    """最新一条确认净值。返回 {date, unit_nav, acc_nav, daily_return} 或 None。
-    akshare 净值历史失败时,回退 fundgz 的 dwjz(上一交易日确认净值)。"""
-    df = get_nav_history(code)
-    if df is None or df.empty:
-        est = get_realtime_estimate(code)  # 兜底:fundgz dwjz
-        if est and est.get('dwjz'):
-            return {'date': est.get('jzrq'), 'unit_nav': est['dwjz'],
-                    'acc_nav':None, 'daily_return':None,'source':est.get('source'),'upstream':'eastmoney'}
-        return None
-    row = df.iloc[-1]
-    return {
-        'date': row['date'].strftime('%Y-%m-%d'),
-        'quality':df.attrs.get('quality'), 'actions_status':df.attrs.get('actions_status'),
-        'unit_nav_kind':df.attrs.get('unit_nav_kind'), 'source':df.attrs.get('source'),
-        'unit_nav': float(row['unit_nav']) if pd.notna(row['unit_nav']) else None,
-        'acc_nav': float(row['acc_nav']) if pd.notna(row.get('acc_nav')) else None,
-        'daily_return': float(row['daily_return']) if pd.notna(row.get('daily_return')) else None,
-    }
+    """Return a confirmed date/value without loading historical distributions."""
+    import time
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from data.akshare_safe import call
+    from data.sources import eastmoney
+    from fund.fund_contracts import code6, day, number
+    import fund_db
+
+    code = code6(code)
+    started = time.monotonic()
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    cutoff = now.date() if now.hour >= 18 else now.date() - timedelta(days=1)
+    try:
+        cached = fund_db.cached_confirmed_nav(code, now.date().isoformat(), cutoff.isoformat())
+    except Exception:
+        cached = None
+    lookup = time.monotonic()
+    if cached and cached["quality"]["status"] == "ready":
+        return {**cached, "timing_ms": {"archive": round(1000 * (lookup - started))}}
+
+    from data.datahub import _cache_get, _cache_put
+    cache_key = f"fund_confirmed:{code}-{cutoff.isoformat()}"
+    recent = _cache_get(cache_key, 300)
+    if recent and (not cached or recent["date"] >= cached["date"]):
+        return {**recent, "cache": "recent", "timing_ms": {"lookup": round(1000 * (time.monotonic() - started))}}
+
+    def fetch():
+        if "货币" in (fund_type(code) or ""):
+            from data.datahub import fund_money_history
+            frame = fund_money_history(code)
+        else:
+            frame = eastmoney.fund_nav(code, recent_only=True)
+        if frame is not None and not frame.empty:
+            row = frame.iloc[-1]
+            return {"date": day(row["date"]), "unit_nav": number(row["unit_nav"], positive=True),
+                    "acc_nav": _to_float(row.get("acc_nav")) if pd.notna(row.get("acc_nav")) else None,
+                    "daily_return": _to_float(row.get("daily_return")) if pd.notna(row.get("daily_return")) else None,
+                    "unit_nav_kind": frame.attrs.get("unit_nav_kind"), "source": frame.attrs.get("source"),
+                    "actions_status": frame.attrs.get("actions_status"), "quality": frame.attrs.get("quality")}
+        estimate = _fetch_fundgz(code)
+        if estimate and estimate.get("code") == code and estimate.get("jzrq") and estimate.get("dwjz"):
+            return {"date": day(estimate["jzrq"]), "unit_nav": number(estimate["dwjz"], positive=True),
+                    "acc_nav": None, "daily_return": None, "source": "fundgz",
+                    "quality": {"status": "partial", "reasons": ["previous_confirmed_nav"]}}
+
+    reason = "latest_source_unavailable"
+    try:
+        fetched = call(fetch, timeout=8)
+        if fetched and fetched["date"] <= now.date().isoformat() and (not cached or fetched["date"] >= cached["date"]):
+            _cache_put(cache_key, fetched, 300)
+            return {**fetched, "cache": "upstream", "timing_ms": {
+                "archive": round(1000 * (lookup - started)), "upstream": round(1000 * (time.monotonic() - lookup))}}
+    except TimeoutError:
+        reason = "latest_source_timeout"
+    except (ValueError, TypeError, OSError):
+        pass
+    if cached:
+        return {**cached, "quality": {"status": "partial", "reasons": [reason]},
+                "timing_ms": {"archive": round(1000 * (lookup - started)),
+                              "upstream": round(1000 * (time.monotonic() - lookup))}}
+    if reason == "latest_source_timeout":
+        raise TimeoutError("latest confirmed NAV source timed out after 8s")
+    return None
 
 
 def get_peer_rank_percentile(code: str) -> Optional[dict]:
@@ -513,6 +559,9 @@ def get_corporate_actions(code: str, force=False) -> dict:
             throttle('akshare')
             df = call(ak.fund_open_fund_info_em, timeout=12, symbol=code, indicator=indicator)
             if df is None: raise ValueError('empty response')
+            per_ten = kind == 'dividend' and '每10份分红' in df
+            if per_ten:
+                value_col = '每10份分红'
             if not df.empty and not {date_col, value_col}.issubset(df): raise ValueError('schema changed')
             for row in df.to_dict('records'):
                 raw = str(row[value_col])
@@ -521,9 +570,10 @@ def get_corporate_actions(code: str, force=False) -> dict:
                     if len(parts) != 2: raise ValueError('invalid split ratio')
                     value = float(parts[1]) / float(parts[0])
                 else:
+                    raw = re.sub(r'^每(?:10)?份', '', raw.strip())
                     parts = re.findall(r'[0-9]+(?:\.[0-9]+)?', raw)
                     if len(parts) != 1: raise ValueError('invalid dividend')
-                    value = float(parts[0])
+                    value = float(parts[0]) / (10 if per_ten else 1)
                 from fund.fund_contracts import day, number
                 number(value,positive=(kind=='split'))
                 events.append({'date':day(row[date_col]), 'kind': kind, 'value': value,

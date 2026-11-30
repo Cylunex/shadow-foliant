@@ -2896,7 +2896,7 @@ class ResearchStore:
 
     def update_selection_candidate_outcomes(
             self, *, horizons: Sequence[int] = (1, 3, 5, 10, 20),
-            limit: int = 10000) -> dict:
+            limit: int = 10000, repaired_day: str = None) -> dict:
         """Mature incomplete nomination outcomes with next-open entry semantics.
 
         Fully matured nominations are excluded before applying ``limit``. This keeps
@@ -2910,12 +2910,25 @@ class ResearchStore:
         pending = 0
         try:
             cur = conn.cursor()
+            if self._is_postgres:
+                cur.execute("SELECT pg_advisory_xact_lock(1936482719)")
             horizon_placeholders = ",".join("?" for _ in wanted)
+            cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
+            calendar = [str(row[0]) for row in cur.fetchall()]
+            from bisect import bisect_right
+            repair_filter = ""
+            repair_params = ()
+            if repaired_day:
+                previous = [day for day in calendar if day < repaired_day][-max(wanted):]
+                if not previous or repaired_day not in calendar:
+                    return {"updated": 0, "pending": 0, "horizons": wanted, "nomination_count": 0}
+                repair_filter = "AND r.data_as_of>=? AND r.data_as_of<?"
+                repair_params = (previous[0], repaired_day)
             cur.execute(
                 f"""SELECT n.nomination_id,n.symbol,r.data_as_of
                     FROM selection_candidate_nominations n
                     JOIN selection_strategy_runs r ON r.strategy_run_id=n.strategy_run_id
-                    WHERE EXISTS (
+                    WHERE 1=1 {repair_filter} AND EXISTS (
                               SELECT 1 FROM research_daily_bars b
                               WHERE b.symbol=n.symbol AND b.trade_date>r.data_as_of
                                 AND b.adjustment='qfq'
@@ -2927,7 +2940,7 @@ class ResearchStore:
                              AND o.outcome_status='matured'
                              AND o.horizon_days IN ({horizon_placeholders})) < ?
                     ORDER BY n.created_at ASC LIMIT ?""",
-                (*wanted, len(wanted), max(1, int(limit))),
+                (*repair_params, *wanted, len(wanted), max(1, int(limit))),
             )
             nominations = list(cur.fetchall())
             now = datetime.now().astimezone().isoformat()
@@ -2950,6 +2963,8 @@ class ResearchStore:
                     )
                     bar_cache[key] = list(cur.fetchall())
                 bars = bar_cache[key]
+                first = bisect_right(calendar, str(signal_date))
+                anchored = first > 0 and calendar[first - 1] == str(signal_date)
                 for horizon in wanted:
                     if horizon in matured:
                         continue
@@ -2957,6 +2972,9 @@ class ResearchStore:
                         pending += 1
                         continue
                     window = bars[:horizon]
+                    if not anchored or [str(row[0]) for row in window] != calendar[first:first + horizon]:
+                        pending += 1
+                        continue
                     entry = _plain(window[0][1])
                     exit_price = _plain(window[-1][2])
                     if not entry or not exit_price or float(entry) <= 0:

@@ -238,6 +238,14 @@ class SelectionOutcomeTest(unittest.TestCase):
                 "quality_status": "ok", "unit": "price/currency/shares",
             }
             store.upsert_daily_bars(bars)
+            store.upsert_trade_days(["2026-08-21", *bars["trade_date"], "2026-08-31"])
+            conn = store.connect()
+            conn.execute("UPDATE research_daily_bars SET trade_date='2026-08-31' WHERE trade_date='2026-08-28'")
+            conn.commit()
+            conn.close()
+            gap = store.update_selection_candidate_outcomes(horizons=(5,), repaired_day="2026-08-28")
+            self.assertEqual((gap["updated"], gap["pending"]), (0, 1))
+            store.upsert_daily_bars(bars)
             result = store.update_selection_candidate_outcomes(horizons=(1, 5))
             self.assertEqual(result["updated"], 2)
             repeated = store.update_selection_candidate_outcomes(horizons=(1, 5))

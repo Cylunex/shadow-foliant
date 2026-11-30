@@ -14,6 +14,26 @@ import pandas as pd
 
 # ── 代码归一(各家 provider 前缀口径) ───────────────────────────────────────
 
+def ranked_sectors(rows, top_n):
+    from math import isfinite
+
+    valid = []
+    for row in rows:
+        name = row.get('name')
+        if not isinstance(name, str) or name.strip() in ('', '-', '--'):
+            continue
+        try:
+            change = float(row['change_pct'])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if isfinite(change):
+            valid.append({**row, 'name': name.strip(), 'change_pct': change})
+    valid.sort(key=lambda row: row['change_pct'], reverse=True)
+    for rank, row in enumerate(valid, 1):
+        row['rank'] = rank
+    return {'top': valid[:top_n], 'bottom': valid[-top_n:], 'total': len(valid)}
+
+
 def norm_code(code: str) -> str:
     """规整 A 股代码为 6 位(去 sh/sz/bj 前缀、补零)。非数字代码原样返回。
     与 datahub._norm_code 同口径。"""

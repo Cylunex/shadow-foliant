@@ -397,6 +397,8 @@ def _nonempty(v) -> bool:
     if isinstance(v, pd.DataFrame):
         return not v.empty
     if isinstance(v, dict):
+        if {"top", "bottom", "total"} <= v.keys():
+            return bool(v["total"] and v["top"] and v["bottom"])
         if "success" in v:                       # screen() 形态:失败不缓存
             return bool(v.get("success"))
         # 结构性空:键齐值空的 dict(如全源失败时 concept_blocks 的 {'industry':[],'concept':[]}、
@@ -477,7 +479,7 @@ def _dh_cache(domain: str):
             ttl = _ttl_for(domain)
             key = _mk_key(domain, args, kwargs)
             hit = _cache_get(key, ttl)
-            if hit is not None:
+            if hit is not None and (domain != "sector_ranking" or hit.get("status") == "ok"):
                 _CACHE_HITS[domain] = _CACHE_HITS.get(domain, 0) + 1
                 return hit
             _CACHE_MISS[domain] = _CACHE_MISS.get(domain, 0) + 1
@@ -2034,12 +2036,24 @@ def sector_ranking(sector_type: str = "industry", top_n: int = 20) -> dict:
     故 thunk 用 _rank_or_none 把空结构(total=0)显式转 None → _route 正确降级到同花顺。"""
     a = _adapter()
     fn = a.get_concept_ranking if sector_type == "concept" else a.get_industry_ranking
-    def _rank_or_none(d):
-        return d if isinstance(d, dict) and d.get("total") else None
+    from datetime import datetime, timezone
+
+    def ranking(fetch, source):
+        result = fetch()
+        if result and result.get("total") and all(
+            rows and all(row.get("name") for row in rows)
+            for rows in (result.get("top"), result.get("bottom"))
+        ):
+            return {**result, "source": source, "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "quote_time": result.get("quote_time"), "status": "ok"}
+        return None
+
     return _route(f"sector_ranking_{sector_type}",
-                  [("em_push2", lambda: _rank_or_none(fn(top_n))),
-                   ("ths", lambda: _rank_or_none(a.get_sector_ranking_ths(sector_type, top_n)))],
-                  empty={"top": [], "bottom": [], "total": 0}) or {"top": [], "bottom": [], "total": 0}
+                  [("em_push2", lambda: ranking(lambda: fn(top_n), "em_push2")),
+                   ("ths", lambda: ranking(lambda: a.get_sector_ranking_ths(sector_type, top_n), "ths"))],
+                  empty={"top": [], "bottom": [], "total": 0, "source": None, "quote_time": None,
+                         "observed_at": None, "status": "unavailable"})
+
 
 
 def _sector_spot_sina() -> List[dict]:

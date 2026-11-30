@@ -372,6 +372,38 @@ def upsert_nav(code: str, nav_date, unit_nav, acc_nav=None, daily_return=None):
     conn.close()
 
 
+def cached_confirmed_nav(code, today, cutoff):
+    """Read one dated observation and its original provenance using the code index."""
+    import json
+
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT nav_date,unit_nav,acc_nav,daily_return FROM fund_nav
+                       WHERE code=? AND nav_date<=? AND unit_nav>0
+                       ORDER BY nav_date DESC LIMIT 1""", (code, today))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        day = str(row[0])[:10]
+        cur.execute("SELECT payload FROM fund_workspace WHERE kind='nav_snapshot' AND item_key=?", (code,))
+        snapshot_row = cur.fetchone()
+        snapshot = json.loads(snapshot_row[0]) if snapshot_row else {}
+        record = next((item for item in reversed(snapshot.get("records", []))
+                       if item.get("date") == day and _f(item.get("unit_nav")) == _f(row[1])), {})
+        evidence = record.get("evidence", snapshot.get("metadata", {})) if record else {}
+        cur.execute("SELECT MAX(trade_date) FROM research_trade_calendar WHERE trade_date<=?", (cutoff,))
+        expected = cur.fetchone()[0]
+        fresh = bool(expected and day >= str(expected)[:10] and evidence.get("source"))
+        return {"date": day, "unit_nav": _f(row[1]), "acc_nav": _f(row[2]), "daily_return": _f(row[3]),
+                "source": evidence.get("source") or "fund_nav_archive", "actions_status": evidence.get("actions_status"),
+                "unit_nav_kind": evidence.get("unit_nav_kind"), "cache": "database",
+                "quality": {"status": "ready" if fresh else "partial",
+                            "reasons": [] if fresh else ["latest_publication_unconfirmed"]}}
+    finally:
+        conn.close()
+
+
 def get_latest_navs(codes=None) -> Dict[str, Dict]:
     """取每只基金的最新净值(读库,不联网)。返回 {code: {'unit_nav','nav_date','daily_return'}}。
     持仓页用它免去逐只现抓 → 秒开。"""
@@ -452,13 +484,12 @@ def save_nav(code: str, nav_df):
     today = now()[:10]
     with transaction(write=True) as cur:
         records = {}
-        if metadata.get('recent_only'):
-            cur.execute("SELECT payload FROM fund_workspace WHERE kind='nav_snapshot' AND item_key=?", (code,))
-            prior = cur.fetchone()
-            if prior:
-                snapshot = json.loads(prior[0])
-                legacy = {key: snapshot.get('metadata', {}).get(key) for key in evidence_fields}
-                records = {row['date']: {'evidence': legacy, **row} for row in snapshot.get('records', [])}
+        cur.execute("SELECT payload FROM fund_workspace WHERE kind='nav_snapshot' AND item_key=?", (code,))
+        prior = cur.fetchone()
+        if prior:
+            snapshot = json.loads(prior[0])
+            legacy = {key: snapshot.get('metadata', {}).get(key) for key in evidence_fields}
+            records = {row['date']: {'evidence': legacy, **row} for row in snapshot.get('records', [])}
         for row in nav_records(nav_df):
             try:
                 when = day(row['date'])
@@ -478,7 +509,16 @@ def save_nav(code: str, nav_df):
                 if is_postgres():
                     cur.execute('ROLLBACK TO SAVEPOINT sp_nav')
             else:
-                records[when] = {**row, 'evidence': evidence}
+                old = records.get(when, {})
+                if (old.get('evidence', {}).get('actions_status') == 'ready'
+                        and evidence['actions_status'] != 'ready'
+                        and _f(old.get('unit_nav')) == _f(row.get('unit_nav'))):
+                    # A failed distribution request cannot retract dated evidence.
+                    row = {**row, **{k: old[k] for k in ('cash_dividend', 'split_ratio',
+                           'income_per_10000', 'yield_7d') if k in old}}
+                    records[when] = {**row, 'evidence': old['evidence']}
+                else:
+                    records[when] = {**row, 'evidence': evidence}
                 n += 1
             finally:
                 if is_postgres():

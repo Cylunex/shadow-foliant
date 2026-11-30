@@ -637,18 +637,24 @@ def stock_info(code: str) -> dict:
 # ── 行业 / 概念板块涨跌排名(push2 clist)──────────────────────────────────────
 def _comparison(fs: str, pz: str, top_n: int) -> dict:
     params = {"pn": "1", "pz": pz, "po": "1", "np": "1", "fltt": "2", "invt": "2", "fs": fs,
-              "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207"}
+              "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207,f124"}
     try:
         items = (_SESSION.get("https://push2.eastmoney.com/api/qt/clist/get", params=params,
                               headers={"User-Agent": _DC_UA}, timeout=15).json()
                  .get("data", {}).get("diff", []))
         if not items:
             return {"top": [], "bottom": [], "total": 0}
-        rows = [{"rank": i + 1, "name": it.get("f14", ""), "change_pct": it.get("f3", 0),
+        rows = [{"rank": i + 1, "name": it.get("f14", ""), "change_pct": it.get("f3"),
                  "code": it.get("f12", ""), "up_count": it.get("f104", 0), "down_count": it.get("f105", 0),
                  "leader": it.get("f140", ""), "leader_change": it.get("f136", 0)}
                 for i, it in enumerate(items)]
-        return {"top": rows[:top_n], "bottom": rows[-top_n:], "total": len(rows)}
+        result = C.ranked_sectors(rows, top_n)
+        timestamps = [it.get("f124") for it in items if it.get("f14") and isinstance(it.get("f124"), int)
+                      and 0 < it["f124"] <= time.time() + 60]
+        if timestamps:
+            from datetime import datetime, timezone
+            result["quote_time"] = datetime.fromtimestamp(max(timestamps), timezone.utc).isoformat()
+        return result
     except Exception as e:
         print(f"[sources.eastmoney] 板块对比请求失败({fs}): {e}")
         return {"top": [], "bottom": [], "total": 0}

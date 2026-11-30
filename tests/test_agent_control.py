@@ -370,6 +370,7 @@ class ScheduledDependencyTests(unittest.TestCase):
 
         syncer.store.completed_sync.assert_called_once_with('daily_market', '2026-09-01')
         syncer.repair_daily_market_if_missing.assert_called_once_with('2026-09-01')
+        syncer.store.update_selection_candidate_outcomes.assert_called_once_with(repaired_day='2026-09-01')
         self.assertEqual(log_run.call_args.args[:2],
                          ('research_data_sync_premarket_retry', 'success'))
 

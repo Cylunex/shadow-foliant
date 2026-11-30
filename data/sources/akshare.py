@@ -95,16 +95,15 @@ def sector_ranking(sector_type: str = "industry", top_n: int = 20) -> dict:
         return {"top": [], "bottom": [], "total": 0}
     if df is None or getattr(df, 'empty', True) or "行业" not in df.columns or "行业-涨跌幅" not in df.columns:
         return {"top": [], "bottom": [], "total": 0}
-    df = df.sort_values("行业-涨跌幅", ascending=False)
     rows = []
     for i, (_, r) in enumerate(df.iterrows()):
         rows.append({
             "rank": i + 1, "name": r.get("行业", ""),
-            "change_pct": _num(r.get("行业-涨跌幅")), "code": "",
+            "change_pct": r.get("行业-涨跌幅"), "code": "",
             "up_count": 0, "down_count": 0,
             "leader": r.get("领涨股", "") or "", "leader_change": _num(r.get("领涨股-涨跌幅")),
         })
-    return {"top": rows[:top_n], "bottom": rows[-top_n:], "total": len(rows)}
+    return C.ranked_sectors(rows, top_n)
 
 
 def sector_fund_flow(sector_type: str = "industry", top_n: int = 50) -> list:

@@ -109,25 +109,28 @@ class ModelPortfolios:
         finally:
             conn.close()
 
-    def symbols(self, limit=None, *, include_targets=True):
+    def symbols(self, limit=None, *, include_targets=True, baseline=None):
         conn = self.store.connect()
         try:
             cur = conn.cursor()
-            cur.execute("SELECT payload FROM research_model_portfolios")
+            condition = " WHERE baseline=?" if baseline else ""
+            params = (baseline,) if baseline else ()
+            cur.execute("SELECT payload FROM research_model_portfolios" + condition, params)
             books = [json.loads(r[0]) for r in cur.fetchall()]
             symbols = {s for book in books if not (book.get("paired_started_at") and len(book["marks"]) >= 120)
                        for s, p in book["positions"].items() if p["quantity"]}
             symbols.update(r["symbol"] for book in books for r in book.get("receivables", {}).values()
                            if r["state"] == "receivable")
             if include_targets:
-                cur.execute("SELECT payload FROM research_model_targets WHERE state='pending'")
+                cur.execute("SELECT payload FROM research_model_targets WHERE state='pending'"
+                            + (" AND baseline=?" if baseline else ""), params)
                 for row in cur.fetchall():
                     symbols.update(json.loads(row[0])["weights"])
             return sorted(symbols)[:limit] if limit is not None else sorted(symbols)
         finally:
             conn.close()
 
-    def advance(self, facts, *, now, recorded_at=None):
+    def advance(self, facts, *, now, recorded_at=None, baseline=None):
         """One transaction advances all baselines under the same execution facts.
 
         A missed session is never filled at a later price. Unknown corporate
@@ -146,7 +149,9 @@ class ModelPortfolios:
                 cur.execute("BEGIN IMMEDIATE")
             cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
             calendar = [str(row[0]) for row in cur.fetchall()]
-            cur.execute("SELECT baseline,payload FROM research_model_portfolios ORDER BY baseline")
+            cur.execute("SELECT baseline,payload FROM research_model_portfolios"
+                        + (" WHERE baseline=?" if baseline else "") + " ORDER BY baseline",
+                        (baseline,) if baseline else ())
             for baseline, raw in cur.fetchall():
                 ledger = json.loads(raw)
                 if baseline.startswith("policyarm:") and len(ledger["marks"]) >= 120:

@@ -313,7 +313,7 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
     import fund_db
 
     init_db()
-    lower = (date.fromisoformat(before_date) - timedelta(days=7)).isoformat()
+    lower = (date.fromisoformat(before_date) - timedelta(days=35)).isoformat()
     conn = _conn()
     try:
         cur = conn.cursor()

@@ -1204,35 +1204,50 @@ def task_fund_nav_refresh(*, backfill_only=False):
             target_day = ResearchStore(ensure_schema=False).expected_market_as_of(
                 snap_date, inclusive=False,
             )
+        if not target_day:
+            detail = 'target_calendar_unavailable'
+            _log_run(job, 'partial', error=detail, started_at=started,
+                     finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
+            return {'status': 'partial', 'error': detail}
         cursor_key = 'premarket' if backfill_only else 'default'
         checkpoints = {row.get('slot', 'default'): row for row in list_saved('nav_refresh_cursor')}
         checkpoint = checkpoints.get(cursor_key, {})
         offset=int(checkpoint.get('offset',0))%len(ordered) if ordered else 0
         ordered=ordered[offset:]+ordered[:offset]
-        missing_nav = set()
-        if target_day:
-            current_navs = fund_db.get_nav_pairs(codes, upto_date=target_day)
-            missing_nav = {code for code in codes
-                           if (current_navs.get(code) or {}).get('nav_date') != target_day
-                           or not current_navs[code].get('prev_nav')
-                           or current_navs[code].get('actions_status') != 'ready'}
-        ordered.sort(key=lambda code: code not in missing_nav)
-        deadline = fund_refresh_time.monotonic() + (120 if backfill_only else 240)
-        saved = 0
-        attempted = 0
-        for code in ordered:
-            if fund_refresh_time.monotonic()>=deadline:break
+        current_navs = fund_db.get_nav_pairs(codes, upto_date=target_day)
+        missing_nav = {code for code in codes
+                       if (current_navs.get(code) or {}).get('nav_date') != target_day
+                       or not current_navs[code].get('prev_nav')
+                       or current_navs[code].get('actions_status') != 'ready'}
+        # Skip complete date/previous-NAV/action triples. Advance the cursor in
+        # the stable code order, including when the next run has different gaps.
+        pending = [code for code in ordered if code in missing_nav]
+        code_offsets = {code: index + 1 for index, code in enumerate(sorted(codes))}
+        budget = 420 if backfill_only else 600
+        deadline = fund_refresh_time.monotonic() + budget
+        saved = attempted = 0
+        gaps = {}
+        for code in pending:
+            if fund_refresh_time.monotonic() >= deadline:
+                break
             attempted += 1
             try:
-                df = (fund_data.get_nav_history(code, require_date=target_day)
-                      if code in missing_nav else fund_data.get_nav_history(code))
+                df = fund_data.get_nav_history(code, require_date=target_day)
             except Exception as exc:
                 print(f"[fund_nav] read failed: {type(exc).__name__}", flush=True)
                 df = None
-            if df is not None and not df.empty:
+            if df is None or df.empty:
+                gaps[code] = 'source_unavailable'
+            else:
                 saved += fund_db.save_nav(code, df)
+                if not df['date'].astype(str).str[:10].eq(target_day).any():
+                    gaps[code] = 'target_date_absent_at_source'
+                elif df.attrs.get('actions_status') != 'ready':
+                    gaps[code] = ','.join((df.attrs.get('actions') or {}).get('reasons', [])) or 'actions_unknown'
             save_fund_workspace('nav_refresh_cursor', cursor_key,
-                                {'slot': cursor_key, 'offset': offset + attempted})
+                                {'slot': cursor_key, 'offset': code_offsets[code]})
+        progress = (f"attempted={attempted}/{len(codes)} already_ready={len(codes) - len(pending)} "
+                    f"deferred={len(pending) - attempted} budget_s={budget}")
         from portfolio.daily_pnl import reconcile_fund_pnl
         corrected = reconcile_fund_pnl(snap_date) if codes else {}
         if backfill_only:
@@ -1242,9 +1257,12 @@ def task_fund_nav_refresh(*, backfill_only=False):
             fresh = snapshot.get('fund_fresh_count')
             complete = not codes or (total is not None and fresh == total)
             status = 'success' if complete else 'partial'
-            detail = (f"nav_rows={saved} attempted={attempted}/{len(ordered)} "
+            detail = (f"nav_rows={saved} {progress} "
                       f"target={target_day} fresh={fresh}/{total} "
                       f"corrected_dates={','.join(corrected) or 'none'}")
+            save_fund_workspace('nav_backfill_diagnostics', target_day, {
+                'target': target_day, 'observed_at': started, 'source_gaps': gaps,
+                'deferred_codes': pending[attempted:], 'fresh': fresh, 'total': total})
             _log_run(job, status, error=detail, started_at=started,
                      finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
             return {'status': status, 'error': detail}
@@ -1272,7 +1290,7 @@ def task_fund_nav_refresh(*, backfill_only=False):
         upsert_fund_pnl(snap_date, **fund_result, basis=basis)
         status = ('success' if fund_result['fund_fresh_count'] == fund_result['fund_total_count']
                   else 'partial')
-        detail = (f'funds={len(codes)} nav_rows={saved} snap={snap} '
+        detail = (f'funds={len(codes)} nav_rows={saved} {progress} snap={snap} '
                   f'fund_pnl={fund_result["fund_daily_pnl"]:.0f} '
                   f'fresh={fund_result["fund_fresh_count"]}/{fund_result["fund_total_count"]}')
         _log_run(job, status, error=detail, started_at=started,
@@ -3977,6 +3995,7 @@ def task_research_data_sync_retry():
     master_repair = syncer.repair_master_if_missing(today)
     master_unready = master_repair.get('input_quality', {}).get('ready') is False
     if syncer.store.completed_sync('daily_market', today):
+        syncer.store.update_selection_candidate_outcomes(repaired_day=today)
         from jobs.decision_loop_jobs import refresh_quality
         refresh_quality(syncer.store)
         _log_run(job, 'error' if master_unready else (
@@ -3987,6 +4006,7 @@ def task_research_data_sync_retry():
         return
     try:
         result = syncer.repair_daily_market_if_missing(today)
+        outcome = syncer.store.update_selection_candidate_outcomes(repaired_day=today)
     except ResearchSourceUnavailable as exc:
         detail = _research_unavailable_detail(
             today, exc, next_retry='next_trading_day_08:35'
@@ -4007,7 +4027,7 @@ def task_research_data_sync_retry():
     _log_run(
         job, 'error' if master_unready else 'success',
         error=('partial: security_master_unavailable; ' if master_unready else '')
-              + _research_repair_detail(today, result),
+              + _research_repair_detail(today, result) + f" outcomes={outcome.get('updated', 0)}",
         started_at=started, finished_at=datetime.now().isoformat(),
     )
     from jobs.decision_loop_jobs import refresh_quality
@@ -4027,6 +4047,7 @@ def task_research_data_sync_premarket_retry():
     try:
         _, _, trade_date = _preopen_research_context(syncer)
         if syncer.store.completed_sync('daily_market', trade_date):
+            syncer.store.update_selection_candidate_outcomes(repaired_day=trade_date)
             from jobs.decision_loop_jobs import refresh_quality
             refresh_quality(syncer.store)
             _log_run(
@@ -4036,6 +4057,7 @@ def task_research_data_sync_premarket_retry():
             return
         stage = 'lightweight_repair'
         result = syncer.repair_daily_market_if_missing(trade_date)
+        outcome = syncer.store.update_selection_candidate_outcomes(repaired_day=trade_date)
     except ResearchSourceUnavailable as exc:
         detail = _research_unavailable_detail(
             getattr(exc, 'result', {}).get('trade_date') or locals().get('trade_date', 'unknown'),
@@ -4054,7 +4076,7 @@ def task_research_data_sync_premarket_retry():
         ) from exc
     _log_run(
         job, 'success',
-        error=_research_repair_detail(trade_date, result),
+        error=_research_repair_detail(trade_date, result) + f" outcomes={outcome.get('updated', 0)}",
         started_at=started, finished_at=datetime.now().isoformat(),
     )
     from jobs.decision_loop_jobs import refresh_quality

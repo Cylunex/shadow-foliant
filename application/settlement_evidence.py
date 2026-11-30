@@ -69,15 +69,19 @@ class SettlementEvidence:
         finally:
             conn.close()
 
-    def pending_sessions(self, through_day):
+    def pending_sessions(self, through_day, *, baseline=None):
         """Resolve the required original session from each frozen forward intent."""
         conn = self.repo.store.connect()
         try:
             cur = conn.cursor()
             cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
             calendar = [str(row[0]) for row in cur.fetchall()]
-            cur.execute("SELECT symbol,payload FROM research_model_orders WHERE state='pending' "
-                        "UNION ALL SELECT NULL,payload FROM research_model_targets WHERE state='pending'")
+            if baseline:
+                cur.execute("SELECT NULL,payload FROM research_model_targets WHERE state='pending' AND baseline=?",
+                            (baseline,))
+            else:
+                cur.execute("SELECT symbol,payload FROM research_model_orders WHERE state='pending' "
+                            "UNION ALL SELECT NULL,payload FROM research_model_targets WHERE state='pending'")
             sessions = defaultdict(set)
             unresolved = 0
             for symbol, raw in cur.fetchall():
@@ -105,13 +109,15 @@ class SettlementEvidence:
             "arms": {"hold": deepcopy(initial), "incumbent": deepcopy(initial), "proposed": deepcopy(initial)},
             "policies": {"incumbent": old_policy, "proposed": new_policy}, "status": "registered"})
 
-    def _recovery_days(self, through_day):
+    def _recovery_days(self, through_day, selected_book=None):
         conn = self.repo.store.connect()
         try:
             cur = conn.cursor()
             cur.execute("SELECT trade_date FROM research_trade_calendar WHERE trade_date<=? ORDER BY trade_date", (through_day,))
             calendar = [str(row[0]) for row in cur.fetchall()]
-            cur.execute("SELECT baseline,payload FROM research_model_targets WHERE state='pending'")
+            params = (selected_book,) if selected_book else ()
+            cur.execute("SELECT baseline,payload FROM research_model_targets WHERE state='pending'"
+                        + (" AND baseline=?" if selected_book else ""), params)
             earliest = {}
             for baseline, raw in cur.fetchall():
                 target = json.loads(raw)
@@ -121,8 +127,9 @@ class SettlementEvidence:
                 if execution:
                     day = market_time(execution).date().isoformat()
                     earliest[baseline] = min(earliest.get(baseline, through_day), day)
-            cur.execute("SELECT baseline,payload FROM research_model_portfolios")
-            candidates = set()
+            cur.execute("SELECT baseline,payload FROM research_model_portfolios"
+                        + (" WHERE baseline=?" if selected_book else ""), params)
+            candidates = {}
             for baseline, raw in cur.fetchall():
                 ledger = json.loads(raw)
                 marks = ledger["marks"]
@@ -136,30 +143,34 @@ class SettlementEvidence:
                     last_day = marks[-1]["trade_date"]
                     next_day = min(next_day, next((date for date in calendar if date > last_day), through_day))
                 if next_day < through_day:
-                    candidates.add(next_day)
+                    candidates[baseline] = next_day
             return candidates
         finally:
             conn.close()
 
-    def recover(self, portfolios, *, through_day, cohorts=None, sessions=None, acquire=None):
+    def recover(self, portfolios, *, through_day, cohorts=None, sessions=None, acquire=None, baseline=None):
         """Advance each book in trading-day order with bounded historical acquisition."""
         if sessions is None:
-            sessions, _ = self.pending_sessions(through_day)
+            sessions, _ = self.pending_sessions(through_day, baseline=baseline)
         result = {}
         recorded_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
         historical = sorted(day for day in sessions if day < through_day)
         examined = set()
-        initial_days = self._recovery_days(through_day)
+        scope = {"baseline": baseline} if baseline else {}
+
+        initial = self._recovery_days(through_day, baseline)
+        formal = {day for book, day in initial.items() if book in ("top5", "source:formal")}
         for _ in range(10):
-            book_days = self._recovery_days(through_day)
-            candidates = (book_days & initial_days) - examined or book_days - examined
-            if not candidates:
+            book_days = set(self._recovery_days(through_day, baseline).values())
+            candidates = (formal & book_days - examined or
+                          set(initial.values()) & book_days - examined or book_days - examined)
+            if not candidates and not baseline:
                 candidates = set(historical) - examined
             if not candidates:
                 break
             day = min(candidates)
             examined.add(day)
-            held = set(portfolios.symbols(include_targets=False))
+            held = set(portfolios.symbols(include_targets=False, **scope))
             session_symbols = sessions.get(day, set())
             symbols = session_symbols | held
             facts = self.facts(symbols, day)
@@ -171,7 +182,7 @@ class SettlementEvidence:
                            and not dated_price(facts[(s, day)], day, "previous_close"))}
                 facts.update(acquire(day, wanted))
             if facts or day in book_days:
-                result[day] = portfolios.advance(facts, now=day + "T16:30:00+08:00", recorded_at=recorded_at)
+                result[day] = portfolios.advance(facts, now=day + "T16:30:00+08:00", recorded_at=recorded_at, **scope)
                 if cohorts is not None:
                     result[day]["cohorts_settled"] = cohorts.settle_models(facts, now=day + "T16:30:00+08:00")
         return result
