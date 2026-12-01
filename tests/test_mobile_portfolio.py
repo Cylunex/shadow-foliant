@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -49,6 +50,7 @@ class MobilePortfolioTest(TestCase):
         headers = self.header()
         identity = self.client.get(PREFIX+"/me", headers=headers).json()
         self.assertEqual(identity["ledger"], "primary")
+        self.assertIn("fund-history", identity["mobile_views"])
         self.assertEqual(identity["source_scope"], MobileConfig(**self.config).source_scope)
         other = MobileConfig(**dict(self.config, owner_subject="owner-b"))
         self.assertNotEqual(identity["source_scope"], other.source_scope)
@@ -59,6 +61,7 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(response.json()["valuation"]["snap_date"], "2026-11-13")
         self.assertNotIn("note", response.json()["holdings"][0])
+        self.assertEqual(identity["mobile_views"], response.json()["mobile_views"])
         self.assertEqual(self.client.get(PREFIX+"/trades", headers=headers).json()["records"][0]["id"], 19)
         row = self.client.get(PREFIX+"/trades/19", headers=headers).json()
         self.assertEqual(row["name"], "示例")
@@ -70,7 +73,7 @@ class MobilePortfolioTest(TestCase):
             self.assertIsNone(self.client.get(PREFIX+"/portfolio", headers=headers).json()["valuation"])
 
     def test_all_private_reads_enforce_owner_client_type_scope_and_audience(self):
-        for path in ["/me", "/portfolio", "/trades", "/trades/19"]:
+        for path in ["/me", "/portfolio", "/trades", "/trades/19", "/snapshots", "/funds", "/funds/000002/history", "/fund-plans", "/intraday", "/market-briefing"]:
             for headers, status in [({},401), (self.header(sub="owner-b"),403), (self.header(client_id="other"),403),
                                     (self.header(scope="openid"),403), (self.header(typ="JWT"),401),
                                     (self.header(exp=1),401), (self.header(aud="https://other.example.com"),401),
@@ -80,3 +83,114 @@ class MobilePortfolioTest(TestCase):
         self.ledger.trade.assert_not_called()
         self.ledger.summary.assert_not_called()
         self.assertIn(self.client.post(PREFIX+"/trades", headers=self.header()).status_code, (403,405))
+
+    def test_mobile_snapshots_and_observations_keep_dates_and_quality(self):
+        headers = self.header()
+        with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[
+            {"snap_date": "2026-11-13", "total_mv": 90, "pnl_pct": None, "holdings_json": "private"}]) as history:
+            response = self.client.get(PREFIX + "/snapshots", headers=headers)
+        history.assert_called_once_with(limit=365, prepare=False)
+        self.assertEqual(response.headers["X-Foliant-Source"], MobileConfig(**self.config).source_scope)
+        self.assertEqual(response.json()["records"][0]["total_mv"], 90)
+        self.assertNotIn("holdings_json", response.json()["records"][0])
+        self.ledger.intraday_decision.return_value = {"data": None, "status": "missing"}
+        self.assertEqual(self.client.get(PREFIX + "/intraday", headers=headers).json()["status"], "missing")
+        self.ledger.intraday_decision.return_value = {"status": "degraded", "data": {
+            "trade_date": "2026-11-13", "holdings": [{"symbol": "000001", "action_cn": "数据不足",
+            "price_actionable": False, "requested_action": "sell", "internal": "private"}]}}
+        result = self.client.get(PREFIX + "/intraday", headers=headers).json()
+        self.assertEqual(result["status"], "degraded")
+        self.assertIs(result["holdings"][0]["price_actionable"], False)
+        self.assertNotIn("requested_action", result["holdings"][0])
+
+    def test_fund_pages_preserve_unknown_valuation_and_exclude_account_metadata(self):
+        headers = self.header()
+        with patch("fund_db.init_db", side_effect=AssertionError("read attempted schema setup")), patch("fund.fund_service.holdings_snapshot", return_value={
+            "as_of": "2026-11-13", "total_mv": 0, "valuation_count": 0, "total_count": 1, "fresh_count": 0,
+            "holdings": [{"code": "000002", "shares": 10, "state": "partial", "note": "private"}]}):
+            result = self.client.get(PREFIX + "/funds", headers=headers).json()
+        self.assertIsNone(result["total_mv"])
+        self.assertIsNone(result["confirmed_daily_pnl"])
+        self.assertIsNone(result["holdings"][0]["nav"])
+        self.assertNotIn("note", result["holdings"][0])
+        with patch("fund_db.init_db", side_effect=AssertionError("read attempted schema setup")), patch("fund_db.get_plans", return_value=[
+            {"id": 2, "code": "000002", "enabled": 0, "amount": 100, "account": "private"}]), patch(
+                "fund.fund_service.pending_plans", return_value=[{"plan_id": 2, "status": "partial", "rule": {}}]):
+            result = self.client.get(PREFIX + "/fund-plans", headers=headers).json()
+        self.assertEqual(result["plans"][0]["enabled"], 0)
+        self.assertEqual(result["pending"][0]["status"], "partial")
+        self.assertNotIn("rule", result["pending"][0])
+        self.assertNotIn("account", result["plans"][0])
+
+    def test_native_fund_reads_follow_persisted_ledger_and_pending_occurrences(self):
+        import fund_db
+        from fund.fund_contracts import now
+
+        db_file = str(Path(self.temporary.name) / "fund.db")
+        headers = self.header()
+        today = now()[:10]
+        with patch.object(fund_db, "_conn", side_effect=lambda: sqlite3.connect(db_file)), patch.object(fund_db, "is_postgres", return_value=False):
+            fund_db.init_db()
+            with sqlite3.connect(db_file) as db:
+                db.execute("INSERT INTO fund_holdings(code,name,shares,cost_nav) VALUES(?,?,?,?)",
+                           ("000002", "示例基金", 50, 1.2))
+                db.execute("INSERT INTO fund_nav(code,nav_date,unit_nav) VALUES(?,?,?)", ("000002", today, 1.3))
+                db.execute("INSERT INTO fund_dca_plans(id,code,name,amount,day_of,period,enabled) VALUES(1,?,?,?,?,?,1)",
+                           ("000002", "示例基金", 25, 5, "monthly"))
+                db.execute("INSERT INTO fund_transactions(code,txn_type,amount,trade_date,note) VALUES(?,?,?,?,?)",
+                           ("000002", "申购", 60, today, "private"))
+                from fund.fund_ledger import _save
+                _save(db.cursor(), "occurrence", "sample", {"occurrence_id": "sample", "plan_id": 1,
+                      "code": "000002", "execution_date": today, "amount": 25, "status": "pending"})
+            self.assertEqual(self.client.get(PREFIX + "/funds", headers=self.header(sub="other")).status_code, 403)
+            funds = self.client.get(PREFIX + "/funds", headers=headers)
+            self.assertEqual(funds.status_code, 200, funds.text)
+            result = funds.json()
+            self.assertEqual(result["total_mv"], 65)
+            self.assertEqual(result["holdings"][0]["cost"], 60)
+            self.assertEqual(result["holdings"][0]["nav_date"], today)
+            self.assertIsNone(result["holdings"][0]["today_pnl"])
+            plans = self.client.get(PREFIX + "/fund-plans", headers=headers).json()
+            self.assertEqual(plans["plans"][0]["amount"], 25)
+            self.assertEqual(plans["pending"][0]["plan_id"], plans["plans"][0]["id"])
+
+            history = self.client.get(PREFIX + "/funds/000002/history", headers=headers).json()
+            self.assertEqual(history["code"], "000002")
+            self.assertEqual(history["navs"][0], {"nav_date": today, "unit_nav": 1.3, "acc_nav": None})
+            self.assertEqual(history["transactions"][0]["history_status"], "legacy_unverified")
+            self.assertEqual(history["transactions"][0]["amount"], 60)
+            self.assertNotIn("note", history["transactions"][0])
+            self.assertEqual(self.client.get(PREFIX + "/funds/000003/history", headers=headers).status_code, 404)
+
+    def test_mobile_market_briefing_returns_the_projected_result_with_ledger_source(self):
+        with patch("webui.mobile_market_briefing.read_market_briefing", return_value={"saved_at": None, "indices": []}):
+            result = self.client.get(PREFIX + "/market-briefing", headers=self.header())
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["indices"], [])
+        self.assertEqual(result.headers["X-Foliant-Source"], MobileConfig(**self.config).source_scope)
+
+    def test_mobile_stock_history_reads_uninitialized_and_legacy_storage_without_ddl(self):
+        from portfolio import portfolio_snapshot
+        path = str(Path(self.temporary.name) / "snapshots.db")
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE unrelated(id INTEGER)")
+        with patch.object(portfolio_snapshot, "_conn", side_effect=lambda: sqlite3.connect("file:" + path + "?mode=ro", uri=True)), patch.object(portfolio_snapshot, "is_postgres", return_value=False):
+            self.assertEqual(self.client.get(PREFIX + "/snapshots", headers=self.header()).json()["records"], [])
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE stock_portfolio_snapshots(snap_date DATE, total_mv REAL, total_cost REAL, pnl_pct REAL, n_stocks INTEGER)")
+                db.execute("INSERT INTO stock_portfolio_snapshots VALUES('2026-10-01', 120, 100, 0.2, 1)")
+            row = self.client.get(PREFIX + "/snapshots", headers=self.header()).json()["records"][0]
+            self.assertEqual(row["snap_date"], "2026-10-01")
+            self.assertIsNone(row["daily_mv_change"])
+
+    def test_missing_fund_schema_returns_retryable_status_without_creating_tables(self):
+        import fund_db
+        path = str(Path(self.temporary.name) / "old.db")
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE unrelated(id INTEGER)")
+        with patch.object(fund_db, "_conn", side_effect=lambda: sqlite3.connect("file:" + path + "?mode=ro", uri=True)):
+            for url in ("/funds", "/fund-plans", "/funds/000001/history"):
+                response = self.client.get(PREFIX + url, headers=self.header())
+                self.assertEqual(response.status_code, 503, response.text)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [("unrelated",)])

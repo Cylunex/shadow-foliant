@@ -404,6 +404,20 @@ def cached_confirmed_nav(code, today, cutoff):
         conn.close()
 
 
+def recorded_nav_history(code: str, *, limit: int = 90) -> List[Dict]:
+    """Read the latest stored net asset values without contacting a quote provider."""
+    if not 1 <= limit <= 365:
+        raise ValueError("invalid NAV history limit")
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT nav_date, unit_nav, acc_nav FROM fund_nav
+                       WHERE code=? ORDER BY nav_date DESC LIMIT ?""", (code, limit))
+        return [{"nav_date": str(row[0])[:10], "unit_nav": row[1], "acc_nav": row[2]} for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
 def get_latest_navs(codes=None) -> Dict[str, Dict]:
     """取每只基金的最新净值(读库,不联网)。返回 {code: {'unit_nav','nav_date','daily_return'}}。
     持仓页用它免去逐只现抓 → 秒开。"""
