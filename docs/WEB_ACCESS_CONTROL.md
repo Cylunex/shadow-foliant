@@ -25,3 +25,21 @@ never authorize detailed readiness or machine data.
 The first integration phase does not claim multi-tenancy. Existing global financial and operational
 records stay administrator-only until each resource has an ownership model and server-side
 resource-level authorization.
+
+## Android 个人账本
+
+手机使用系统浏览器 PKCE，回调登记为 `com.shadow.app:/foliant/oauth2redirect`。在身份中心为 public client 登记 Foliant 受众及 `portfolio.read`。服务从 `FOLIANT_MOBILE_CONFIG_FILE` 指向的私有 JSON 读取以下配置。当前服务只有一个个人主账本，每次移动读取均重新核对绑定的发行方和本人 subject。生产绑定按实际受信身份登记。
+
+```json
+{
+  "issuer": "https://id.example.com",
+  "jwks_uri": "https://id.example.com/keys",
+  "resource": "https://stock.example.com",
+  "client_id": "shadow-app-foliant",
+  "owner_subject": "REPLACE_OWNER_SUBJECT"
+}
+```
+
+公开的 `GET /api/mobile/v1/config` 提供授权参数；同前缀的 `me`、`portfolio`、`trades`、`trades/{id}` 使用资源访问令牌。成交列表接受上一页返回的 cursor。组合中成本来自当前持仓，市值来自带估值日期的最近快照。无快照时 valuation 为 null。
+
+`/me` 返回 `source_scope`，授权后的读取响应通过 `X-Foliant-Source` 返回同一标识，并带有 `Cache-Control: no-store`。App 读取时核对响应来源。App 发送成交卡时同时携带稳定成交编号和此摘要。为 Losna 提供 `trades.get` 的 Foliant 进程须读取同一份本人账本配置。缺少绑定时，带来源的卡片无法通过核对。旧客户端的纯数字历史引用保留原有访问条件。

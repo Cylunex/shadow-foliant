@@ -141,6 +141,10 @@ async def _authorize_requests(request: Request, call_next):
         denied.headers["X-Request-ID"] = getattr(request.state, "request_id", "")
         return denied
     response = await call_next(request)
+    identity = getattr(request.state, "mobile_identity", None)
+    if identity:
+        response.headers["X-Foliant-Source"] = identity["source_scope"]
+        response.headers["Cache-Control"] = "no-store"
     audit_request(request, response)
     response.headers["X-Request-ID"] = getattr(request.state, "request_id", "")
     return response
@@ -1498,6 +1502,9 @@ from webui.fund_routes import router as fund_v2_router
 # Keep concrete APIRoutes in the table inspected by the default-deny middleware.
 # FastAPI's lazy included routers otherwise hide these paths from that inspection.
 app.router.routes.extend(fund_v2_router.routes)
+
+from webui.mobile_portfolio import router as mobile_portfolio_router
+app.router.routes.extend(mobile_portfolio_router.routes)
 
 # ⚠️ 路由顺序:静态路径(holdings/transactions/plans)必须在 `/api/fund/{code}` 之前定义,
 #    否则 `{code}` 会把 "holdings" 当成基金代码捕获(FastAPI 按定义顺序匹配)。

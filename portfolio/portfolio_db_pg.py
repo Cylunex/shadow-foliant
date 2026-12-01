@@ -854,7 +854,7 @@ class PortfolioDBPG:
             raise ValueError('trade_no_position')
 
     def get_trades(self, code: Optional[str] = None, limit: int = 200, *, trade_id: Optional[int] = None,
-                   before: Optional[Tuple[datetime, int]] = None) -> List[Dict]:
+                   before: Optional[Tuple[datetime, int]] = None, query: str = "") -> List[Dict]:
         """查询成交记录(真实买卖,trade_type in 买入/卖出),按时间倒序。"""
         conn = get_conn()
         cur = conn.cursor()
@@ -870,6 +870,9 @@ class PortfolioDBPG:
             if code:
                 where.append("stock_code=%s")
                 params.append(code)
+            if query:
+                where.append("strpos(lower(concat_ws(' ', stock_code, stock_name, trade_type)), lower(%s)) > 0")
+                params.append(query)
             if trade_id is not None:
                 where.append("id=%s")
                 params.append(trade_id)

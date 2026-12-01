@@ -27,6 +27,7 @@ class Access(str, Enum):
     READY = "ready"
     USER = "user"
     ADMIN = "admin"
+    MOBILE = "mobile"
     MACHINE = "machine"
 
 
@@ -38,6 +39,9 @@ def _add(target: dict[tuple[str, str], Access], access: Access, method: str, *pa
 ROUTE_POLICIES: dict[tuple[str, str], Access] = {}
 
 _add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/healthz", "/api/health", "/auth/login", "/auth/callback")
+_add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/api/mobile/v1/config")
+_add(ROUTE_POLICIES, Access.MOBILE, "GET", "/api/mobile/v1/me", "/api/mobile/v1/portfolio",
+     "/api/mobile/v1/trades", "/api/mobile/v1/trades/{trade_id}")
 _add(ROUTE_POLICIES, Access.READY, "GET", "/readyz", "/research-readyz",
      "/data-readyz", "/selection-readyz")
 _add(ROUTE_POLICIES, Access.USER, "GET", "/api/auth/me")
@@ -435,6 +439,19 @@ async def enforce_request_access(request: Request) -> Response | None:
     request.state.request_id = _request_id(request)
 
     if access is Access.PUBLIC:
+        return None
+    if access is Access.MOBILE:
+        from fastapi import HTTPException
+        from starlette.concurrency import run_in_threadpool
+        from webui.mobile_portfolio import mobile_config, authorize
+
+        def identity():
+            return authorize(request.headers.get("authorization", ""), mobile_config())
+
+        try:
+            request.state.mobile_identity = await run_in_threadpool(identity)
+        except HTTPException as exc:
+            return _json_error(exc.status_code, exc.detail)
         return None
     if access is Access.READY:
         return _authenticate_machine(request, "stock.read")

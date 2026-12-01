@@ -1230,7 +1230,7 @@ class PortfolioAccessService:
             value = value.astimezone(timezone)
         return value.date()
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, all_holdings: bool = False) -> dict[str, Any]:
         holdings = self._db().get_all_stocks() or []
         active = [row for row in holdings if float(row.get("quantity") or 0) > 0]
         total_cost = sum(
@@ -1241,7 +1241,7 @@ class PortfolioAccessService:
             "portfolio_ref": "primary",
             "holdings_count": len(active),
             "total_cost": round(total_cost, 2),
-            "holdings": clean_json(active[:100]),
+            "holdings": clean_json(active if all_holdings else active[:100]),
         }
         return tool_result(
             summary=f"当前持仓 {len(active)} 只，成本口径合计 {total_cost:.2f} 元",
@@ -1300,7 +1300,7 @@ class PortfolioAccessService:
             model_payload=snapshot,
         )
 
-    def trade_page(self, *, cursor: str | None = None, limit: int = 50) -> dict[str, Any]:
+    def trade_page(self, *, cursor: str | None = None, limit: int = 50, query: str = "") -> dict[str, Any]:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ApplicationError("invalid_limit", "limit must be an integer between 1 and 500")
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1313,7 +1313,7 @@ class PortfolioAccessService:
                 before = (epoch + timedelta(microseconds=int(match[1])), int(match[2]))
             except OverflowError as exc:
                 raise ApplicationError("invalid_cursor", "invalid trade history cursor") from exc
-        rows = self._db().get_trades(limit=limit + 1, before=before)
+        rows = self._db().get_trades(limit=limit + 1, before=before, **({"query": query} if query else {}))
         records = rows[:limit]
         next_cursor = None
         if len(rows) > limit:
@@ -1332,6 +1332,11 @@ class PortfolioAccessService:
     def trade(self, *, id: int) -> dict[str, Any]:
         rows = self._db().get_trades(trade_id=id, limit=1)
         data = {"record": clean_json(rows[0]) if rows else None}
+        from application.mobile_ledger import MobileConfig
+        try:
+            data["source_scope"] = MobileConfig.load().source_scope
+        except ValueError:
+            pass  # Historical skill deployments can still read unbound trade references.
         return tool_result(
             summary="已读取成交记录" if rows else "未找到成交记录",
             resource_uri=f"shadow://foliant/portfolios/primary/trades/{id}",
