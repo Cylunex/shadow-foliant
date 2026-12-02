@@ -45,8 +45,11 @@ def test_money_income_is_not_an_observed_unit_price(monkeypatch):
     frame = eastmoney.recent_money_income('000999')
     assert frame.iloc[0]['unit_nav'] == 1 and frame.iloc[0]['income_per_10000'] == 0.234
     assert frame.attrs['unit_nav_kind'] == 'accounting_reference'
+    monkeypatch.setattr(eastmoney.C, 'throttle', lambda *_: None)
+    assert eastmoney.fund_nav('000999', recent_only=True).attrs.get('unit_nav_kind') is None
     row['NAVTYPE'] = '0'
     assert eastmoney.recent_money_income('000999').empty
+    assert eastmoney.fund_nav('000999', recent_only=True).attrs['unit_nav_kind'] == 'confirmed'
 
 
 def test_hk_share_class_uses_named_fields_and_currency(monkeypatch):

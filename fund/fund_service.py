@@ -163,6 +163,7 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
                 **daily,
                 "nav": info.get("unit_nav"),
                 "est_nav": info.get("unit_nav"),
+                **info.get("publication", {}),
                 "daily_return": info.get("daily_return")
                 if daily["state"] == "ready"
                 else None,

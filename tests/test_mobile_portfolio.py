@@ -162,6 +162,63 @@ class MobilePortfolioTest(TestCase):
             self.assertNotIn("note", history["transactions"][0])
             self.assertEqual(self.client.get(PREFIX + "/funds/000003/history", headers=headers).status_code, 404)
 
+    def test_dated_fund_disclosures_preserve_units_precision_and_owner(self):
+        import fund_db
+        from fund.fund_contracts import now
+        from fund.fund_ledger import _save
+        from datetime import date, timedelta
+
+        today = date.fromisoformat(now()[:10])
+        d0, d1, d2 = [str(today - timedelta(days=days)) for days in range(3)]
+        db_file = str(Path(self.temporary.name) / "disclosures.db")
+        with patch.object(fund_db, "_conn", side_effect=lambda: sqlite3.connect(db_file)), patch.object(fund_db, "is_postgres", return_value=False):
+            fund_db.init_db()
+            with sqlite3.connect(db_file) as db:
+                for code in ("000001", "000002", "000003"):
+                    db.execute("INSERT INTO fund_holdings(code,name,shares,cost_nav) VALUES(?,?,?,?)", (code, "样本", 10000, 1))
+                    for when in (d0, d1, d2):
+                        db.execute("INSERT INTO fund_nav(code,nav_date,unit_nav) VALUES(?,?,?)", (code, when, 1))
+                money = {"unit_nav_kind": "accounting_reference", "actions_status": "ready", "secret": "hidden"}
+                _save(db.cursor(), "nav_snapshot", "000001", {"code":"000001", "metadata":money, "records":[
+                    {"date":d0, "unit_nav":"1.00000", "evidence":money, "yield_7d":"-1.27000000000012345%"},
+                    {"date":d1, "unit_nav":1, "income_per_10000":"0.000012345678901234", "yield_7d":0},
+                    {"date":d2, "unit_nav":2, "income_per_10000":400, "evidence":money}]})
+                _save(db.cursor(), "nav_snapshot", "000002", {"code":"000002", "metadata":money, "records":[
+                    {"date":d0, "unit_nav":1, "cash_dividend":0.124, "split_ratio":1, "income_per_10000":0.24,
+                     "evidence":{"source":"akshare_fund_em", "actions_status":"ready"}},
+                    {"date":d1, "unit_nav":1, "evidence":{}, "yield_7d":9},
+                    {"date":d2, "unit_nav":1, "evidence":"damaged"}]})
+                _save(db.cursor(), "nav_snapshot", "000003", {"code":"000003", "metadata":None, "records":[None, {}]})
+            for path in ("/funds", "/funds/000001/history", "/funds/000002/history"):
+                self.assertEqual(self.client.get(PREFIX + path, headers=self.header(sub="another")).status_code, 403)
+            funds = self.client.get(PREFIX+"/funds", headers=self.header()).json()["holdings"]
+            self.assertEqual(funds[0]["unit_nav_kind"], "accounting_reference")
+            self.assertEqual(funds[0]["reported_unit_nav"], "1.00000")
+            self.assertEqual(funds[0]["yield_7d"], "-1.27000000000012345")
+            self.assertIsNone(funds[0]["income_per_10000"])
+            self.assertIsNone(funds[0]["today_pnl"])
+            self.assertEqual(funds[1]["unit_nav_kind"], "confirmed")
+            self.assertEqual(funds[1]["today_pnl"], 1240)
+            self.assertIsNone(funds[2]["unit_nav_kind"])
+            legacy = fund_db.get_nav_pairs(["000002"])["000002"]
+            self.assertEqual((legacy["cash_dividend"], legacy["split_ratio"], legacy["income_per_10000"]), (0.124, 1, 0.24))
+            self.assertIsInstance(legacy["income_per_10000"], float)
+            self.assertEqual(legacy["actions_status"], "ready")
+            def history(code):
+                return self.client.get(PREFIX + "/funds/" + code + "/history", headers=self.header()).json()["navs"]
+            money_rows = history("000001")
+            self.assertNotIn("secret", str(money_rows))
+            self.assertEqual(money_rows[1]["income_per_10000"], "0.000012345678901234")
+            self.assertEqual(money_rows[1]["yield_7d"], "0")
+            self.assertIsNone(money_rows[2].get("unit_nav_kind"))
+            self.assertIsNone(money_rows[2].get("income_per_10000"))
+            ordinary = history("000002")
+            self.assertEqual(ordinary[0]["unit_nav_kind"], "confirmed")
+            self.assertIsNone(ordinary[0].get("income_per_10000"))
+            self.assertIsNone(ordinary[1]["unit_nav_kind"])
+            self.assertIsNone(ordinary[2]["unit_nav_kind"])
+            self.assertEqual(len(history("000003")), 3)
+
     def test_mobile_market_briefing_returns_the_projected_result_with_ledger_source(self):
         with patch("webui.mobile_market_briefing.read_market_briefing", return_value={"saved_at": None, "indices": []}):
             result = self.client.get(PREFIX + "/market-briefing", headers=self.header())

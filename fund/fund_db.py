@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional
+from decimal import Decimal, InvalidOperation
+import json
 
 import os
 import sys
@@ -404,6 +406,62 @@ def cached_confirmed_nav(code, today, cutoff):
         conn.close()
 
 
+def _disclosed_number(value, *, percent=False):
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if percent:
+        raw = raw.removesuffix('%').strip()
+    try:
+        return raw if Decimal(raw).is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _dated_nav_snapshots(cur, codes):
+    if not codes:
+        return {}
+    placeholders = ','.join('?' for _ in codes)
+    cur.execute(f"SELECT item_key,payload FROM fund_workspace WHERE kind='nav_snapshot' AND item_key IN ({placeholders})", tuple(codes))
+    snapshots = {}
+    for code, payload in cur.fetchall():
+        try:
+            snapshot = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(snapshot, dict) or snapshot.get('code', code) != code:
+            continue
+        records = snapshot.get('records')
+        metadata = snapshot.get('metadata')
+        snapshots[code] = (
+            {r['date']: r for r in records if isinstance(r, dict) and isinstance(r.get('date'), str)}
+            if isinstance(records, list) else {},
+            metadata if isinstance(metadata, dict) else {},
+        )
+    return snapshots
+
+
+def _nav_publication(record, metadata, stored_nav, stored_acc=None):
+    """Keep the dated evidence only when it agrees with the persisted valuation."""
+    if not record or _f(stored_nav) is None or _f(record.get('unit_nav')) != _f(stored_nav):
+        return {}
+    evidence = record.get('evidence', metadata) or {}
+    evidence = evidence if isinstance(evidence, dict) else {}
+    kind = evidence.get('unit_nav_kind')
+    if kind is None and evidence.get('source') == 'akshare_fund_em':
+        # This adapter explicitly requests the ordinary unit NAV series.
+        kind = 'confirmed'
+    if kind not in ('confirmed', 'accounting_reference'):
+        kind = None
+    result = {'unit_nav_kind': kind, 'reported_unit_nav': _disclosed_number(record.get('unit_nav'))}
+    if stored_acc is not None and _f(record.get('acc_nav')) == _f(stored_acc):
+        result['reported_acc_nav'] = _disclosed_number(record.get('acc_nav'))
+    if kind == 'accounting_reference':
+        result['income_per_10000'] = _disclosed_number(record.get('income_per_10000'))
+        result['yield_7d'] = _disclosed_number(record.get('yield_7d'), percent=True)
+    return result
+
+
 def recorded_nav_history(code: str, *, limit: int = 90) -> List[Dict]:
     """Read the latest stored net asset values without contacting a quote provider."""
     if not 1 <= limit <= 365:
@@ -413,7 +471,14 @@ def recorded_nav_history(code: str, *, limit: int = 90) -> List[Dict]:
         cur = conn.cursor()
         cur.execute("""SELECT nav_date, unit_nav, acc_nav FROM fund_nav
                        WHERE code=? ORDER BY nav_date DESC LIMIT ?""", (code, limit))
-        return [{"nav_date": str(row[0])[:10], "unit_nav": row[1], "acc_nav": row[2]} for row in cur.fetchall()]
+        values = cur.fetchall()
+        records, metadata = _dated_nav_snapshots(cur, [code]).get(code, ({}, {}))
+        result = []
+        for nav_date, unit, accumulated in values:
+            day = str(nav_date)[:10]
+            publication = _nav_publication(records.get(day), metadata, unit, accumulated)
+            result.append({'nav_date': day, 'unit_nav': unit, 'acc_nav': accumulated, **publication})
+        return result
     finally:
         conn.close()
 
@@ -462,19 +527,28 @@ def get_nav_pairs(codes=None, upto_date: str = None) -> Dict[str, Dict]:
             'daily_return': _f(daily_return),
             'prev_nav': _f(prev_nav),
         }
-    conn.close()
-    if codes:
-        cset = {str(c).zfill(6) for c in codes}
-        out = {k: v for k, v in out.items() if k in cset}
-    from fund.fund_ledger import list_saved
-    snapshots={r['code']:r for r in list_saved('nav_snapshot')}
-    for code,info in out.items():
-        snapshot=snapshots.get(code,{})
-        record=next((r for r in snapshot.get('records',[]) if str(r['date'])[:10]==info['nav_date']),{})
-        info.update({k:record[k] for k in ('cash_dividend','split_ratio','income_per_10000','yield_7d') if k in record})
-        evidence = (record.get('evidence') or snapshot.get('metadata', {})) if record else {}
-        info.update({k: evidence.get(k) for k in ('source','upstream','actions_status','unit_nav_kind')})
-        if not info.get('actions_status'):info['actions_status']='unknown'
+    try:
+        if codes:
+            cset = {str(c).zfill(6) for c in codes}
+            out = {k: v for k, v in out.items() if k in cset}
+        snapshots = _dated_nav_snapshots(cur, out)
+    finally:
+        conn.close()
+    for code, info in out.items():
+        records, metadata = snapshots.get(code, ({}, {}))
+        record = records.get(info['nav_date'], {})
+        publication = _nav_publication(record, metadata, info['unit_nav'])
+        info['publication'] = publication
+        # Legacy calculation callers keep their original numbers, dividends and splits.
+        # Reject stale same-day evidence when the archive identifies a different NAV.
+        if record.get('unit_nav') is not None and not publication:
+            record = {}
+        info.update({k: record[k] for k in ('cash_dividend', 'split_ratio', 'income_per_10000', 'yield_7d') if k in record})
+        evidence = (record.get('evidence') or metadata) if record else {}
+        evidence = evidence if isinstance(evidence, dict) else {}
+        info.update({k: evidence.get(k) for k in ('source', 'upstream', 'actions_status', 'unit_nav_kind')})
+        if not info.get('actions_status'):
+            info['actions_status'] = 'unknown'
     return out
 
 

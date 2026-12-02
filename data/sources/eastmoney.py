@@ -289,6 +289,8 @@ def fund_nav(code: str, checkpoint=None, *, recent_only: bool = False) -> pd.Dat
     df = df.sort_values('date').reset_index(drop=True)
     if not complete:
         df.attrs['pagination_checkpoint']={'rows':rows,'next_page':next_page,'total':total}
+    if all(str(row.get('NAVTYPE')) == '0' for row in rows):
+        df.attrs['unit_nav_kind'] = 'confirmed'
     df.attrs.update(source='eastmoney_lsjz', upstream='eastmoney', retrieved_at=now(),
                     recent_only=recent_only,
                     published_at=None, quality={'status': 'ready' if complete else 'partial',

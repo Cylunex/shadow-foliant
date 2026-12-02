@@ -192,17 +192,20 @@ def daily_result(holding, info, as_of, transactions=()):
             dividend_recorded = any(
                 t.get("txn_type") == "现金分红" for t in transactions
             )
-            dividend = (
-                0.0
-                if dividend_recorded
-                else opening
-                * (
-                    float((info or {}).get("income_per_10000") or 0) / 10000
-                    if (info or {}).get("unit_nav_kind") == "accounting_reference"
-                    else float((info or {}).get("cash_dividend") or 0)
-                )
-            )
-            pnl = value - denominator - cash_paid + cash_received + dividend
+            if dividend_recorded or opening == 0:
+                dividend = 0.0
+            elif info.get("unit_nav_kind") == "accounting_reference":
+                try:
+                    income = float(info.get("income_per_10000"))
+                    dividend = opening * income / 10000 if math.isfinite(income) else None
+                except (TypeError, ValueError):
+                    dividend = None
+            else:
+                dividend = opening * float(info.get("cash_dividend") or 0)
+            if dividend is None:
+                state = "partial"
+            else:
+                pnl = value - denominator - cash_paid + cash_received + dividend
             if float((info or {}).get("split_ratio") or 1) != 1 and not any(
                 t.get("txn_type") == "拆分" for t in transactions
             ):
