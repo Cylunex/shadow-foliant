@@ -80,6 +80,31 @@ def test_legacy_display_reads_only_its_frozen_pe_and_preserves_ranks():
     assert artifacts["display_overlay"]["payload"][0]["pe_ttm"] == 0
 
 
+def test_old_review_claiming_missing_pe_is_corrected_without_editing_publication():
+    from selection.formal_display import formal_display_rows
+
+    formal = formal_fixture()
+    formal["metadata"] = {"manifest_id": "frozen"}
+    review = {"code": "600001", "reason": "信号同源，且PE未知", "verdict": "否决",
+              "action": "avoid", "confidence": "高"}
+    formal["artifacts"]["ai_review"] = {"payload": [review]}
+    formal["artifacts"]["display_overlay"] = {"payload": [
+        {"code": "600001", "debate_reason": review["reason"], "debate_verdict": "否决"}
+    ]}
+    with patch("selection.formal_display.frozen_pe_ttm", return_value={"600001": 8.8868}):
+        top15, top5 = formal_display_rows(None, formal)
+        assert top15 == top5
+        corrected = top15[0]
+        assert corrected["debate_reason"] == corrected["reason"]
+        assert "8.89" in corrected["reason"]
+        assert corrected["debate_verdict"] == corrected["verdict"] == "待复核"
+        assert corrected["action"] is corrected["confidence"] is None
+        assert review["reason"] == "信号同源，且PE未知"
+        review["reason"] = "估值仍有争议"
+        formal["artifacts"]["display_overlay"]["payload"][0]["debate_reason"] = review["reason"]
+        assert formal_display_rows(None, formal)[0][0]["debate_verdict"] == "否决"
+
+
 def test_browser_reference_projection_distinguishes_data_from_verification():
     node = shutil.which('node')
     if not node:
