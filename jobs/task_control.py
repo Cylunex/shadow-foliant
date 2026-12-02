@@ -769,7 +769,8 @@ def latest_selection_artifact() -> Dict[str, Any]:
     from agent_contract import envelope
     from data.research_store import ResearchStore
 
-    formal = ResearchStore(ensure_schema=False).latest_formal_selection()
+    store = ResearchStore(ensure_schema=False)
+    formal = store.latest_formal_selection()
     if not formal:
         return envelope(
             {'picks': [], 'rows': [], 'final_picks': [], 'final_rows': []},
@@ -807,31 +808,8 @@ def latest_selection_artifact() -> Dict[str, Any]:
     )
     ai_review = (artifacts.get('ai_review') or {}).get('payload') or {}
     metadata = formal.get('metadata') or {}
-    overlay_rows = overlay if isinstance(overlay, list) else []
-    review_rows = ai_review if isinstance(ai_review, list) else []
-    overlay_by_code = {
-        str(row.get('code') or row.get('symbol') or ''): row
-        for row in overlay_rows if isinstance(row, dict)
-    }
-    review_by_code = {
-        str(row.get('code') or row.get('symbol') or ''): row
-        for row in review_rows if isinstance(row, dict)
-    }
-
-    def decorate(rows):
-        decorated = []
-        for formal_row in rows:
-            code = str(formal_row.get('code') or formal_row.get('symbol') or '')
-            # Formal membership/rank fields win over optional display attachments.
-            decorated.append({
-                **overlay_by_code.get(code, {}),
-                **review_by_code.get(code, {}),
-                **formal_row,
-            })
-        return decorated
-
-    top15_display = decorate(top15)
-    top5_display = decorate(top5)
+    from selection.formal_display import formal_display_rows
+    top15_display, top5_display = formal_display_rows(store, formal)
 
     data = {
         'run_id': formal.get('run_id'),

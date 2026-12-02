@@ -469,7 +469,8 @@ class SelectionRunService:
         return ResearchStore()
 
     def latest_formal(self) -> dict[str, Any]:
-        latest = self._research_store().latest_formal_selection()
+        store = self._research_store()
+        latest = store.latest_formal_selection()
         if not latest:
             return tool_result(
                 summary="No formal SelectionRun exists.",
@@ -498,27 +499,8 @@ class SelectionRunService:
             code_revision=context.get("code_revision"),
         )
         top15 = (artifacts.get("formal_top15") or {}).get("payload") or []
-        top5 = (artifacts.get("formal_top5") or {}).get("payload") or []
-        overlay = (artifacts.get("display_overlay") or {}).get("payload") or []
-        ai_review = (artifacts.get("ai_review") or {}).get("payload") or []
-        overlay_by_symbol = {
-            str(row.get("symbol") or row.get("code") or ""): row
-            for row in overlay if isinstance(row, dict)
-        }
-        review_by_symbol = {
-            str(row.get("symbol") or row.get("code") or ""): row
-            for row in ai_review if isinstance(row, dict)
-        }
-
-        def decorate(rows):
-            return [{
-                **overlay_by_symbol.get(str(row.get("symbol") or row.get("code") or ""), {}),
-                **review_by_symbol.get(str(row.get("symbol") or row.get("code") or ""), {}),
-                **row,
-            } for row in rows if isinstance(row, dict)]
-
-        candidates = decorate(top15)
-        final_candidates = decorate(top5)
+        from selection.formal_display import formal_display_rows
+        candidates, final_candidates = formal_display_rows(store, latest)
         from analysis.independent_selector import artifact_payload
         shadow_reference = latest_openapi_shadow(artifacts)
         references = {

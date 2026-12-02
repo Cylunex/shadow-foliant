@@ -277,6 +277,11 @@ def _job_run(row: Any) -> dict[str, Any]:
         "timeout", "interrupted", "degraded", "partial", "not_applicable",
     } else "missing"
     metrics: dict[str, Any] = {}
+    if row.get("job_name") == "daily_pnl_snapshot":
+        from jobs.task_health import scheduled_outcome
+        outcome = scheduled_outcome({**row, "status": status})
+        status = outcome["status"]
+        metrics.update(outcome.get("metrics") or {})
     detail = str(row.get("error") or "")
     patterns = {
         "recommendations_checked": r"\bchecked=(\d+)",

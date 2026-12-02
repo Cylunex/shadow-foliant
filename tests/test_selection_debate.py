@@ -26,6 +26,15 @@ def test_short_debate_preserves_missing_price_and_change_as_unknown(monkeypatch)
     assert call.call_args.kwargs['max_tokens'] == 1200
 
 
+def test_formal_debate_uses_only_the_pe_bound_to_the_run(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'datahub', SimpleNamespace(
+        quotes=lambda codes: {c: {'pe': 99} for c in codes}, stock_names=lambda _: {}))
+    seen = {}
+    monkeypatch.setattr(debate, '_debate_one', lambda code, ctx: seen.update({code: ctx['pe']}))
+    debate.run_selection_debate(['000001', '000002'], record_signals=False, frozen_pe={'000001': 5.43})
+    assert seen == {'000001': 5.43, '000002': None}
+
+
 @pytest.mark.parametrize('completed,status', [(0, 'unavailable'), (1, 'partial'), (2, 'complete')])
 def test_debate_records_partial_and_missing_results_without_false_success(monkeypatch, completed, status):
     monkeypatch.setitem(sys.modules, 'datahub', SimpleNamespace(

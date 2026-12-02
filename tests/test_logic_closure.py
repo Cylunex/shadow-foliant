@@ -282,6 +282,30 @@ def test_model_period_does_not_publish_initial_zero_or_drawdown_across_gap():
     assert summary(marks)["max_drawdown_pct"] == pytest.approx(-100 * 20 / 110)
 
 
+def test_formal_nav_distinguishes_current_and_inherited_action_gaps(store):
+    from application.model_portfolios import ModelPortfolios
+    book = empty_ledger()
+    symbol = "600001"
+    book["positions"][symbol] = {"quantity": 100}
+    with store.connect() as conn:
+        conn.execute("INSERT INTO research_model_portfolios VALUES (?,?,?)",
+                     ("top5", json.dumps(book), "2026-09-01"))
+    books = ModelPortfolios(store)
+
+    def close(day, covered):
+        fact = {"trade_date": day, "adjustment": "raw", "close": 10, "corporate_actions_complete": covered}
+        return books.advance({(symbol, day): fact}, now=day + "T16:00:00+08:00", report_existing_formal=True)
+
+    first = close("2026-09-01", False)["top5"]
+    assert first["missing_action_symbols"] == [symbol] and first["net_asset_value"] is not None
+    second = close("2026-09-02", True)["top5"]
+    assert second["missing_action_symbols"] == [] and second["first_unverified_action_date"] == "2026-09-01"
+    assert second["status"] == "indicative" and close("2026-09-02", True)["top5"] == second
+    latest = DecisionLoopService(store).dashboard()["model_books"][0]["latest"]
+    assert latest["net_return_pct"] is None and latest["nav_max_drawdown_pct"] is None
+    assert latest["first_unverified_action_date"] == first["trade_date"]
+
+
 def test_trial_cannot_promote_by_bypassing_registered_protocol(store):
     service = DecisionLoopService(store)
     trial = service.register_trial(hypothesis_id="trend_exhaustion", ast={"op": "field", "name": "close"},
@@ -406,7 +430,9 @@ def test_daily_fallback_and_optional_failure_do_not_block_settlement(store, monk
     class Books:
         def __init__(self, given): pass
         def symbols(self, *, include_targets): return ["600001"]
-        def advance(self, facts, now, *, recorded_at=None): return {"fusion": {"status": "indicative"}}
+        def advance(self, facts, now, *, recorded_at=None, report_existing_formal=False):
+            assert report_existing_formal
+            return {"top5": {"status": "indicative", "first_unverified_action_date": "2026-09-02"}}
     monkeypatch.setattr(loop, "DecisionLoopService", Service)
     monkeypatch.setattr(books, "ModelPortfolios", Books)
     monkeypatch.setattr(primary, "quotes", lambda batch: (_ for _ in ()).throw(TimeoutError()))
@@ -423,6 +449,9 @@ def test_daily_fallback_and_optional_failure_do_not_block_settlement(store, monk
     assert replay_limits == [0]
     assert {e["component"] for e in result["errors"]} == {"tencent", "research_reviews"}
     assert result["execution_fact_count"] == 1
+    assert result["pending_reason"] == "formal_nav_unverified" and result["waiting_books"] == 0
+    from jobs.task_health import format_eod_models, eod_model_metrics
+    assert eod_model_metrics(format_eod_models(result))["model_formal_nav"] == result["formal_nav"]
     assert archive.repo.work_status("execution") == {"pending": 160, "complete": 1}
 
 

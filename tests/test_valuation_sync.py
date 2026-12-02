@@ -100,6 +100,10 @@ def test_resume_only_missing_and_preserve_partial_with_exact_replay(store, monke
     old_replay = store.load_valuations_from_manifest('old')
     pd.testing.assert_frame_equal(before.sort_index(axis=1), old_replay.sort_index(axis=1),
                                   check_dtype=False)
+    from selection.formal_display import frozen_pe_ttm
+    assert frozen_pe_ttm(store, {"manifest_id": "old", "valuation_as_of": DAY},
+                         {"000001", "000002"}) == {"000001": 20}
+    assert store.load_valuations_from_manifest("old", symbols=["000002"]).empty
 
 
 def test_pb_only_snapshot_is_not_counted_as_usable(store, monkeypatch):

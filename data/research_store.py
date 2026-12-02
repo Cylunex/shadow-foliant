@@ -2348,12 +2348,16 @@ class ResearchStore:
         finally:
             conn.close()
 
-    def load_valuations_from_manifest(self, manifest_id: str) -> pd.DataFrame:
+    def load_valuations_from_manifest(self, manifest_id: str, *, symbols=None) -> pd.DataFrame:
         manifest = self.load_selection_manifest(manifest_id)
         ids = list((manifest or {}).get("valuation_dataset_ids") or [])
         if not ids:
             return pd.DataFrame()
         placeholders = ",".join("?" for _ in ids)
+        wanted = sorted({_symbol(s) for s in (symbols or []) if _symbol(s)})
+        if symbols is not None and not wanted:
+            return pd.DataFrame()
+        scope = (" AND o.symbol IN (" + ",".join("?" for _ in wanted) + ")") if wanted else ""
         conn = self.connect()
         try:
             cur = conn.cursor()
@@ -2362,8 +2366,8 @@ class ResearchStore:
                           b.quality_status,o.dataset_id,o.payload
                    FROM research_valuation_observations o JOIN research_dataset_batches b
                      ON b.dataset_id=o.dataset_id
-                   WHERE o.dataset_id IN (""" + placeholders + ") ORDER BY o.symbol",
-                tuple(ids),
+                   WHERE o.dataset_id IN (""" + placeholders + ")" + scope + " ORDER BY o.symbol",
+                (*ids, *wanted),
             )
             return self._observation_frame(cur.fetchall(), kind="valuation")
         finally:
