@@ -28,6 +28,8 @@ def format_eod_models(result: dict) -> str:
                 if books.get(book, {}).get("blocker")}
     if blockers:
         metrics["book_blockers"] = json.dumps(blockers, separators=(",", ":"))
+    if result.get("formal_nav"):
+        metrics["formal_nav"] = json.dumps(result["formal_nav"], separators=(",", ":"))
     return " ".join([f"decision_loop={result.get('status', 'missing')}",
                      *[f"model_{key}={value}" for key, value in metrics.items() if value is not None]])
 
@@ -48,16 +50,27 @@ def eod_model_metrics(detail: str) -> dict:
         match = re.search(rf"\bmodel_{name}=({pattern})", detail)
         if match:
             result[f"model_{name}"] = match.group(1)[:80]
-    blockers = re.search(r"\bmodel_book_blockers=(\S+)", detail)
-    if blockers:
-        try:
-            result["model_book_blockers"] = json.loads(blockers.group(1))
-        except ValueError:
-            pass
+    for key in ("model_book_blockers", "model_formal_nav"):
+        item = re.search(rf"\b{key}=(\S+)", detail)
+        if item:
+            try:
+                result[key] = json.loads(item.group(1))
+            except ValueError:
+                pass
     return result
 
 
 def scheduled_outcome(run: dict) -> dict:
+    if run.get("job_name") == "daily_pnl_snapshot":
+        # Older runs logged success whenever a row was saved, even for partial NAVs.
+        match = re.search(r"\bfund=(\d+)/(\d+)/", run.get("error") or "")
+        if match:
+            fresh, total = map(int, match.groups())
+            status = "partial" if run["status"] == "success" and fresh < total else run["status"]
+            return {**run, "status": status, "metrics": {
+                "fund_fresh_count": fresh, "fund_total_count": total,
+                "fund_pending_count": max(0, total - fresh)}}
+        return run
     if run.get("job_name") != "eod_outcomes":
         return run
     detail = run.get("error") or ""

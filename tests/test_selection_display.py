@@ -55,6 +55,31 @@ def test_legacy_reference_and_empty_trial_keep_explicit_state(monkeypatch):
     assert result['ready_groups'] == result['trial_data_groups'] == 0
 
 
+def test_legacy_display_reads_only_its_frozen_pe_and_preserves_ranks():
+    import pandas as pd
+    formal = formal_fixture()
+    formal["metadata"] = {"manifest_id": "frozen", "valuation_as_of": "2026-10-22"}
+    artifacts = formal["artifacts"]
+    codes = ["600001", "000001", "600003"]
+    artifacts["formal_top15"]["payload"] = [{"code": c, "rank": i} for i, c in enumerate(codes, 1)]
+    artifacts["formal_top5"]["payload"] = [{"code": codes[1], "rank": 1}]
+    artifacts["display_overlay"] = {"payload": [{"code": c, "pe_ttm": 0, "rank": 9} for c in codes]}
+    with patch("data.research_store.ResearchStore") as factory:
+        store = factory.return_value
+        store.latest_formal_selection.return_value = formal
+        store.load_valuations_from_manifest.return_value = pd.DataFrame([
+            (codes[0], "2026-10-22", "ok", 8.89), (codes[1], "2026-10-22", "ok", -5.43),
+            (codes[2], "2026-10-22", "partial", 8), (codes[2], "2026-10-23", "ok", 9),
+        ], columns=["symbol", "trade_date", "quality_status", "pe_ttm"])
+        web = latest_selection_artifact()["data"]
+        agent = SelectionRunService(store=store).latest_formal()["data"]
+        store.load_valuations_from_manifest.assert_called_with("frozen", symbols=set(codes))
+    assert web["rows"] == agent["formal_top15"] == [
+        {"code": c, "rank": i, "pe_ttm": pe} for i, (c, pe) in enumerate(zip(codes, [8.89, -5.43, None]), 1)]
+    assert web["final_rows"] == agent["formal_top5"] == [{"code": codes[1], "rank": 1, "pe_ttm": -5.43}]
+    assert artifacts["display_overlay"]["payload"][0]["pe_ttm"] == 0
+
+
 def test_browser_reference_projection_distinguishes_data_from_verification():
     node = shutil.which('node')
     if not node:

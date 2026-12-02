@@ -113,7 +113,7 @@ def _historical_acquirer(archive):
 
 def daily_decision_loop(store=None):
     from application.decision_loop import DecisionLoopService
-    from application.model_portfolios import ModelPortfolios
+    from application.model_portfolios import FORMAL_BOOKS, ModelPortfolios
     from application.settlement_evidence import SettlementEvidence
     from data.sources.tencent import quotes
 
@@ -194,6 +194,7 @@ def daily_decision_loop(store=None):
             facts[key] = archive.record(key[0], key[1], fact)
     settled = service.settle_models(facts, now=now.isoformat())
     model_books = portfolios.advance(facts, now=now.isoformat(),
+                                     report_existing_formal=True,
                                      recorded_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat())
     from application.reliability_jobs import refresh_reliability
     try:
@@ -210,9 +211,14 @@ def daily_decision_loop(store=None):
     remaining, calendar_unresolved = archive.pending_sessions(day)
     pending_day = min(remaining, default=None)
     waiting_books = sum(row.get("status") == "waiting_data" for row in model_books.values())
+    formal_nav = {book: {key: model_books[book][key] for key in (
+        "trade_date", "status", "first_unverified_action_date", "missing_action_symbols")
+        if key in model_books[book]} for book in FORMAL_BOOKS if book in model_books}
     pending_reason = ("original_execution_or_mark_facts_missing" if waiting_books
                       else "execution_evidence_or_settlement_pending" if pending_day
-                      else "execution_calendar_unresolved" if calendar_unresolved else None)
+                      else "execution_calendar_unresolved" if calendar_unresolved
+                      else "formal_nav_unverified" if any(m["status"] != "verified" for m in formal_nav.values())
+                      else None)
     partial = bool(errors or len(facts) < len(requested_symbols) or pending_reason)
     return {"status": "partial" if partial else "complete", "errors": errors,
             "oldest_pending_date": pending_day, "pending_reason": pending_reason, "waiting_books": waiting_books,
@@ -221,7 +227,7 @@ def daily_decision_loop(store=None):
             "historical_execution_queue": archive.repo.work_status("historical_execution"),
             "recovered_original_sessions": recovered,
             "reliability": reliability, "corporate_evidence": corporate,
-            "model_books": model_books,
+            "model_books": model_books, "formal_nav": formal_nav,
             "quality_report": cached_quality(service.store)}
 
 

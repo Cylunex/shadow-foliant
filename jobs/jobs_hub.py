@@ -1339,14 +1339,20 @@ def task_daily_pnl_snapshot():
     job = 'daily_pnl_snapshot'
     if _skip_if_not_trading(job):   # 非交易日无当日快照:跳过,免空跑(原靠 merge_save 返 None 兜底)
         return
-    started = datetime.now().isoformat()
-    snap_date = datetime.now().strftime('%Y-%m-%d')
+    started = datetime.now(_RUN_TIMEZONE).isoformat()
+    snap_date = started[:10]
     try:
         from portfolio.daily_pnl import merge_save, get_summary
         r = merge_save(snap_date)
+        fund_total = r.get('fund_total_count', r.get('fund_count', 0)) if r else 0
+        fund_fresh = r.get('fund_fresh_count', 0) if r else 0
+        fund_missing = max(0, fund_total - fund_fresh)
+        partial = bool(r and (r.get('fund_pending') or fund_missing))
         status = 'success' if r else 'skipped'
+        if partial:
+            status = 'partial'
         err = (f'stock={r["stock_count"]}/{r["stock_daily_pnl"]:.0f} '
-               f'fund={r.get("fund_fresh_count", 0)}/{r.get("fund_total_count", r["fund_count"])}'
+               f'fund={fund_fresh}/{fund_total}'
                f'/{r["fund_daily_pnl"]:.0f}') if r else 'no data'
         # 收盘后推送"今日盈亏"一条(通知驱动:一眼看到今天股票+基金合计赚亏)
         if r:
@@ -1370,10 +1376,6 @@ def task_daily_pnl_snapshot():
                     _stock_note = f" ⚠️{r['stock_fallback_count']}只股票未采用实时价"
                     if r.get('stock_anomaly_count'):
                         _stock_note += f"（含{r['stock_anomaly_count']}只异常报价）"
-                fund_total = r.get('fund_total_count', r.get('fund_count', 0))
-                fund_fresh = r.get('fund_fresh_count', 0)
-                fund_missing = max(0, fund_total - fund_fresh)
-                partial = bool(r.get('fund_pending') or fund_missing)
                 coverage_note = f'，另有 {fund_missing} 只未计入' if fund_missing else ''
                 pnl_label = '已更新部分盈亏' if partial else '今日盈亏'
                 lines = [
@@ -1407,10 +1409,12 @@ def task_daily_pnl_snapshot():
             except Exception as pe:
                 print(f'[daily_pnl_snapshot] 盘后汇总推送失败: {pe}')
         _log_run(job, status, error=err, started_at=started,
-                 finished_at=datetime.now().isoformat())
+                 finished_at=datetime.now(_RUN_TIMEZONE).isoformat())
+        return {'status': status, 'error': err}
     except Exception as e:
         _log_run(job, 'error', error=str(e), started_at=started,
-                 finished_at=datetime.now().isoformat())
+                 finished_at=datetime.now(_RUN_TIMEZONE).isoformat())
+        return {'status': 'error', 'error': str(e)}
 
 
 def task_fund_target_check():
@@ -5330,6 +5334,10 @@ def task_unified_selection():
             if row.get('symbol') or row.get('code')
         ]
 
+        from selection.formal_display import frozen_pe_ttm
+        frozen_pe = frozen_pe_ttm(selector.store, local_result.get('metadata') or {},
+                                  set(top_list) | set(formal_top5_codes))
+
         # 红蓝对抗只复核权威 TOP5，结论直接并进展示，不改变任何正式成员或顺序。
         # (妙想第二意见 10:30 仍独立)。best-effort:LLM 挂了红蓝列留空,不影响选股表;
         # 决策信号在此写(record_signals=True),原 selection_debate 独立任务因此跳过不重复。
@@ -5344,7 +5352,7 @@ def task_unified_selection():
             # 改走 _call_with_hard_timeout(常驻池+不 join,孤儿线程留给底层自然结束;2026-07-16 修)。
             _dres = _call_with_hard_timeout(
                 '红蓝对抗',
-                lambda: run_selection_debate(formal_top5_codes, len(formal_top5_codes), False),
+                lambda: run_selection_debate(formal_top5_codes, len(formal_top5_codes), False, frozen_pe=frozen_pe),
                 timeout=240,
             )
             review_status = {key: _dres.get(key) for key in review_status}
@@ -5382,7 +5390,7 @@ def task_unified_selection():
             name = q.get('name') or name_map.get(code) or code
             price = q.get('price', '?')
             pct = q.get('change_pct', '')
-            pe = q.get('pe_ttm', '')
+            pe = frozen_pe.get(code)
             # 涨跌 emoji
             try:
                 fpct = float(pct) if pct and pct != 'N/A' and pct != '?' else None
@@ -5393,7 +5401,7 @@ def task_unified_selection():
             held = '💼' if code in held_codes else ''
 
             pct_s = f'{fpct:+.2f}%' if fpct is not None else '-'
-            pe_s = f'{float(pe):.1f}' if pe and pe != 'N/A' and pe != '?' and float(pe) > 0 else '-'
+            pe_s = f'{pe:.2f}' if pe is not None else '-'
             price_s = f'{price}' if price and price != 'N/A' and price != '?' else '-'
             _dv = debate_map.get(code)
             debate_s = _debate_tag.get(_dv['verdict'], '') if _dv else '-'
@@ -5499,7 +5507,7 @@ def task_unified_selection():
                     'held': code in held_codes,
                     'price': _safe_float(q.get('price')),
                     'change_pct': _safe_float(q.get('change_pct')),
-                    'pe_ttm': _safe_float(q.get('pe_ttm')),
+                    'pe_ttm': frozen_pe.get(code),
                     'industry': (q.get('industry') or q.get('sector')
                                  or cinfo.get('industry')),
                     'primary_theme': (q.get('primary_theme') or q.get('theme')

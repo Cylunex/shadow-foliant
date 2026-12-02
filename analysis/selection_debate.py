@@ -112,7 +112,7 @@ def _debate_with_ctx(code: str) -> Optional[Dict[str, Any]]:
 
 
 def run_selection_debate(codes: List[str], max_stocks: int = 10,
-                         record_signals: bool = True) -> Dict[str, Any]:
+                         record_signals: bool = True, *, frozen_pe=None) -> Dict[str, Any]:
     """对 codes 逐只红蓝对抗。返回 {ok, items, text, summary}。
     ⚡ 2026-06-30 改并发:此前串行 10 只 LLM 调用 ≈ 150s,改并发 5 → ≈ 30s。
     DeepSeek API 支持并发(rate-limit 宽松),decision_signal 写 PG 是 row-level 锁,无竞争。"""
@@ -144,6 +144,8 @@ def run_selection_debate(codes: List[str], max_stocks: int = 10,
 
     def _run(code):
         ctx = contexts.get(code) or _context(code)
+        if frozen_pe is not None:
+            ctx = {**ctx, 'pe': frozen_pe.get(code)}
         v = _debate_one(code, ctx)
         return {'code': code, 'ctx': ctx, 'v': v} if v else None
 

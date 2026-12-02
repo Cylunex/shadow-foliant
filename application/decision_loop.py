@@ -503,7 +503,7 @@ class DecisionLoopService:
         return {"status": "rolled_back", "proposal_id": proposal["proposal_id"], "target": target_hash}
 
     def dashboard(self):
-        from analysis.model_ledger import period_performance
+        from analysis.model_ledger import latest_nav_mark, period_performance
         from application.model_portfolios import market_time, target_execution_at
         from application.research_cases import ResearchCases
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
@@ -562,7 +562,7 @@ class DecisionLoopService:
                 blocker = ledger.get("settlement_blocker")
                 if not blocker and oldest:
                     blocker = {"stage": "target_pending", "trade_date": oldest[0][:10], "target_id": oldest[1]}
-                latest = ledger["marks"][-1].copy() if ledger["marks"] else None
+                latest = latest_nav_mark(ledger)
                 performance = period_performance(ledger["marks"], calendar, month=now.date().isoformat()[:7],
                                                  through_day=through_day)
                 if latest and (blocker or len(ledger["marks"]) < 2 or latest.get("status") != "verified"

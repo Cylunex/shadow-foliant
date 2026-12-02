@@ -89,7 +89,19 @@ def apply_corporate_action(ledger, event):
     return value
 
 
-def mark_ledger(ledger, *, trade_date, prices, corporate_actions_complete=False, reconstructed=False):
+def latest_nav_mark(ledger):
+    if not ledger["marks"]:
+        return None
+    mark = ledger["marks"][-1].copy()
+    if mark.get("corporate_actions_complete") is False:
+        dates = ledger.get("unverified_action_dates")
+        mark["first_unverified_action_date"] = (dates[0] if dates else next(
+            (m["trade_date"] for m in ledger["marks"] if m.get("corporate_actions_complete") is False), None))
+    return mark
+
+
+def mark_ledger(ledger, *, trade_date, prices, corporate_actions_complete=False, reconstructed=False,
+                missing_action_symbols=None):
     value = deepcopy(ledger)
     if value["marks"] and trade_date <= value["marks"][-1]["trade_date"]:
         raise ValueError("model_mark_must_advance")
@@ -123,6 +135,8 @@ def mark_ledger(ledger, *, trade_date, prices, corporate_actions_complete=False,
             "corporate_actions_complete": bool(corporate_actions_complete),
             "status": "verified" if not missing and corporate_actions_complete else "indicative"}
     mark["net_return_pct"] = float((nav / money(value["initial_cash"]) - 1) * 100) if nav is not None else None
+    if missing_action_symbols is not None:
+        mark["missing_action_symbols"] = sorted(missing_action_symbols)
     if value.get("fusion_policy_hash"):
         mark["fusion_policy_hash"] = value["fusion_policy_hash"]
     if reconstructed or (value["marks"] and value["marks"][-1].get("data_class") == "reconstructed_history"):

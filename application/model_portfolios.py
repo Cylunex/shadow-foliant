@@ -6,7 +6,10 @@ from decimal import Decimal
 import json
 from application.results import payload_hash
 from analysis.decision_evaluation import ExecutionRules, missing_execution_fields, money, simulate_fill, unit_price
-from analysis.model_ledger import empty_ledger, apply_fill, apply_corporate_action, mark_ledger
+from analysis.model_ledger import empty_ledger, apply_fill, apply_corporate_action, mark_ledger, latest_nav_mark
+
+
+FORMAL_BOOKS = ("source:formal", "top5")
 
 
 def market_time(value):
@@ -130,7 +133,7 @@ class ModelPortfolios:
         finally:
             conn.close()
 
-    def advance(self, facts, *, now, recorded_at=None, baseline=None):
+    def advance(self, facts, *, now, recorded_at=None, baseline=None, report_existing_formal=False):
         """One transaction advances all baselines under the same execution facts.
 
         A missed session is never filled at a later price. Unknown corporate
@@ -157,6 +160,8 @@ class ModelPortfolios:
                 if baseline.startswith("policyarm:") and len(ledger["marks"]) >= 120:
                     continue
                 if ledger["marks"] and ledger["marks"][-1]["trade_date"] >= day:
+                    if report_existing_formal and baseline in FORMAL_BOOKS and ledger["marks"][-1]["trade_date"] == day:
+                        output[baseline] = latest_nav_mark(ledger)
                     continue
                 if ledger.get("last_execution_date", "") > day:
                     continue
@@ -304,15 +309,17 @@ class ModelPortfolios:
                                         "blocker": blocker,
                                         "reason": "original_execution_or_mark_facts_missing"}
                     continue
-                complete = all(facts.get((s, day), {}).get("corporate_actions_complete") for s in held | entitled)
-                complete = complete and ledger.get("paired_initial_verified", True)
+                missing_actions = [s for s in held | entitled
+                                   if not facts.get((s, day), {}).get("corporate_actions_complete")]
+                complete = not missing_actions and ledger.get("paired_initial_verified", True)
                 ledger.pop("settlement_blocker", None)
                 ledger = mark_ledger(ledger, trade_date=day, prices=prices, corporate_actions_complete=complete,
+                                     missing_action_symbols=missing_actions,
                                      reconstructed=any(facts.get((s, day), {}).get("data_class") == "reconstructed_history"
                                                        for s in held | entitled) or reconstructed)
                 cur.execute("UPDATE research_model_portfolios SET payload=?,updated_at=? WHERE baseline=?",
                             (json.dumps(ledger), updated, baseline))
-                output[baseline] = ledger["marks"][-1]
+                output[baseline] = latest_nav_mark(ledger)
             conn.commit()
             return output
         except Exception:
