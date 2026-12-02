@@ -1,7 +1,15 @@
 """Presentation fields bound to the same immutable valuation inputs as the ranking."""
 import logging
+import re
 
 from data.valuation_contract import number
+
+
+_MISSING_PE = re.compile(
+    r"(?:(?<![a-z])P\.?E\.?\s*(?:\(?TTM\)?)?|市盈率)[\s（()）]*"
+    r"(?:数据|数值|指标)?(?:为|仍|暂)?(?:未知|缺失|不详|未提供|不可得|暂无)",
+    re.IGNORECASE,
+)
 
 
 def frozen_pe_ttm(store, metadata, codes):
@@ -46,6 +54,15 @@ def formal_display_rows(store, formal):
         display = {**overlay.get(symbol, {}), **reviews.get(symbol, {}), **row}
         if metadata.get("manifest_id"):
             display["pe_ttm"] = prices.get(symbol)
+            pe = display["pe_ttm"]
+            review = reviews.get(symbol, {})
+            if pe is not None and any(_MISSING_PE.search(str(reason or "")) for reason in
+                                      (display.get("debate_reason"), review.get("reason"))):
+                note = f"当期冻结市盈率为 {pe:.2f}。原点评称市盈率缺失，其结论待复核。"
+                display.update(debate_reason=note, debate_verdict="待复核", debate_confidence=None)
+                for key, value in (("reason", note), ("verdict", "待复核"), ("confidence", None), ("action", None)):
+                    if key in review and display.get(key) == review[key]:
+                        display[key] = value
         elif "pe_ttm" in display:
             display["pe_ttm"] = number(display["pe_ttm"]) or None
         return display
