@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import json
 import re
 import sqlite3
 from urllib.parse import urlsplit
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Annotated
 from zoneinfo import ZoneInfo
 from application.mobile_ledger import MobileConfig
@@ -107,14 +108,45 @@ def fields(row, names):
     return {name: row.get(name) for name in names}
 
 
+def snapshot_quotes(snapshot):
+    try:
+        rows = json.loads(snapshot.get("holdings_json") or "[]")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {row["code"]: row for row in rows if isinstance(row, dict)
+            and isinstance(row.get("code"), str) and row.get("price_source") == "quote"}
+
+
+def stock_pnl(holding, quote):
+    if quote is None:
+        return {}
+    try:
+        quantity = Decimal(str(holding.get("quantity")))
+        cost_price = Decimal(str(holding.get("cost_price")))
+        snapshot_quantity = Decimal(str(quote.get("qty")))
+        snapshot_price = Decimal(str(quote.get("price")))
+    except InvalidOperation:
+        return {}
+    if (not all(value.is_finite() for value in (quantity, cost_price, snapshot_quantity, snapshot_price))
+            or quantity <= 0 or quantity != snapshot_quantity or snapshot_price <= 0):
+        return {}
+    pnl = quantity * (snapshot_price - cost_price)
+    return {"pnl": pnl, "pnl_pct": pnl / (quantity * cost_price) if cost_price > 0 else None}
+
+
 @router.get("/portfolio")
 def summary():
     from portfolio.portfolio_snapshot import get_snapshots
     data = portfolio().summary(all_holdings=True)["data"]
-    snapshots = get_snapshots(limit=1, prepare=False)
-    holdings = [fields(row, ("code", "name", "quantity", "cost_price")) for row in data["holdings"]]
+    snapshots = get_snapshots(limit=1, prepare=False, include_holdings=True)
+    snapshot = snapshots[0] if snapshots else None
+    quotes = snapshot_quotes(snapshot) if snapshot else {}
+    holdings = [fields(row, ("code", "name", "quantity", "cost_price")) | stock_pnl(row, quotes.get(row.get("code")))
+                for row in data["holdings"]]
     return {"currency": "CNY", "mobile_views": MOBILE_VIEWS, "total_cost": data["total_cost"], "holdings_count": data["holdings_count"],
-            "holdings": holdings, "valuation": fields(snapshots[0], ("snap_date", "total_mv")) if snapshots else None}
+            "holdings": holdings, "valuation": fields(snapshot, ("snap_date", "total_mv")) if snapshot else None}
 
 
 TRADE_FIELDS = ("id", "code", "name", "trade_type", "trade_time", "price", "quantity", "amount", "commission", "tax")

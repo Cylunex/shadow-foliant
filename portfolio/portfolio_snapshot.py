@@ -307,12 +307,13 @@ def save_snapshot(snap_date: str) -> Optional[Dict]:
             'trade_watermark': current_trade_watermark}
 
 
-def get_snapshots(limit: int = 365, *, prepare: bool = True) -> List[Dict]:
+def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: bool = False) -> List[Dict]:
     if prepare:
         init_db()
     conn = _conn()
     try:
         cur = conn.cursor()
+        available = None
         if not prepare:
             available = _table_columns(cur, 'stock_portfolio_snapshots')
             if not available:
@@ -320,9 +321,13 @@ def get_snapshots(limit: int = 365, *, prepare: bool = True) -> List[Dict]:
             change = 'daily_mv_change' if 'daily_mv_change' in available else 'NULL'
         else:
             change = 'daily_mv_change'
-        cur.execute(f"""SELECT snap_date, total_mv, total_cost, pnl_pct, n_stocks, {change}
-                        FROM stock_portfolio_snapshots ORDER BY snap_date DESC LIMIT ?""", (limit,))
         cols = ['snap_date', 'total_mv', 'total_cost', 'pnl_pct', 'n_stocks', 'daily_mv_change']
+        select = f"snap_date, total_mv, total_cost, pnl_pct, n_stocks, {change}"
+        if include_holdings:
+            cols.append('holdings_json')
+            select += ", holdings_json" if available is None or 'holdings_json' in available else ", NULL"
+        cur.execute(f"""SELECT {select}
+                        FROM stock_portfolio_snapshots ORDER BY snap_date DESC LIMIT ?""", (limit,))
         return [dict(zip(cols, row)) for row in reversed(cur.fetchall())]
     finally:
         conn.close()

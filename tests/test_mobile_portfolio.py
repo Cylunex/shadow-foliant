@@ -317,6 +317,46 @@ class MobilePortfolioTest(TestCase):
             row = self.client.get(PREFIX + "/snapshots", headers=self.header()).json()["records"][0]
             self.assertEqual(row["snap_date"], "2026-10-01")
             self.assertIsNone(row["daily_mv_change"])
+            portfolio = self.client.get(PREFIX + "/portfolio", headers=self.header()).json()
+            self.assertEqual(portfolio["valuation"]["snap_date"], "2026-10-01")
+            self.assertNotIn("pnl", portfolio["holdings"][0])
+
+    def test_mobile_stock_pnl_uses_latest_verified_quote_and_matching_quantity(self):
+        from portfolio import portfolio_snapshot
+        path = str(Path(self.temporary.name) / "snapshots.db")
+        holdings = [
+            {"code": "000001", "quantity": 10, "cost_price": 5},
+            {"code": "000002", "quantity": 10, "cost_price": 5},
+            {"code": "000003", "quantity": 10, "cost_price": 5},
+            {"code": "000004", "quantity": 10, "cost_price": 5},
+            {"code": "000005", "quantity": 10, "cost_price": 0},
+        ]
+        quotes = [
+            {"code": "000001", "qty": 10, "price": 6, "price_source": "quote"},
+            {"code": "000002", "qty": 10, "price": 4.5, "price_source": "quote"},
+            {"code": "000003", "qty": 20, "price": 6, "price_source": "quote"},
+            {"code": "000004", "qty": 10, "price": 5, "price_source": "cost_missing"},
+            {"code": "000005", "qty": 10, "price": 2, "price_source": "quote"},
+        ]
+        self.ledger.summary.return_value = {"data": {"total_cost": 200, "holdings_count": 5, "holdings": holdings}}
+        with sqlite3.connect(path) as db:
+            db.execute("""CREATE TABLE stock_portfolio_snapshots(
+                snap_date DATE, total_mv REAL, total_cost REAL, pnl_pct REAL, n_stocks INTEGER, holdings_json TEXT)""")
+            db.execute("INSERT INTO stock_portfolio_snapshots VALUES(?, 220, 200, 0.1, 5, ?)",
+                       ("2026-12-02", json.dumps([dict(quotes[0], price=7)])))
+            db.execute("INSERT INTO stock_portfolio_snapshots VALUES(?, 220, 200, 0.1, 5, ?)",
+                       ("2026-12-03", json.dumps(quotes)))
+        with patch.object(portfolio_snapshot, "_conn", side_effect=lambda: sqlite3.connect("file:" + path + "?mode=ro", uri=True)), patch.object(portfolio_snapshot, "is_postgres", return_value=False):
+            response = self.client.get(PREFIX + "/portfolio", headers=self.header())
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["valuation"], {"snap_date": "2026-12-03", "total_mv": 220})
+        rows = {row["code"]: row for row in body["holdings"]}
+        self.assertEqual((rows["000001"]["pnl"], rows["000001"]["pnl_pct"]), (10, 0.2))
+        self.assertEqual((rows["000002"]["pnl"], rows["000002"]["pnl_pct"]), (-5, -0.1))
+        self.assertEqual((rows["000005"]["pnl"], rows["000005"]["pnl_pct"]), (20, None))
+        self.assertNotIn("pnl", rows["000003"])
+        self.assertNotIn("pnl", rows["000004"])
 
     def test_missing_fund_schema_returns_retryable_status_without_creating_tables(self):
         import fund_db
