@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated
 from zoneinfo import ZoneInfo
 from application.mobile_ledger import MobileConfig
+from webui.portfolio_quotes import portfolio_quote_time, portfolio_quotes
 
 import jwt
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -119,21 +120,42 @@ def snapshot_quotes(snapshot):
             and isinstance(row.get("code"), str) and row.get("price_source") == "quote"}
 
 
-def stock_pnl(holding, quote):
-    if quote is None:
-        return {}
+def _finite_decimal(value):
     try:
-        quantity = Decimal(str(holding.get("quantity")))
-        cost_price = Decimal(str(holding.get("cost_price")))
-        snapshot_quantity = Decimal(str(quote.get("qty")))
-        snapshot_price = Decimal(str(quote.get("price")))
+        number = Decimal(str(value))
     except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def stock_price_fields(holding, value, previous_close=None):
+    quantity = _finite_decimal(holding.get("quantity"))
+    price = _finite_decimal(value)
+    if quantity is None or quantity <= 0 or price is None or price <= 0:
         return {}
-    if (not all(value.is_finite() for value in (quantity, cost_price, snapshot_quantity, snapshot_price))
-            or quantity <= 0 or quantity != snapshot_quantity or snapshot_price <= 0):
-        return {}
-    pnl = quantity * (snapshot_price - cost_price)
-    return {"pnl": pnl, "pnl_pct": pnl / (quantity * cost_price) if cost_price > 0 else None}
+    result = {"price": price, "mv": round(quantity * price, 2)}
+    cost = _finite_decimal(holding.get("cost_price"))
+    if cost is not None:
+        result["pnl"] = round(quantity * (price - cost), 2)
+        result["pnl_pct"] = (price - cost) / cost if cost > 0 else None
+    close = _finite_decimal(previous_close)
+    if close is not None and close > 0:
+        result["today_pnl"] = round(quantity * (price - close), 2)
+        result["today_change_pct"] = (price - close) / close
+    return result
+
+
+def holding_valuation(holding, quote, saved, snap_date):
+    quote = quote or {}
+    previous_close = quote.get("last_close") or quote.get("prev_close")
+    live = stock_price_fields(holding, quote.get("price"), previous_close)
+    if live:
+        return live | {"valuation_basis": "quote", "quote_as_of": portfolio_quote_time(quote)}
+    if saved and _finite_decimal(holding.get("quantity")) == _finite_decimal(saved.get("qty")):
+        fallback = stock_price_fields(holding, saved.get("price"))
+        if fallback:
+            return fallback | {"valuation_basis": "snapshot", "valuation_date": snap_date}
+    return {}
 
 
 @router.get("/portfolio")
@@ -142,9 +164,14 @@ def summary():
     data = portfolio().summary(all_holdings=True)["data"]
     snapshots = get_snapshots(limit=1, prepare=False, include_holdings=True)
     snapshot = snapshots[0] if snapshots else None
-    quotes = snapshot_quotes(snapshot) if snapshot else {}
-    holdings = [fields(row, ("code", "name", "quantity", "cost_price")) | stock_pnl(row, quotes.get(row.get("code")))
-                for row in data["holdings"]]
+    stored = snapshot_quotes(snapshot) if snapshot else {}
+    snap_date = snapshot.get("snap_date") if snapshot else None
+    quotes = portfolio_quotes(data["holdings"])
+    holdings = []
+    for row in data["holdings"]:
+        code = str(row.get("code") or "")
+        values = holding_valuation(row, quotes.get(code), stored.get(code), snap_date)
+        holdings.append(fields(row, ("code", "name", "quantity", "cost_price")) | values)
     return {"currency": "CNY", "mobile_views": MOBILE_VIEWS, "total_cost": data["total_cost"], "holdings_count": data["holdings_count"],
             "holdings": holdings, "valuation": fields(snapshot, ("snap_date", "total_mv")) if snapshot else None}
 

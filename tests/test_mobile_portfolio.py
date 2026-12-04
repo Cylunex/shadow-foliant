@@ -35,6 +35,7 @@ class MobilePortfolioTest(TestCase):
         self.addCleanup(patch.stopall)
         keys.return_value.get_signing_key_from_jwt.return_value = SimpleNamespace(key=self.private.public_key(), algorithm_name="RS256")
         self.ledger = patch("webui.mobile_portfolio.portfolio").start().return_value
+        self.quote_reader = patch("webui.mobile_portfolio.portfolio_quotes", return_value={}).start()
         self.ledger.trade.return_value = {"data": {"record": {"id": 19, "name": "示例", "code": "000001", "order_id": "internal"}}}
         self.ledger.trade_page.return_value = {"data": {"records": [{"id": 19}], "next_cursor": None}}
         self.ledger.summary.return_value = {"data": {"total_cost": 80, "holdings_count": 1,
@@ -357,6 +358,47 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual((rows["000005"]["pnl"], rows["000005"]["pnl_pct"]), (20, None))
         self.assertNotIn("pnl", rows["000003"])
         self.assertNotIn("pnl", rows["000004"])
+
+    def test_mobile_holdings_share_web_quotes_and_keep_fallback_timestamps_distinct(self):
+        from webui.api_server import portfolio_stocks
+        from webui.portfolio_quotes import portfolio_quotes
+
+        holdings = [
+            {"code": "000001", "quantity": 10, "cost_price": 5},
+            {"code": "000002", "quantity": 10, "cost_price": 7},
+            {"code": "000003", "quantity": 10, "cost_price": 6},
+        ]
+        quotes = {
+            "000001": {"price": 6, "last_close": 5.5, "quote_time": "20261203150000"},
+            "000002": {"price": 6.5, "retrieved_at": "2026-12-03T15:00:00+08:00"},
+            "000003": {"price": 0},
+        }
+        saved = {"snap_date": "2026-12-02", "total_mv": 182, "holdings_json": json.dumps([
+            {"code": "000003", "qty": 10, "price": 7, "price_source": "quote"},
+        ])}
+        self.ledger.summary.return_value = {"data": {"total_cost": 180, "holdings_count": 3, "holdings": holdings}}
+        self.quote_reader.side_effect = portfolio_quotes
+        with (
+            patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[saved]),
+            patch("portfolio_db.portfolio_db.get_all_stocks", return_value=holdings),
+            patch("webui.read_cache._MEM_CACHE", {}),
+            patch("cache.cache_get", return_value=None),
+            patch("cache.cache_set"),
+            patch("datahub.quotes", return_value=quotes) as fetch,
+        ):
+            web = portfolio_stocks()["data"]
+            response = self.client.get(PREFIX + "/portfolio", headers=self.header())
+        fetch.assert_called_once_with(["000001", "000002", "000003"])
+        self.assertEqual(response.status_code, 200, response.text)
+        first, second, third = response.json()["holdings"]
+        self.assertEqual((first["price"], first["mv"], first["today_pnl"]),
+                         (web[0]["price"], web[0]["mv"], web[0]["today_change"]))
+        self.assertEqual((first["pnl"], first["pnl_pct"], first["quote_as_of"]), (10, 0.2, "2026-12-03T15:00:00+08:00"))
+        self.assertEqual(second["pnl"], -5)
+        self.assertIsNone(second["quote_as_of"])
+        self.assertNotIn("today_pnl", second)
+        self.assertEqual((third["price"], third["valuation_basis"], third["valuation_date"]), (7, "snapshot", "2026-12-02"))
+        self.assertNotIn("today_pnl", third)
 
     def test_missing_fund_schema_returns_retryable_status_without_creating_tables(self):
         import fund_db
