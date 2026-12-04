@@ -36,6 +36,21 @@ def signing_keys(url):
     return jwt.PyJWKClient(url, timeout=5)
 
 
+def granted_scopes(claims):
+    """Authelia uses an scp list. Also accept the RFC 9068 scope string."""
+    scope, scp = claims.get("scope"), claims.get("scp")
+    if "scope" in claims and not isinstance(scope, str):
+        return set()
+    if "scp" in claims and (not isinstance(scp, list) or any(
+            not isinstance(item, str) or item.split() != [item] for item in scp)):
+        return set()
+    from_string = set(scope.split()) if scope is not None else None
+    from_list = set(scp) if scp is not None else None
+    if from_string is not None and from_list is not None and from_string != from_list:
+        return set()
+    return from_string if from_string is not None else from_list or set()
+
+
 def authorize(authorization: str, config: MobileConfig, *, capture_host: str = ""):
     life = bool(config.life_capture_resource and capture_host.lower() ==
                 urlsplit(config.life_capture_resource).netloc.lower())
@@ -60,13 +75,13 @@ def authorize(authorization: str, config: MobileConfig, *, capture_host: str = "
         raise HTTPException(503, "identity service unavailable") from None
     except jwt.PyJWTError:
         raise HTTPException(401, "invalid access token") from None
-    scope = claims.get("scope")
+    scopes = granted_scopes(claims)
     if (claims["client_id"] != client_id or claims["sub"] != config.owner_subject
-            or not isinstance(scope, str) or ("openid" if life else SCOPE) not in scope.split()):
+            or ("openid" if life else SCOPE) not in scopes):
         raise HTTPException(403, "personal ledger access denied")
     return {"issuer": config.issuer, "sub": claims["sub"], "client_id": client_id,
             "ledger": "primary", "source_scope": config.source_scope,
-            "capture_trade_import": config.capture_trade_import and (life or CAPTURE_SCOPE in scope.split()),
+            "capture_trade_import": config.capture_trade_import and (life or CAPTURE_SCOPE in scopes),
             **({"life_capture": True} if life else {})}
 
 

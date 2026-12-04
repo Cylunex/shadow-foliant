@@ -41,10 +41,26 @@ class MobilePortfolioTest(TestCase):
                                                      "holdings": [{"name": "示例", "quantity": 2, "note": "internal"}]}}
 
     def header(self, typ="at+jwt", **claims):
-        token = jwt.encode(dict({"iss": self.config["issuer"], "sub": "owner-a", "aud": self.config["resource"],
+        grant = dict({"iss": self.config["issuer"], "sub": "owner-a", "aud": self.config["resource"],
                                  "exp": int(time.time())+300, "iat": int(time.time()), "scope": "portfolio.read",
-                                 "client_id": "mobile"}, **claims), self.private, algorithm="RS256", headers={"typ": typ, "kid": "test"})
+                                 "client_id": "mobile"}, **claims)
+        if claims.get("scope", "default") is None:
+            grant.pop("scope")
+        token = jwt.encode(grant, self.private, algorithm="RS256", headers={"typ": typ, "kid": "test"})
         return {"Authorization": "Bearer " + token}
+
+    def test_authelia_scope_array_and_standard_scope_string_remain_restricted(self):
+        for claims, expected in [
+                ({"scope": None, "scp": ["openid", "portfolio.read"]}, 200),
+                ({"scope": "portfolio.read openid", "scp": ["openid", "portfolio.read"]}, 200),
+                ({"scope": None, "scp": ["openid"]}, 403),
+                ({"scope": None, "scp": "portfolio.read"}, 403),
+                ({"scope": None, "scp": ["portfolio.read", 9]}, 403),
+                ({"scope": None, "scp": ["portfolio.read openid"]}, 403),
+                ({"scope": "portfolio.read", "scp": ["openid"]}, 403),
+        ]:
+            with self.subTest(claims=claims):
+                self.assertEqual(self.client.get(PREFIX+"/me", headers=self.header(**claims)).status_code, expected)
 
     def test_native_contract_uses_the_ledger_and_returns_only_mobile_fields(self):
         self.assertNotIn("owner_subject", self.client.get(PREFIX+"/config").json())
@@ -121,7 +137,8 @@ class MobilePortfolioTest(TestCase):
         fill = {"code": "002026", "trade_time": "2020-01-02T10:08:02+08:00",
                 "trade_type": "卖出", "quantity": 700, "price": "16.08"}
         key = "ths_" + "a" * 64
-        life = {"aud": [resource], "client_id": "shadow-android", "scope": "openid profile", "jti": "life-token"}
+        life = {"aud": [resource], "client_id": "shadow-android", "scope": None,
+                "scp": ["openid", "profile"], "jti": "life-token"}
 
         def post(host="life.example.com", **changes):
             token = self.header(**(life | changes))
