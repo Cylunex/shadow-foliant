@@ -89,3 +89,33 @@ def test_mixed_timezone_batch_is_applied_in_execution_order(database):
     ], portfolio_db=db)
     assert result['imported'] == 2
     assert all(stock['quantity'] == 0 for stock in db.get_all_stocks())
+
+
+def test_mobile_capture_matches_manual_fill_before_applying_positions(database, tmp_path):
+    import sqlite3
+    from application.run_repository import RunRepository
+    from application.services import TradeEntryService
+    from portfolio.trade_import_service import import_trade_records
+
+    db, _ = database
+    base = {'code': '002026', 'name': '测试证券', 'quantity': 700, 'price': '16.08'}
+    seed = dict(base, trade_type='买入', trade_time='2020-01-01T10:30:00+08:00')
+    sold = dict(base, trade_type='卖出', trade_time='2020-01-02T10:08:02+08:00')
+    assert import_trade_records([seed, dict(sold, source='skill:manual')], portfolio_db=db)['imported'] == 2
+    next_buy = dict(seed, quantity=200, trade_time='2020-01-02T11:00:00+08:00')
+    def connect(_name):
+        connection = sqlite3.connect(tmp_path / 'runs.sqlite')
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    entry = TradeEntryService(RunRepository(connect_fn=connect, is_postgres=False), portfolio_db=db)
+    args = dict(rows=[sold, next_buy], actor_id='mobile:test', idempotency_key='capture-first-key')
+    receipt = entry.import_capture(**args)
+    assert (receipt['imported'], receipt['skipped_existing']) == (1, 1)
+    assert entry.import_capture(**args) == receipt
+    rescan = entry.import_capture(**dict(args, rows=[next_buy, sold], idempotency_key='capture-rescan-key'))
+    assert (rescan['imported'], rescan['skipped_existing']) == (0, 2)
+    records = db.get_trades()
+    assert len(records) == 3
+    assert next(row for row in records if row['trade_type'] == '卖出')['source'] == 'skill:manual'
+    assert db.get_all_stocks()[0]['quantity'] == 200

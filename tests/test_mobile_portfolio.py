@@ -25,6 +25,7 @@ class MobilePortfolioTest(TestCase):
         self.config = dict(issuer="https://id.example.com", jwks_uri="https://id.example.com/keys",
                            resource="https://stock.example.com", client_id="mobile", owner_subject="owner-a")
         path = Path(self.temporary.name, "mobile.json")
+        self.config_path = path
         path.write_text(json.dumps(self.config))
         for patcher in [patch.dict(os.environ, FOLIANT_MOBILE_CONFIG_FILE=str(path))]:
             patcher.start()
@@ -83,6 +84,34 @@ class MobilePortfolioTest(TestCase):
         self.ledger.trade.assert_not_called()
         self.ledger.summary.assert_not_called()
         self.assertIn(self.client.post(PREFIX+"/trades", headers=self.header()).status_code, (403,405))
+
+    def test_capture_import_requires_opt_in_write_scope_and_the_same_ledger(self):
+        scope = "portfolio.read portfolio.trade.import"
+        key = "ths_" + "a" * 64
+        ledger = MobileConfig(**self.config).source_scope
+        fill = {"name": "示例", "trade_time": "2020-01-02T10:08:02+08:00",
+                "trade_type": "卖出", "quantity": 700, "price": "16.08"}
+
+        def post(source=ledger, body=None, **claims):
+            headers = self.header(**claims) | {"X-Foliant-Source": source, "Idempotency-Key": key}
+            return self.client.post(PREFIX + "/trades/capture", headers=headers, json=body or {"rows": [fill]})
+
+        with patch("application.runtime.get_application_services") as runtime:
+            self.assertEqual(post(scope=scope).status_code, 403)
+            self.config_path.write_text(json.dumps(dict(self.config, capture_trade_import=True)))
+            self.assertEqual(self.client.get(PREFIX + "/config").json()["capture_trade_scope"], "portfolio.trade.import")
+            self.assertEqual(post().status_code, 403)
+            self.assertEqual(post(source="other", scope=scope).status_code, 403)
+            self.assertEqual(post(scope=scope, sub="other").status_code, 403)
+            self.assertEqual(post(scope=scope, body={"rows": [dict(fill, trade_time="2020-01-02")]}).status_code, 422)
+            runtime.assert_not_called()
+            importer = runtime.return_value.trade_entry.import_capture
+            importer.return_value = {"status": "complete", "imported": 0, "skipped_existing": 1}
+            response = post(scope=scope)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers["X-Foliant-Source"], ledger)
+            self.assertEqual(response.json()["skipped_existing"], 1)
+            importer.assert_called_once_with(rows=[fill], actor_id="mobile:" + ledger, idempotency_key=key)
 
     def test_mobile_snapshots_and_observations_keep_dates_and_quality(self):
         headers = self.header()

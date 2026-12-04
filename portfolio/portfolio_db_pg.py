@@ -655,7 +655,7 @@ class PortfolioDBPG:
 
     def import_trades(self, trades: List[Dict], update_position: bool = True,
                       expected_position_watermark: Optional[str] = None,
-                      atomic: bool = True) -> Dict[str, int]:
+                      atomic: bool = True, match_capture: bool = False) -> Dict[str, Any]:
         """批量导入成交记录(真实买卖流水)到 trade_records，并按成交更新持仓。
 
         trades 字段(中英文皆可): code/股票代码(必填)、trade_type/方向(买入/卖出)、
@@ -683,17 +683,33 @@ class PortfolioDBPG:
                 'errors': ['trade_batch_invalid'],
             }
 
-        imported = pos_updated = 0
+        imported = pos_updated = skipped = 0
         errors = []
         conn = get_conn()
         cur = conn.cursor()
         try:
+            if match_capture:
+                # Serialize overlapping captures, including when the stock has no position row yet.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('foliant.mobile.trade-capture'))")
+            matched_ids = set()
             if update_position:
                 current_watermark = self._position_watermark(cur, [n['code'] for n in norm])
                 if expected_position_watermark and current_watermark != expected_position_watermark:
                     raise ValueError('trade_position_changed')
             for n in norm:
                 try:
+                    if match_capture:
+                        matched = self._match_captured_fill(cur, n)
+                        if matched:
+                            record_id, batch_id = matched
+                            if record_id in matched_ids:
+                                raise ValueError("capture_conflict")
+                            matched_ids.add(record_id)
+                            if batch_id == n['extra']['import_batch_id']:
+                                imported += 1  # Recover the original count after a lost response.
+                            else:
+                                skipped += 1
+                            continue
                     # ⚠️ 每行套 SAVEPOINT(2026-07-17 修):单行 INSERT 失败(典型:trade_time
                     # '2026/6/31' 之类 ::timestamptz cast 不了)会把整个事务打进 aborted 态 →
                     # 后续行全抛 InFailedSqlTransaction、批末 commit 被 PG 当 ROLLBACK 静默执行,
@@ -775,14 +791,51 @@ class PortfolioDBPG:
                 'failed': max(len(norm), 1),
                 'positions_updated': 0,
                 'errors': [str(exc) if str(exc) in {
-                    'trade_position_changed', 'trade_no_position', 'trade_oversell'
+                    'trade_position_changed', 'trade_no_position', 'trade_oversell', 'capture_conflict'
                 } else f'trade_batch_failed:{type(exc).__name__}'],
             }
         finally:
             cur.close()
             conn.close()
-        return {'imported': imported, 'failed': failed,
-                'positions_updated': pos_updated, 'errors': errors}
+        result = {'imported': imported, 'failed': failed, 'positions_updated': pos_updated, 'errors': errors}
+        if match_capture:
+            result['skipped_existing'] = skipped
+        return result
+
+    @staticmethod
+    def _match_captured_fill(cur, trade: dict):
+        extra = trade['extra']
+        execution = extra.get('broker_execution_id') or ''
+        cur.execute(
+            """SELECT id, import_batch_id, external_fingerprint=%(fingerprint)s AS same_id,
+                      trade_type=%(side)s AND quantity=%(quantity)s
+                      AND round(price::numeric,4)=%(price)s AND
+                      (trade_time=%(time)s::timestamptz OR
+                       (external_fingerprint IS NULL AND extra->>'trade_time_basis' IS NULL
+                        AND to_char(trade_time, 'YYYY-MM-DD HH24:MI:SS')
+                            = to_char(%(time)s::timestamptz AT TIME ZONE 'Asia/Shanghai',
+                                      'YYYY-MM-DD HH24:MI:SS'))) AS same_fill
+               FROM trade_records
+               WHERE stock_code=%(code)s AND
+                     (external_fingerprint=%(fingerprint)s OR
+                      (trade_type=%(side)s AND quantity=%(quantity)s
+                       AND round(price::numeric,4)=%(price)s
+                       AND trade_time BETWEEN %(time)s::timestamptz - INTERVAL '1 day'
+                                          AND %(time)s::timestamptz + INTERVAL '1 day'
+                       AND (%(execution)s='' OR COALESCE(broker_execution_id,'') IN ('',%(execution)s))))""",
+            {'fingerprint': extra['external_fingerprint'], 'execution': execution, 'code': trade['code'],
+             'side': trade['ttype'], 'quantity': trade['qty'], 'price': str(trade['price']), 'time': trade['tt']},
+        )
+        matches = cur.fetchall()
+        for record_id, batch_id, same_id, same_fill in matches:
+            if same_id:
+                if not same_fill:
+                    raise ValueError("capture_conflict")
+                return record_id, batch_id
+        exact = [(record_id, batch_id) for record_id, batch_id, _, same_fill in matches if same_fill]
+        if len(exact) > 1:
+            raise ValueError("capture_conflict")
+        return exact[0] if exact else None
 
     def _apply_trade_to_position(self, n: Dict, *, cur=None):
         """把一笔已标准化的成交应用到持仓:买入加权加仓,卖出减仓。

@@ -14,6 +14,7 @@ class MobileConfig:
     client_id: str
     resource: str
     owner_subject: str
+    capture_trade_import: bool = False
 
     @classmethod
     def load(cls):
@@ -21,7 +22,8 @@ class MobileConfig:
             path = os.environ["FOLIANT_MOBILE_CONFIG_FILE"]
             values = json.loads(Path(path).read_text(encoding="utf-8"))
             config = cls(**values)
-            if not all(isinstance(value, str) and value.strip() for value in vars(config).values()):
+            required = (config.issuer, config.jwks_uri, config.client_id, config.resource, config.owner_subject)
+            if not all(isinstance(value, str) and value.strip() for value in required) or type(config.capture_trade_import) is not bool:
                 raise ValueError("missing setting")
             issuer = urlsplit(config.issuer)
             keys = urlsplit(config.jwks_uri)

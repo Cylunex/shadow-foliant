@@ -1,17 +1,23 @@
-"""Native read access to the single personal ledger, bound to its owner's OIDC subject."""
+"""Native access to the single personal ledger, bound to its owner's OIDC subject."""
 from __future__ import annotations
 
 from functools import lru_cache
 import re
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated
+from zoneinfo import ZoneInfo
 from application.mobile_ledger import MobileConfig
 
 import jwt
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 PREFIX = "/api/mobile/v1"
 SCOPE = "portfolio.read"
+CAPTURE_SCOPE = "portfolio.trade.import"
 REDIRECT = "com.shadow.app:/foliant/oauth2redirect"
 router = APIRouter(prefix=PREFIX)
 MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing")
@@ -42,7 +48,9 @@ def authorize(authorization: str, config: MobileConfig):
         if getattr(key, "algorithm_name", algorithm) != algorithm:
             raise jwt.InvalidTokenError()
         claims = jwt.decode(token, key.key, algorithms=[algorithm], audience=config.resource,
-                            issuer=config.issuer, options={"strict_aud": True, "require": ["exp", "iat", "iss", "sub", "aud", "client_id"]})
+                            issuer=config.issuer, options={"require": ["exp", "iat", "iss", "sub", "aud", "client_id"]})
+        if claims["aud"] not in (config.resource, [config.resource]):
+            raise jwt.InvalidTokenError()
     except jwt.PyJWKClientConnectionError:
         raise HTTPException(503, "identity service unavailable") from None
     except jwt.PyJWTError:
@@ -51,14 +59,17 @@ def authorize(authorization: str, config: MobileConfig):
     if (claims["client_id"] != config.client_id or claims["sub"] != config.owner_subject
             or not isinstance(scope, str) or SCOPE not in scope.split()):
         raise HTTPException(403, "personal ledger access denied")
-    return {"issuer": config.issuer, "sub": claims["sub"], "client_id": config.client_id, "ledger": "primary", "source_scope": config.source_scope}
+    return {"issuer": config.issuer, "sub": claims["sub"], "client_id": config.client_id,
+            "ledger": "primary", "source_scope": config.source_scope,
+            "capture_trade_import": config.capture_trade_import and CAPTURE_SCOPE in scope.split()}
 
 
 @router.get("/config")
 def native_config():
     config = mobile_config()
     return {"issuer": config.issuer, "resource": config.resource, "client_id": config.client_id,
-            "redirect_uri": REDIRECT, "scope": f"openid profile offline_access {SCOPE}"}
+            "redirect_uri": REDIRECT, "scope": f"openid profile offline_access {SCOPE}",
+            "capture_trade_scope": CAPTURE_SCOPE if config.capture_trade_import else None}
 
 
 @router.get("/me")
@@ -96,6 +107,52 @@ def trades(cursor: str | None = Query(None, max_length=80), q: str = Query("", m
     except ApplicationError as exc:
         raise HTTPException(400, "invalid trade cursor") from exc
     return {"records": [fields(row, TRADE_FIELDS) for row in page["records"]], "next_cursor": page["next_cursor"]}
+
+
+class CapturedTrade(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=75)
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    trade_time: str = Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+08:00$")
+    trade_type: str = Field(pattern=r"^(买入|卖出)$")
+    quantity: int = Field(strict=True, gt=0, le=2147483647)
+    price: Decimal = Field(gt=0, max_digits=14, decimal_places=4)
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=4)
+    broker_execution_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,48}$")
+    broker_order_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,48}$")
+
+
+class CapturedTrades(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rows: list[CapturedTrade] = Field(min_length=1, max_length=300)
+
+
+@router.post("/trades/capture")
+def import_capture(body: CapturedTrades, request: Request,
+                   source_scope: Annotated[str, Header(alias="X-Foliant-Source")],
+                   key: Annotated[str, Header(alias="Idempotency-Key", pattern=r"^ths_[a-f0-9]{64}$")]):
+    from application.runtime import get_application_services
+    from application.services import ApplicationError
+
+    identity = request.state.mobile_identity
+    if not identity["capture_trade_import"] or source_scope != identity["source_scope"]:
+        raise HTTPException(403, "trade import grant or ledger binding missing")
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    for index, row in enumerate(body.rows, 1):
+        try:
+            if datetime.fromisoformat(row.trade_time) > now:
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, f"第 {index} 行成交时间无效或晚于当前时间") from None
+    try:
+        return get_application_services().trade_entry.import_capture(
+            rows=[row.model_dump(mode="json", exclude_none=True) for row in body.rows],
+            actor_id="mobile:" + identity["source_scope"], idempotency_key=key,
+        )
+    except ApplicationError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
 
 
 @router.get("/trades/{trade_id}")

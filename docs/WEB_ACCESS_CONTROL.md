@@ -43,3 +43,5 @@ resource-level authorization.
 公开的 `GET /api/mobile/v1/config` 提供授权参数；同前缀的 `me`、`portfolio`、`trades`、`trades/{id}` 使用资源访问令牌。成交列表接受上一页返回的 cursor。组合中成本来自当前持仓，市值来自带估值日期的最近快照。无快照时 valuation 为 null。
 
 `/me` 返回 `source_scope`，授权后的读取响应通过 `X-Foliant-Source` 返回同一标识，并带有 `Cache-Control: no-store`。App 读取时核对响应来源。App 发送成交卡时同时携带稳定成交编号和此摘要。为 Losna 提供 `trades.get` 的 Foliant 进程须读取同一份本人账本配置。缺少绑定时，带来源的卡片无法通过核对。旧客户端的纯数字历史引用保留原有访问条件。
+
+同花顺摇一摇的成交录入由 `POST /api/mobile/v1/trades/capture` 提供。启用时在同一私有 JSON 设置 `"capture_trade_import": true`，并为该 public client 的 Foliant 资源登记 `portfolio.trade.import`。App 在用户首次选择录入时请求该额外授权。提交需要本人账本绑定、`X-Foliant-Source` 和稳定的 `Idempotency-Key`。服务按成交编号及精确成交字段核对已有记录，对新增成交原子更新持仓，并返回新增和跳过数量。

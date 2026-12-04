@@ -975,6 +975,71 @@ class TradeEntryService:
             portfolio_db=self._db(),
         )
 
+    def import_capture(self, *, rows: list[dict[str, Any]], actor_id: str,
+                       idempotency_key: str) -> dict[str, Any]:
+        """Record already executed stock fills from Shadow under the bound ledger."""
+        from portfolio.trade_import_service import prepare_trades, trade_execution_key
+
+        key = self._idempotency_key(idempotency_key)
+        action = "portfolio.trade-record.capture"
+        payload = {"rows": rows}
+        try:
+            claimed, existing = self.repository.claim_write(actor_id, action, key, payload)
+        except IdempotencyConflict as exc:
+            raise ApplicationError("idempotency_conflict", "这次采集与原请求不一致", status_code=409) from exc
+        if not claimed:
+            if not existing or existing.get("status") == "processing":
+                raise ApplicationError("write_in_progress", "这批成交正在处理，请稍后重试", status_code=409)
+            return existing
+
+        try:
+            db = self._db()
+            prepared = prepare_trades(rows=rows, portfolio_db=db, allow_name_refresh=False)
+            errors = prepared["errors"] or prepared["warnings"]
+            if errors:
+                raise ApplicationError("invalid_trade", errors[0], status_code=422)
+            batch = "ths_" + payload_hash([actor_id, key])
+            seen = set()
+            unnumbered = set()
+            executions = set()
+            for row in prepared["rows"]:
+                row.update(source="mobile:ths-shake", import_batch_id=batch, created_by_shadow_user_id=actor_id)
+                execution = row.get("broker_execution_id")
+                fill = tuple(row[field] for field in ("code", "trade_time", "trade_type", "quantity", "price"))
+                if fill in unnumbered or (not execution and fill in seen):
+                    raise ApplicationError("ambiguous_capture", "有同秒同价同量的成交缺少成交编号，请分辨后重新采集",
+                                           status_code=422)
+                seen.add(fill)
+                if not execution:
+                    unnumbered.add(fill)
+                # Broker execution numbers can be reused on a different trading day.
+                identity = (row["trade_time"][:10], row["code"], execution)
+                fingerprint = "ths:" + payload_hash(identity) if execution else trade_execution_key(row)
+                if fingerprint in executions:
+                    raise ApplicationError("ambiguous_capture", "本次采集有重复的成交编号，请核对采集内容",
+                                           status_code=422)
+                executions.add(fingerprint)
+                row["external_fingerprint"] = fingerprint
+
+            result = db.import_trades(prepared["rows"], match_capture=True)
+            if result["failed"]:
+                reason = (result.get("errors") or [""])[0]
+                message = {
+                    "capture_conflict": "发现无法唯一匹配的已有成交，请核对 Foliant 成交记录",
+                    "trade_no_position": "有卖出成交在 Foliant 中找不到可用持仓，请核对先前的买入",
+                    "trade_oversell": "有卖出成交超过 Foliant 当前持仓，请核对成交和持仓",
+                }.get(reason)
+                if message:
+                    raise ApplicationError(reason, message, status_code=409)
+                raise ApplicationError("capture_import_failed", "成交暂未确认入账，请稍后重试", status_code=503)
+            receipt = {"status": "complete", "batch_id": batch, "imported": result["imported"],
+                       "skipped_existing": result["skipped_existing"]}
+            self.repository.save_write_result(actor_id, action, key, payload, receipt)
+            return receipt
+        except Exception:
+            self.repository.release_write_claim(actor_id, action, key, payload)
+            raise
+
     @staticmethod
     def _parse_review_fields(fields: Mapping[str, Any]) -> tuple[list[dict[str, Any]] | None,
                                                                   str, bool]:
