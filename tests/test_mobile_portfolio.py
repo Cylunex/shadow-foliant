@@ -113,6 +113,38 @@ class MobilePortfolioTest(TestCase):
             self.assertEqual(response.json()["skipped_existing"], 1)
             importer.assert_called_once_with(rows=[fill], actor_id="mobile:" + ledger, idempotency_key=key)
 
+    def test_life_access_token_can_only_import_under_its_own_resource_for_the_same_owner(self):
+        resource = "https://life.example.com"
+        settings = dict(self.config, capture_trade_import=True, life_capture_resource=resource,
+                        life_capture_client_id="shadow-android")
+        self.config_path.write_text(json.dumps(settings))
+        fill = {"code": "002026", "trade_time": "2020-01-02T10:08:02+08:00",
+                "trade_type": "卖出", "quantity": 700, "price": "16.08"}
+        key = "ths_" + "a" * 64
+        life = {"aud": [resource], "client_id": "shadow-android", "scope": "openid profile", "jti": "life-token"}
+
+        def post(host="life.example.com", **changes):
+            token = self.header(**(life | changes))
+            return self.client.post(PREFIX + "/trades/capture",
+                headers=token | {"Host": host, "Idempotency-Key": key}, json={"rows": [fill]})
+
+        with patch("application.runtime.get_application_services") as runtime:
+            self.assertEqual(post(host="stock.example.com").status_code, 401)
+            self.assertEqual(post(sub="other").status_code, 403)
+            self.assertEqual(post(client_id="browser-app").status_code, 403)
+            self.assertEqual(post(aud=[resource, self.config["resource"]]).status_code, 401)
+            self.assertEqual(post(jti=None).status_code, 401)
+            self.assertEqual(self.client.get(PREFIX + "/portfolio",
+                headers=self.header(**life) | {"Host": "life.example.com"}).status_code, 401)
+            runtime.assert_not_called()
+            importer = runtime.return_value.trade_entry.import_capture
+            importer.return_value = {"status": "complete", "imported": 0, "skipped_existing": 1}
+            response = post()
+            self.assertEqual(response.status_code, 200, response.text)
+            ledger = MobileConfig(**settings).source_scope
+            self.assertEqual(response.headers["X-Foliant-Source"], ledger)
+            importer.assert_called_once_with(rows=[fill], actor_id="mobile:" + ledger, idempotency_key=key)
+
     def test_mobile_snapshots_and_observations_keep_dates_and_quality(self):
         headers = self.header()
         with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[

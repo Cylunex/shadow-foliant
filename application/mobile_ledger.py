@@ -15,6 +15,8 @@ class MobileConfig:
     resource: str
     owner_subject: str
     capture_trade_import: bool = False
+    life_capture_resource: str | None = None
+    life_capture_client_id: str | None = None
 
     @classmethod
     def load(cls):
@@ -25,11 +27,19 @@ class MobileConfig:
             required = (config.issuer, config.jwks_uri, config.client_id, config.resource, config.owner_subject)
             if not all(isinstance(value, str) and value.strip() for value in required) or type(config.capture_trade_import) is not bool:
                 raise ValueError("missing setting")
+            if bool(config.life_capture_resource) != bool(config.life_capture_client_id):
+                raise ValueError("incomplete Life capture binding")
+            if config.life_capture_client_id is not None and not isinstance(config.life_capture_client_id, str):
+                raise ValueError("invalid Life client")
             issuer = urlsplit(config.issuer)
             keys = urlsplit(config.jwks_uri)
-            for url in (issuer, keys, urlsplit(config.resource)):
+            life = urlsplit(config.life_capture_resource) if config.life_capture_resource else None
+            for url in (issuer, keys, urlsplit(config.resource), *([life] if life else [])):
                 if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment or url.query:
                     raise ValueError("invalid url")
+            if life and (life.path or config.life_capture_resource == config.resource or
+                         config.life_capture_client_id == config.client_id):
+                raise ValueError("Life capture requires a distinct resource and client")
             if (issuer.hostname, issuer.port or 443) != (keys.hostname, keys.port or 443):
                 raise ValueError("invalid key origin")
             return config

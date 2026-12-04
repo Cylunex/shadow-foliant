@@ -446,10 +446,12 @@ async def enforce_request_access(request: Request) -> Response | None:
     if access is Access.MOBILE:
         from fastapi import HTTPException
         from starlette.concurrency import run_in_threadpool
-        from webui.mobile_portfolio import mobile_config, authorize
+        from webui.mobile_portfolio import PREFIX, mobile_config, authorize
 
         def identity():
-            return authorize(request.headers.get("authorization", ""), mobile_config())
+            capture = request.method == "POST" and template == PREFIX + "/trades/capture"
+            host = request.headers.get("host", "") if capture else ""
+            return authorize(request.headers.get("authorization", ""), mobile_config(), capture_host=host)
 
         try:
             request.state.mobile_identity = await run_in_threadpool(identity)

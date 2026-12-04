@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 import re
 import sqlite3
+from urllib.parse import urlsplit
 from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
@@ -35,7 +36,11 @@ def signing_keys(url):
     return jwt.PyJWKClient(url, timeout=5)
 
 
-def authorize(authorization: str, config: MobileConfig):
+def authorize(authorization: str, config: MobileConfig, *, capture_host: str = ""):
+    life = bool(config.life_capture_resource and capture_host.lower() ==
+                urlsplit(config.life_capture_resource).netloc.lower())
+    audience = config.life_capture_resource if life else config.resource
+    client_id = config.life_capture_client_id if life else config.client_id
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token or len(token) > 16384:
         raise HTTPException(401, "bearer token required")
@@ -47,21 +52,22 @@ def authorize(authorization: str, config: MobileConfig):
         key = signing_keys(config.jwks_uri).get_signing_key_from_jwt(token)
         if getattr(key, "algorithm_name", algorithm) != algorithm:
             raise jwt.InvalidTokenError()
-        claims = jwt.decode(token, key.key, algorithms=[algorithm], audience=config.resource,
+        claims = jwt.decode(token, key.key, algorithms=[algorithm], audience=audience,
                             issuer=config.issuer, options={"require": ["exp", "iat", "iss", "sub", "aud", "client_id"]})
-        if claims["aud"] not in (config.resource, [config.resource]):
+        if claims["aud"] not in (audience, [audience]) or (life and not claims.get("jti")):
             raise jwt.InvalidTokenError()
     except jwt.PyJWKClientConnectionError:
         raise HTTPException(503, "identity service unavailable") from None
     except jwt.PyJWTError:
         raise HTTPException(401, "invalid access token") from None
     scope = claims.get("scope")
-    if (claims["client_id"] != config.client_id or claims["sub"] != config.owner_subject
-            or not isinstance(scope, str) or SCOPE not in scope.split()):
+    if (claims["client_id"] != client_id or claims["sub"] != config.owner_subject
+            or not isinstance(scope, str) or ("openid" if life else SCOPE) not in scope.split()):
         raise HTTPException(403, "personal ledger access denied")
-    return {"issuer": config.issuer, "sub": claims["sub"], "client_id": config.client_id,
+    return {"issuer": config.issuer, "sub": claims["sub"], "client_id": client_id,
             "ledger": "primary", "source_scope": config.source_scope,
-            "capture_trade_import": config.capture_trade_import and CAPTURE_SCOPE in scope.split()}
+            "capture_trade_import": config.capture_trade_import and (life or CAPTURE_SCOPE in scope.split()),
+            **({"life_capture": True} if life else {})}
 
 
 @router.get("/config")
@@ -131,13 +137,13 @@ class CapturedTrades(BaseModel):
 
 @router.post("/trades/capture")
 def import_capture(body: CapturedTrades, request: Request,
-                   source_scope: Annotated[str, Header(alias="X-Foliant-Source")],
-                   key: Annotated[str, Header(alias="Idempotency-Key", pattern=r"^ths_[a-f0-9]{64}$")]):
+                   key: Annotated[str, Header(alias="Idempotency-Key", pattern=r"^ths_[a-f0-9]{64}$")],
+                   source_scope: Annotated[str | None, Header(alias="X-Foliant-Source")] = None):
     from application.runtime import get_application_services
     from application.services import ApplicationError
 
     identity = request.state.mobile_identity
-    if not identity["capture_trade_import"] or source_scope != identity["source_scope"]:
+    if not identity["capture_trade_import"] or (not identity.get("life_capture") and source_scope != identity["source_scope"]):
         raise HTTPException(403, "trade import grant or ledger binding missing")
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     for index, row in enumerate(body.rows, 1):

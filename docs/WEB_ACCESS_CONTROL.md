@@ -45,3 +45,5 @@ resource-level authorization.
 `/me` 返回 `source_scope`，授权后的读取响应通过 `X-Foliant-Source` 返回同一标识，并带有 `Cache-Control: no-store`。App 读取时核对响应来源。App 发送成交卡时同时携带稳定成交编号和此摘要。为 Losna 提供 `trades.get` 的 Foliant 进程须读取同一份本人账本配置。缺少绑定时，带来源的卡片无法通过核对。旧客户端的纯数字历史引用保留原有访问条件。
 
 同花顺摇一摇的成交录入由 `POST /api/mobile/v1/trades/capture` 提供。启用时在同一私有 JSON 设置 `"capture_trade_import": true`，并为该 public client 的 Foliant 资源登记 `portfolio.trade.import`。App 在用户首次选择录入时请求该额外授权。提交需要本人账本绑定、`X-Foliant-Source` 和稳定的 `Idempotency-Key`。服务按成交编号及精确成交字段核对已有记录，对新增成交原子更新持仓，并返回新增和跳过数量。
+
+Shadow 也可在现有登录的 Life 资源下提交成交。配置 `life_capture_resource`（例如 `https://life.example.com`）与 `life_capture_client_id`，并仅在这个资源的域名上将 `/api/life/foliant/trades/capture` 转发到录入端点，保留 Life 的 Host。该入口要求令牌的签发方、唯一受众、原生客户端、已认证本人和令牌编号匹配。该会话适用于这个录入入口，两个入口共用账本和幂等回执。
