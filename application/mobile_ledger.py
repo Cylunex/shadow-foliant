@@ -17,6 +17,7 @@ class MobileConfig:
     capture_trade_import: bool = False
     life_capture_resource: str | None = None
     life_capture_client_id: str | None = None
+    shadow_portfolio_read: bool = False
 
     @classmethod
     def load(cls):
@@ -25,7 +26,9 @@ class MobileConfig:
             values = json.loads(Path(path).read_text(encoding="utf-8"))
             config = cls(**values)
             required = (config.issuer, config.jwks_uri, config.client_id, config.resource, config.owner_subject)
-            if not all(isinstance(value, str) and value.strip() for value in required) or type(config.capture_trade_import) is not bool:
+            if not all(isinstance(value, str) and value.strip() for value in required) or any(
+                type(flag) is not bool for flag in (config.capture_trade_import, config.shadow_portfolio_read)
+            ):
                 raise ValueError("missing setting")
             if bool(config.life_capture_resource) != bool(config.life_capture_client_id):
                 raise ValueError("incomplete Life capture binding")
@@ -34,6 +37,8 @@ class MobileConfig:
             issuer = urlsplit(config.issuer)
             keys = urlsplit(config.jwks_uri)
             life = urlsplit(config.life_capture_resource) if config.life_capture_resource else None
+            if config.shadow_portfolio_read and life is None:
+                raise ValueError("Shadow read requires an owner and resource binding")
             for url in (issuer, keys, urlsplit(config.resource), *([life] if life else [])):
                 if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment or url.query:
                     raise ValueError("invalid url")

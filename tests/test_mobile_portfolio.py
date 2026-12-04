@@ -163,6 +163,27 @@ class MobilePortfolioTest(TestCase):
             self.assertEqual(response.headers["X-Foliant-Source"], ledger)
             importer.assert_called_once_with(rows=[fill], actor_id="mobile:" + ledger, idempotency_key=key)
 
+    def test_shadow_account_can_read_only_on_the_bound_life_origin(self):
+        resource = "https://life.example.com"
+        settings = dict(self.config, life_capture_resource=resource, life_capture_client_id="shadow-android",
+                        shadow_portfolio_read=True)
+        self.config_path.write_text(json.dumps(settings))
+        life = dict(aud=[resource], client_id="shadow-android", scope=None, scp=["openid"], jti="shadow-token")
+
+        def read(host="life.example.com", **claims):
+            return self.client.get(PREFIX + "/me", headers=self.header(**(life | claims)) | {"Host": host})
+
+        response = read()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Foliant-Source"], MobileConfig(**settings).source_scope)
+        self.assertFalse(response.json()["capture_trade_import"])
+        self.assertEqual(read(host="stock.example.com").status_code, 401)
+        self.assertEqual(read(aud=[resource, settings["resource"]]).status_code, 401)
+        self.assertEqual(read(client_id=settings["client_id"]).status_code, 403)
+        self.assertEqual(read(sub="other").status_code, 403)
+        self.assertEqual(read(scp=["profile"]).status_code, 403)
+        self.assertEqual(self.client.get(PREFIX + "/me", headers=self.header()).status_code, 200)
+
     def test_mobile_snapshots_and_observations_keep_dates_and_quality(self):
         headers = self.header()
         with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[

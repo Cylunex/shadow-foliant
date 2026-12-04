@@ -450,8 +450,8 @@ async def enforce_request_access(request: Request) -> Response | None:
 
         def identity():
             capture = request.method == "POST" and template == PREFIX + "/trades/capture"
-            host = request.headers.get("host", "") if capture else ""
-            return authorize(request.headers.get("authorization", ""), mobile_config(), capture_host=host)
+            return authorize(request.headers.get("authorization", ""), mobile_config(),
+                             host=request.headers.get("host", ""), capture=capture)
 
         try:
             request.state.mobile_identity = await run_in_threadpool(identity)

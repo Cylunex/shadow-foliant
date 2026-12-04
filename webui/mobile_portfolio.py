@@ -53,9 +53,10 @@ def granted_scopes(claims):
     return from_string if from_string is not None else from_list or set()
 
 
-def authorize(authorization: str, config: MobileConfig, *, capture_host: str = ""):
-    life = bool(config.life_capture_resource and capture_host.lower() ==
+def authorize(authorization: str, config: MobileConfig, *, host: str = "", capture: bool = False):
+    life = bool(config.life_capture_resource and host.lower() ==
                 urlsplit(config.life_capture_resource).netloc.lower())
+    life = life and (capture or config.shadow_portfolio_read)
     audience = config.life_capture_resource if life else config.resource
     client_id = config.life_capture_client_id if life else config.client_id
     scheme, _, token = authorization.partition(" ")
@@ -83,8 +84,8 @@ def authorize(authorization: str, config: MobileConfig, *, capture_host: str = "
         raise HTTPException(403, "personal ledger access denied")
     return {"issuer": config.issuer, "sub": claims["sub"], "client_id": client_id,
             "ledger": "primary", "source_scope": config.source_scope,
-            "capture_trade_import": config.capture_trade_import and (life or CAPTURE_SCOPE in scopes),
-            **({"life_capture": True} if life else {})}
+            "capture_trade_import": config.capture_trade_import and (capture if life else CAPTURE_SCOPE in scopes),
+            **({"life_capture": True} if life and capture else {})}
 
 
 @router.get("/config")
