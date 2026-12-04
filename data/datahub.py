@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import time as _time
+import unicodedata
 from typing import Any, Callable, Dict, List, Tuple
 
 import _bootstrap  # noqa: F401
@@ -874,8 +875,8 @@ def stock_codes(names: List[str], allow_refresh: bool = True) -> Dict[str, str]:
     """按股票**精确名称**批量反查 6 位代码，供成交导入等低轮次 Agent 操作。
 
     优先使用日常行情已焐热的持久名称缓存；缺失时只批量加载一次 A 股代码表并缓存
-    30 天，不会为每个名称各发一次外部请求。重名或解析不到的名称不返回，由调用方
-    明确报错而不是猜代码。
+    30 天，不会为每个名称各发一次外部请求。禁止刷新时读取已发布的证券主数据。
+    忽略空格与字符宽度的展示差异，重名或无法解析的名称留给调用方核对。
     """
     requested = [str(name or '').strip() for name in (names or []) if str(name or '').strip()]
     if not requested:
@@ -886,27 +887,40 @@ def stock_codes(names: List[str], allow_refresh: bool = True) -> Dict[str, str]:
     if isinstance(cached, dict):
         master.update({str(k): str(v) for k, v in cached.items() if k and v})
 
-    def _reverse(source: Dict[str, str]) -> Dict[str, List[str]]:
-        reverse: Dict[str, List[str]] = {}
-        for code, name in source.items():
-            reverse.setdefault(str(name).strip(), []).append(_norm_code(code))
-        return reverse
+    def name_key(name: str) -> str:
+        return "".join(unicodedata.normalize("NFKC", name).split())
 
-    reverse = _reverse(master)
-    missing = [name for name in requested if len(set(reverse.get(name, []))) != 1]
-    if missing and allow_refresh:
+    reverse: Dict[str, set[str]] = {}
+
+    def add_names(entries):
+        for code, name in entries:
+            label, symbol = name_key(str(name)), _norm_code(code)
+            if label and symbol:
+                reverse.setdefault(label, set()).add(symbol)
+
+    add_names(master.items())
+    if allow_refresh and any(len(reverse.get(name_key(name), ())) != 1 for name in requested):
         fresh = _route('security_master', [('akshare', _security_master_akshare)], empty={}) or {}
         if isinstance(fresh, dict) and fresh:
             _cache_put(_SECURITY_MASTER_KEY, fresh, _SECURITY_MASTER_TTL)
             _name_remember({code: {'name': name} for code, name in fresh.items()})
+            reverse.clear()
             master.update(fresh)
-            reverse = _reverse(master)
+            add_names(master.items())
+    if not allow_refresh:
+        from data.research_store import ResearchStore
+        try:
+            universe = ResearchStore(ensure_schema=False).load_latest_universe()
+        except Exception:
+            universe = pd.DataFrame()
+        if not universe.empty:
+            add_names(universe[["symbol", "name"]].itertuples(index=False, name=None))
 
     out: Dict[str, str] = {}
     for name in requested:
-        codes = sorted(set(c for c in reverse.get(name, []) if c))
+        codes = reverse.get(name_key(name), set())
         if len(codes) == 1:
-            out[name] = codes[0]
+            out[name] = next(iter(codes))
     return out
 
 

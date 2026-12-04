@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+import pandas as pd
 
 import _bootstrap  # noqa: F401  保持与 MCP 入口相同的扁平模块路径
 from portfolio.trade_import_service import (
@@ -30,6 +31,22 @@ class _FakePortfolioDB:
 
 
 class TradeImportServiceTests(unittest.TestCase):
+    def test_compact_mobile_trade_resolves_width_and_spaces_using_published_master(self):
+        master = pd.DataFrame({"symbol": ["000725", "200725", "000001", "000002"],
+                               "name": ["京东方Ａ", "京东方Ｂ", "示例 A", "示例Ａ"]})
+        base = dict(trade_type="买入", quantity=100, price=4, trade_time="2026-12-04T10:00:00+08:00")
+        with patch("datahub._name_map", return_value={}), patch("datahub._cache_get", return_value=None), \
+                patch("data.research_store.ResearchStore.load_latest_universe", return_value=master), \
+                patch("datahub._security_master_akshare", side_effect=AssertionError("unexpected network access")):
+            ready = prepare_trades([dict(base, name="京东方 A"), dict(base, name="京东方 B")],
+                                   portfolio_db=_FakePortfolioDB(), allow_name_refresh=False)
+            self.assertEqual(ready["errors"], [])
+            self.assertEqual([row["code"] for row in ready["rows"]], ["000725", "200725"])
+            ambiguous = prepare_trades([dict(base, name="示例 A")],
+                                       portfolio_db=_FakePortfolioDB(), allow_name_refresh=False)
+            self.assertEqual(ambiguous["rows"], [])
+            self.assertEqual(ambiguous["unresolved"], ["示例 A"])
+
     def test_trade_time_normalizes_offsets_and_naive_shanghai_before_storage(self):
         base = {'code': '600519', 'name': '测试', 'trade_type': '买入',
                 'quantity': 100, 'price': 10}
