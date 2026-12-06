@@ -91,7 +91,7 @@ class MobilePortfolioTest(TestCase):
             self.assertIsNone(self.client.get(PREFIX+"/portfolio", headers=headers).json()["valuation"])
 
     def test_all_private_reads_enforce_owner_client_type_scope_and_audience(self):
-        for path in ["/me", "/portfolio", "/trades", "/trades/19", "/snapshots", "/funds", "/funds/000002/history", "/fund-plans", "/intraday", "/market-briefing"]:
+        for path in ["/me", "/portfolio", "/portfolio/combined", "/trades", "/trades/19", "/snapshots", "/funds", "/funds/000002/history", "/fund-plans", "/intraday", "/market-briefing"]:
             for headers, status in [({},401), (self.header(sub="owner-b"),403), (self.header(client_id="other"),403),
                                     (self.header(scope="openid"),403), (self.header(typ="JWT"),401),
                                     (self.header(exp=1),401), (self.header(aud="https://other.example.com"),401),
@@ -221,6 +221,107 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual(result["pending"][0]["status"], "partial")
         self.assertNotIn("rule", result["pending"][0])
         self.assertNotIn("account", result["plans"][0])
+
+    def test_combined_assets_use_confirmed_cash_and_exclude_potential_cross_book_duplicates(self):
+        stocks = [{"code": "000001", "mv": "120.04", "quote_as_of": "2026-11-29T20:00:00Z"},
+                  {"code": "510000", "mv": "50", "valuation_date": "2026-11-28"},
+                  {"code": "000003", "mv": None}]
+        funds = {"holdings": [{"code": "510000", "shares": 25, "mv": "50.01", "nav_date": "2026-11-27"},
+                             {"code": "000002", "shares": 2, "mv": "5", "profile": {"currency": "USD"}},
+                             {"code": "000004", "shares": 0, "mv": 0}]}
+        with patch("webui.mobile_portfolio.summary", return_value={"holdings": stocks}), patch(
+            "fund.fund_service.holdings_snapshot", return_value=funds
+        ), patch("webui.mobile_assets._cash", return_value={"status": "confirmed", "amount": "30.07", "as_of": "2026-11-28"}):
+            response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header())
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["known_total"], "200.12")
+        self.assertIsNone(result["total"])
+        stocks, funds, cash = result["components"]
+        self.assertEqual((stocks["valued_count"], stocks["excluded_count"], stocks["as_of_to"]), (1, 1, "2026-11-30"))
+        self.assertEqual((funds["position_count"], funds["amount"]), (2, "50.01"))
+        self.assertEqual((cash["status"], cash["amount"]), ("complete", "30.07"))
+
+    def test_combined_assets_report_verified_empty_positions_separately_from_missing_cash(self):
+        with patch("webui.mobile_portfolio.summary", return_value={"holdings": []}), patch(
+            "fund.fund_service.holdings_snapshot", return_value={"holdings": []}
+        ), patch("webui.mobile_assets._cash") as cash:
+            cash.return_value = {"status": "confirmed", "amount": "0", "as_of": "2024-01-02"}
+            response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
+            self.assertEqual((response["status"], response["total"]), ("complete", "0.00"))
+            cash.return_value = {"status": "ambiguous", "as_of": "2024-01-02"}
+            response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
+            self.assertIsNone(response["total"])
+            self.assertEqual(response["components"][2]["reason"], "ambiguous")
+
+    def test_mobile_occurrence_actions_require_authority_and_commit_receipt_once(self):
+        import fund_db
+        from fund.fund_ledger import _save, read
+
+        settings = dict(self.config, fund_occurrence_write=True, shadow_portfolio_read=True,
+                        life_capture_resource="https://life.example.com", life_capture_client_id="shadow-android")
+        self.config_path.write_text(json.dumps(settings))
+        scope = "portfolio.read portfolio.fund.occurrence.write"
+        binding = MobileConfig(**settings).source_scope
+        db_file = str(Path(self.temporary.name) / "occurrences.db")
+        first, second = "a" * 64, "b" * 64
+        receipt = {"amount": "50.00", "nav": "1.2", "shares": "40", "fee": "2",
+                   "application_date": "2024-05-01", "nav_date": "2024-05-01",
+                   "confirmation_date": "2024-05-02", "settlement_date": "2024-05-01"}
+
+        def submit(key, body, token=None, source=binding, seq="1"):
+            token = token if token is not None else self.header(scope=scope)
+            return self.client.post(PREFIX + f"/fund-occurrences/{key}/action", json=body,
+                                    headers=token | {"X-Foliant-Source": source, "Idempotency-Key": "dca_" + seq * 32})
+
+        with patch.object(fund_db, "_conn", side_effect=lambda: sqlite3.connect(db_file)), patch.object(fund_db, "is_postgres", return_value=False):
+            fund_db.init_db()
+            with sqlite3.connect(db_file) as db:
+                for key in (first, second):
+                    _save(db.cursor(), "occurrence", key, {
+                        "occurrence_id": key, "code": "000001", "plan_id": 1, "execution_date": "2024-05-01",
+                        "scheduled_date": "2024-05-01", "amount": "100", "status": "pending",
+                        "account": "fixture-account", "channel": "fixture-channel",
+                    })
+
+            def pending(token):
+                return self.client.get(PREFIX + "/fund-plans", headers=token).json()["pending"]
+
+            self.assertEqual(pending(self.header())[0]["actions"], [])
+            self.assertNotIn("revision", pending(self.header())[0])
+            before = {row["occurrence_id"]: row for row in pending(self.header(scope=scope))}
+            self.assertEqual(before[first]["actions"], ["confirm", "skip"])
+            body = {"action": "confirm", "revision": before[first]["revision"], "receipt": receipt}
+            self.assertEqual(submit(first, body, self.header()).status_code, 403)
+            self.assertEqual(submit(first, body, source="unbound").status_code, 403)
+            self.assertEqual(submit(first, dict(body, receipt=None)).status_code, 422)
+            self.assertEqual(submit(first, dict(body, receipt=dict(receipt, shares="37"))).status_code, 422)
+            self.assertFalse(read(["000001"])["transactions"])
+
+            saved = submit(first, body)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(saved.json(), {"occurrence_id": first, "status": "partial", "confirmed_amount": "50.00"})
+            self.assertEqual(submit(first, body).json(), saved.json())
+            self.assertEqual(submit(first, body, seq="2").status_code, 409)
+            partial = {row["occurrence_id"]: row for row in pending(self.header(scope=scope))}[first]
+            self.assertEqual(partial["actions"], ["confirm"])
+            self.assertEqual(submit(first, {"action": "skip", "revision": partial["revision"]}, seq="3").status_code, 409)
+            self.assertEqual(submit(first, dict(body, revision=partial["revision"]), seq="4").status_code, 409)
+
+            shared = self.header(aud=[settings["life_capture_resource"]], client_id="shadow-android",
+                                 scope=None, scp=["openid"], jti="shadow-test") | {"Host": "life.example.com"}
+            skipped = submit(second, {"action": "skip", "revision": before[second]["revision"]}, shared, seq="5")
+            self.assertEqual(skipped.status_code, 200, skipped.text)
+            self.assertEqual(skipped.json()["status"], "cancelled")
+            self.assertEqual([row["occurrence_id"] for row in pending(shared)], [first])
+            cleared = submit(first, dict(body, revision=partial["revision"],
+                                          receipt=dict(receipt, external_id="fixture-next")), seq="6")
+            self.assertEqual(cleared.status_code, 200, cleared.text)
+            self.assertEqual(cleared.json()["status"], "confirmed")
+            self.assertEqual(pending(shared), [])
+            transactions = read(["000001"])["transactions"]
+            self.assertEqual(len(transactions), 2)
+            self.assertEqual({(t["account"], t["channel"]) for t in transactions}, {("fixture-account", "fixture-channel")})
 
     def test_native_fund_reads_follow_persisted_ledger_and_pending_occurrences(self):
         import fund_db

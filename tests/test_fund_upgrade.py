@@ -96,6 +96,26 @@ def nav(values, dates=None, **columns):
     return f
 
 
+def test_mobile_confirmation_serializes_concurrent_retries(db):
+    from fund.occurrence_actions import resolve
+
+    identity = "a" * 64
+    item = {"occurrence_id": identity, "status": "pending", "code": "000091", "execution_date": "2024-01-02", "amount": "100"}
+    ledger.save("occurrence", identity, item)
+    trade = {"amount": "100", "nav": "2", "shares": "50", "fee": "0",
+             "application_date": "2024-01-02", "nav_date": "2024-01-02",
+             "confirmation_date": "2024-01-03", "settlement_date": "2024-01-02"}
+
+    def submit(_):
+        return resolve(identity, action="confirm", revision=contracts.fingerprint(item),
+                       trade=trade, source_scope="portfolio-test", request_key="dca_fixture")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as callers:
+        results = list(callers.map(submit, range(2)))
+    assert results[0] == results[1] == {"occurrence_id": identity, "status": "confirmed", "confirmed_amount": "100.00"}
+    assert len(ledger.read(["000091"])["transactions"]) == 1
+
+
 def test_dividend_split_returns_and_contribution_drawdown():
     f = nav([1.0, 0.9], cash_dividend=[0.0, 0.1])
     assert fund_metrics.evaluate(f)["total_return"] == pytest.approx(0.0)

@@ -41,10 +41,12 @@ ROUTE_POLICIES: dict[tuple[str, str], Access] = {}
 _add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/healthz", "/api/health", "/auth/login", "/auth/callback")
 _add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/api/mobile/v1/config")
 _add(ROUTE_POLICIES, Access.MOBILE, "GET", "/api/mobile/v1/me", "/api/mobile/v1/portfolio",
+     "/api/mobile/v1/portfolio/combined",
      "/api/mobile/v1/trades", "/api/mobile/v1/trades/{trade_id}",
      "/api/mobile/v1/snapshots", "/api/mobile/v1/funds", "/api/mobile/v1/funds/{code}/history",
      "/api/mobile/v1/fund-plans", "/api/mobile/v1/intraday", "/api/mobile/v1/market-briefing")
-_add(ROUTE_POLICIES, Access.MOBILE, "POST", "/api/mobile/v1/trades/capture")
+_add(ROUTE_POLICIES, Access.MOBILE, "POST", "/api/mobile/v1/trades/capture",
+     "/api/mobile/v1/fund-occurrences/{occurrence_id}/action")
 _add(ROUTE_POLICIES, Access.READY, "GET", "/readyz", "/research-readyz",
      "/data-readyz", "/selection-readyz")
 _add(ROUTE_POLICIES, Access.USER, "GET", "/api/auth/me")

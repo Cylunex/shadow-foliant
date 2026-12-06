@@ -285,6 +285,11 @@ def rebalance_preview(snapshot, targets, available_cash, *, fee_rules=None, allo
             'orders':orders,'as_of':snapshot['as_of'],'execution':'preview_only'}
 
 
+def potential_fund_duplicate(stock, fund_codes):
+    code = str(stock["code"])
+    return code in fund_codes and (code.startswith(("15", "16", "5")) or stock.get("asset_type") == "fund")
+
+
 def merge_market_values(funds,stocks,stock_date,as_of):
     """Combine dated valuations; ambiguous cross-book duplicates stay out of totals."""
     funds_by_code={h['code']:h for h in funds}
@@ -296,7 +301,7 @@ def merge_market_values(funds,stocks,stock_date,as_of):
         details.append({'code':h['code'],'value':h['mv'],'as_of':h.get('nav_date'),'basis':'confirmed_nav'})
     for h in stocks:
         code=str(h['code'])
-        if code in funds_by_code and (code.startswith(('15','16','5')) or h.get('asset_type')=='fund'):
+        if potential_fund_duplicate(h, funds_by_code):
             excluded.append({'code':code,'reason':'基金与股票账本存在同标的，需核对账户身份后合并'});continue
         if h.get('price_source') not in (None,'quote') or h.get('mv') is None:
             missing.append(code);continue

@@ -66,11 +66,12 @@ class AccountReconciliation:
                 "confirmations": confirmations, "scope": "confirmed_inputs_only",
                 "completeness_inferred": False}
 
-    def latest_cash_balance(self, *, owner):
+    def latest_cash_balance(self, *, owner, through=None):
         """Return one explicit confirmed cash balance, never a derived estimate."""
         balances = [
             row for row in self.repo.list("account_fact", owner=owner, limit=2000)
             if row.get("kind") == "cash_balance" and row.get("date")
+            and (through is None or str(row["date"]) <= through)
         ]
         if not balances:
             return {"status": "missing", "amount": None, "as_of": None,

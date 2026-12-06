@@ -412,81 +412,85 @@ def preview(rows):
 
 def commit(rows, expected=None):
     with transaction(True) as cur:
-        result = _preview(cur, rows, expected)
-        for code, opening in result["openings"].items():
-            cur.execute(
-                "INSERT INTO fund_ledger_openings(code,payload) VALUES (?,?) ON CONFLICT(code) DO NOTHING",
-                (code, json.dumps(opening, ensure_ascii=False)),
-            )
-        for event in result["events"]:
-            cur.execute(
-                "INSERT INTO fund_ledger_events(event_id,account,code,event_date,payload) VALUES (?,?,?,?,?)",
-                (
-                    event["event_id"],
-                    event["account"],
-                    event["code"],
-                    event["confirmation_date"],
-                    json.dumps(event, ensure_ascii=False),
-                ),
-            )
-        affected = {
-            e.get("occurrence_id")
-            for e in result["transactions"]
-            if e.get("occurrence_id")
-        }
-        affected.update(
-            e.get("occurrence_id") for e in result["events"] if e.get("occurrence_id")
-        )
-        cur.execute(
-            "SELECT item_key,payload FROM fund_workspace WHERE kind='occurrence'"
-        )
-        for key, payload in cur.fetchall():
-            item = json.loads(payload)
-            prior_ids = set(item.get("event_ids", []))
-            if key not in affected and not prior_ids.intersection(
-                result["reversed_ids"]
-            ):
-                continue
-            matches = [
-                e for e in result["transactions"] if e.get("occurrence_id") == key
-            ]
-            for event in matches:
-                if event["confirmation_date"] < item["execution_date"]:
-                    raise ValueError("成交确认早于计划执行日")
-                if (
-                    item["code"] != event["code"]
-                    or item.get("account", "default") != event["account"]
-                    or item.get("channel", "default") != event["channel"]
-                    or event["txn_type"] not in BUY
-                ):
-                    raise ValueError("成交与计划账户/基金/类型不匹配")
-                if item["status"] in ("cancelled", "failed"):
-                    raise ValueError("已撤销/失败事项不能确认成交")
-            confirmed = sum(D(str(e["amount"])) for e in matches)
-            if confirmed > D(str(item["amount"])) + D(".01"):
-                raise ValueError("累计成交金额超过计划金额")
-            item.update(
-                status="confirmed"
-                if confirmed >= D(str(item["amount"])) - D(".01")
-                else "partial"
-                if confirmed
-                else "pending",
-                confirmed_amount=str(confirmed),
-                event_ids=[e["event_id"] for e in matches],
-            )
-            _save(cur, "occurrence", key, item)
-        # A bogus occurrence reference must roll back both events and holdings.
-        for event in result["events"]:
-            if event.get("occurrence_id"):
-                cur.execute(
-                    "SELECT 1 FROM fund_workspace WHERE kind='occurrence' AND item_key=?",
-                    (event["occurrence_id"],),
-                )
-                if not cur.fetchone():
-                    raise ValueError("定投事项不存在")
-        project(cur, result["positions"], result["openings"])
-        return {k: v for k, v in result.items() if k not in ("openings", "events")}
+        return commit_in_transaction(cur, rows, expected)
 
+
+def commit_in_transaction(cur, rows, expected=None):
+    """Apply fund events under the caller’s fund-ledger write transaction."""
+    result = _preview(cur, rows, expected)
+    for code, opening in result["openings"].items():
+        cur.execute(
+            "INSERT INTO fund_ledger_openings(code,payload) VALUES (?,?) ON CONFLICT(code) DO NOTHING",
+            (code, json.dumps(opening, ensure_ascii=False)),
+        )
+    for event in result["events"]:
+        cur.execute(
+            "INSERT INTO fund_ledger_events(event_id,account,code,event_date,payload) VALUES (?,?,?,?,?)",
+            (
+                event["event_id"],
+                event["account"],
+                event["code"],
+                event["confirmation_date"],
+                json.dumps(event, ensure_ascii=False),
+            ),
+        )
+    affected = {
+        e.get("occurrence_id")
+        for e in result["transactions"]
+        if e.get("occurrence_id")
+    }
+    affected.update(
+        e.get("occurrence_id") for e in result["events"] if e.get("occurrence_id")
+    )
+    cur.execute(
+        "SELECT item_key,payload FROM fund_workspace WHERE kind='occurrence'"
+    )
+    for key, payload in cur.fetchall():
+        item = json.loads(payload)
+        prior_ids = set(item.get("event_ids", []))
+        if key not in affected and not prior_ids.intersection(
+            result["reversed_ids"]
+        ):
+            continue
+        matches = [
+            e for e in result["transactions"] if e.get("occurrence_id") == key
+        ]
+        for event in matches:
+            if event["confirmation_date"] < item["execution_date"]:
+                raise ValueError("成交确认早于计划执行日")
+            if (
+                item["code"] != event["code"]
+                or item.get("account", "default") != event["account"]
+                or item.get("channel", "default") != event["channel"]
+                or event["txn_type"] not in BUY
+            ):
+                raise ValueError("成交与计划账户/基金/类型不匹配")
+            if item["status"] in ("cancelled", "failed"):
+                raise ValueError("已撤销/失败事项不能确认成交")
+        confirmed = sum(D(str(e["amount"])) for e in matches)
+        if confirmed > D(str(item["amount"])) + D(".01"):
+            raise ValueError("累计成交金额超过计划金额")
+        item.update(
+            status="confirmed"
+            if confirmed >= D(str(item["amount"])) - D(".01")
+            else "partial"
+            if confirmed
+            else "pending",
+            confirmed_amount=str(confirmed),
+            event_ids=[e["event_id"] for e in matches],
+        )
+        _save(cur, "occurrence", key, item)
+    # A bogus occurrence reference must roll back both events and holdings.
+    for event in result["events"]:
+        if event.get("occurrence_id"):
+            cur.execute(
+                "SELECT 1 FROM fund_workspace WHERE kind='occurrence' AND item_key=?",
+                (event["occurrence_id"],),
+            )
+            if not cur.fetchone():
+                raise ValueError("定投事项不存在")
+    project(cur, result["positions"], result["openings"])
+    return {k: v for k, v in result.items() if k not in ("openings", "events")}
 
 def project(cur, positions, codes):
     for code in codes:

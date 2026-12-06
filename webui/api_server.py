@@ -98,7 +98,8 @@ async def _no_store_static(request, call_next):
 @app.middleware("http")
 async def _authorize_requests(request: Request, call_next):
     capture_import = request.method == "POST" and request.url.path == "/api/mobile/v1/trades/capture"
-    if capture_import or request.url.path.startswith("/api/machine/v1/agent/"):
+    fund_action = request.method == "POST" and request.url.path.startswith("/api/mobile/v1/fund-occurrences/")
+    if capture_import or fund_action or request.url.path.startswith("/api/machine/v1/agent/"):
         try:
             content_length = int(request.headers.get("content-length") or 0)
         except ValueError:
@@ -111,6 +112,8 @@ async def _authorize_requests(request: Request, call_next):
             maximum = 65536
         if capture_import:
             maximum = 96_000
+        if fund_action:
+            maximum = 4096
         if content_length > maximum:
             return JSONResponse(
                 {"ok": False, "error": {"code": "request_too_large",

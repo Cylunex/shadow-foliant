@@ -7,23 +7,24 @@ import re
 import sqlite3
 from urllib.parse import urlsplit
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Annotated
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 from application.mobile_ledger import MobileConfig
 from webui.portfolio_quotes import portfolio_quote_time, portfolio_quotes
 
 import jwt
-from fastapi import APIRouter, Header, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PREFIX = "/api/mobile/v1"
 SCOPE = "portfolio.read"
 CAPTURE_SCOPE = "portfolio.trade.import"
+FUND_OCCURRENCE_SCOPE = "portfolio.fund.occurrence.write"
 REDIRECT = "com.shadow.app:/foliant/oauth2redirect"
 router = APIRouter(prefix=PREFIX)
-MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing")
+MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets")
 
 
 def mobile_config():
@@ -85,6 +86,7 @@ def authorize(authorization: str, config: MobileConfig, *, host: str = "", captu
     return {"issuer": config.issuer, "sub": claims["sub"], "client_id": client_id,
             "ledger": "primary", "source_scope": config.source_scope,
             "capture_trade_import": config.capture_trade_import and (capture if life else CAPTURE_SCOPE in scopes),
+            "fund_occurrence_write": config.fund_occurrence_write and (life or FUND_OCCURRENCE_SCOPE in scopes),
             **({"life_capture": True} if life and capture else {})}
 
 
@@ -93,7 +95,8 @@ def native_config():
     config = mobile_config()
     return {"issuer": config.issuer, "resource": config.resource, "client_id": config.client_id,
             "redirect_uri": REDIRECT, "scope": f"openid profile offline_access {SCOPE}",
-            "capture_trade_scope": CAPTURE_SCOPE if config.capture_trade_import else None}
+            "capture_trade_scope": CAPTURE_SCOPE if config.capture_trade_import else None,
+            "fund_occurrence_scope": FUND_OCCURRENCE_SCOPE if config.fund_occurrence_write else None}
 
 
 @router.get("/me")
@@ -283,19 +286,93 @@ def funds():
     return result
 
 
+@router.get("/portfolio/combined")
+def combined():
+    from fund.fund_service import holdings_snapshot
+    from webui.mobile_assets import combined_overview
+
+    return combined_overview(summary, holdings_snapshot)
+
+
 @router.get("/fund-plans")
-def fund_plans():
+def fund_plans(request: Request):
     import fund_db
+    from fund.fund_contracts import fingerprint, now
     from fund.fund_service import pending_plans
+    from fund.occurrence_actions import actions_for
 
     plans = ("id", "code", "name", "enabled", "period", "day_of", "amount", "anchor_date", "schedule_status")
-    due = ("occurrence_id", "plan_id", "code", "name", "amount", "scheduled_date", "execution_date", "status")
+    due = ("occurrence_id", "plan_id", "code", "name", "amount", "scheduled_date", "execution_date", "status", "confirmed_amount")
     with existing_fund_storage():
         scheduled = fund_db.get_plans()
         pending = sorted(pending_plans(), key=lambda row: (str(row.get("execution_date") or ""),
                                                             str(row.get("occurrence_id") or "")))
-    return {"currency": "CNY", "plans": [fields(plan, plans) for plan in scheduled],
-            "pending": [fields(item, due) for item in pending]}
+    can_write = request.state.mobile_identity["fund_occurrence_write"]
+    today = now()[:10]
+    rows = []
+    for item in pending:
+        row = fields(item, due)
+        key = item.get("occurrence_id")
+        actions = actions_for(item, today) if can_write and isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key) else []
+        row["actions"] = actions
+        if actions:
+            row["revision"] = fingerprint(item)
+        rows.append(row)
+    return {"currency": "CNY", "plans": [fields(plan, plans) for plan in scheduled], "pending": rows}
+
+
+class FundReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    nav: Decimal = Field(gt=0, max_digits=14, decimal_places=6)
+    shares: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    fee: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+    application_date: date
+    nav_date: date
+    confirmation_date: date
+    settlement_date: date
+    external_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:-]{1,96}$")
+
+
+class FundOccurrenceAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["confirm", "skip"]
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    receipt: FundReceipt | None = None
+
+    @model_validator(mode="after")
+    def check_receipt(self):
+        if (self.receipt is not None) != (self.action == "confirm"):
+            raise ValueError("confirmation requires a receipt")
+        return self
+
+
+@router.post("/fund-occurrences/{occurrence_id}/action")
+def fund_occurrence_action(
+    occurrence_id: Annotated[str, Path(pattern=r"^[a-f0-9]{64}$")], body: FundOccurrenceAction, request: Request,
+    key: Annotated[str, Header(alias="Idempotency-Key", pattern=r"^dca_[a-f0-9]{32}$")],
+    source_scope: Annotated[str | None, Header(alias="X-Foliant-Source")] = None,
+):
+    from fund.occurrence_actions import OccurrenceConflict, OccurrenceMissing, resolve
+
+    identity = request.state.mobile_identity
+    if not identity["fund_occurrence_write"] or source_scope != identity["source_scope"]:
+        raise HTTPException(403, "当前投资授权不允许处理定投期次")
+    try:
+        with existing_fund_storage():
+            return resolve(
+                occurrence_id, action=body.action, revision=body.revision,
+                trade=body.receipt.model_dump(mode="json", exclude_none=True) if body.receipt else None,
+                source_scope=source_scope, request_key=key,
+            )
+    except OccurrenceMissing as exc:
+        raise HTTPException(404, str(exc)) from None
+    except OccurrenceConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.get("/intraday")

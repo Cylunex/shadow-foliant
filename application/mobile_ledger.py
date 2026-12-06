@@ -18,6 +18,7 @@ class MobileConfig:
     life_capture_resource: str | None = None
     life_capture_client_id: str | None = None
     shadow_portfolio_read: bool = False
+    fund_occurrence_write: bool = False
 
     @classmethod
     def load(cls):
@@ -27,7 +28,7 @@ class MobileConfig:
             config = cls(**values)
             required = (config.issuer, config.jwks_uri, config.client_id, config.resource, config.owner_subject)
             if not all(isinstance(value, str) and value.strip() for value in required) or any(
-                type(flag) is not bool for flag in (config.capture_trade_import, config.shadow_portfolio_read)
+                type(flag) is not bool for flag in (config.capture_trade_import, config.shadow_portfolio_read, config.fund_occurrence_write)
             ):
                 raise ValueError("missing setting")
             if bool(config.life_capture_resource) != bool(config.life_capture_client_id):
