@@ -86,7 +86,8 @@ def authorize(authorization: str, config: MobileConfig, *, host: str = "", captu
     return {"issuer": config.issuer, "sub": claims["sub"], "client_id": client_id,
             "ledger": "primary", "source_scope": config.source_scope,
             "capture_trade_import": config.capture_trade_import and (capture if life else CAPTURE_SCOPE in scopes),
-            "fund_occurrence_write": config.fund_occurrence_write and (life or FUND_OCCURRENCE_SCOPE in scopes),
+            "fund_occurrence_write": config.fund_occurrence_write and
+            (life or config.native_fund_occurrence_write and FUND_OCCURRENCE_SCOPE in scopes),
             **({"life_capture": True} if life and capture else {})}
 
 
@@ -96,7 +97,7 @@ def native_config():
     return {"issuer": config.issuer, "resource": config.resource, "client_id": config.client_id,
             "redirect_uri": REDIRECT, "scope": f"openid profile offline_access {SCOPE}",
             "capture_trade_scope": CAPTURE_SCOPE if config.capture_trade_import else None,
-            "fund_occurrence_scope": FUND_OCCURRENCE_SCOPE if config.fund_occurrence_write else None}
+            "fund_occurrence_scope": FUND_OCCURRENCE_SCOPE if config.fund_occurrence_write and config.native_fund_occurrence_write else None}
 
 
 @router.get("/me")

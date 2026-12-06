@@ -254,11 +254,26 @@ class MobilePortfolioTest(TestCase):
             self.assertIsNone(response["total"])
             self.assertEqual(response["components"][2]["reason"], "ambiguous")
 
+    def test_shared_occurrence_write_does_not_require_or_advertise_an_unregistered_native_scope(self):
+        settings = dict(self.config, fund_occurrence_write=True, shadow_portfolio_read=True,
+                        life_capture_resource="https://life.example.com", life_capture_client_id="shadow-android")
+        self.config_path.write_text(json.dumps(settings))
+        shared = self.header(aud=[settings["life_capture_resource"]], client_id="shadow-android",
+                             scope="openid", jti="shadow-test") | {"Host": "life.example.com"}
+        self.assertTrue(self.client.get(PREFIX + "/me", headers=shared).json()["fund_occurrence_write"])
+        self.assertIsNone(self.client.get(PREFIX + "/config").json()["fund_occurrence_scope"])
+        native = self.header(scope="portfolio.read portfolio.fund.occurrence.write")
+        self.assertFalse(self.client.get(PREFIX + "/me", headers=native).json()["fund_occurrence_write"])
+        self.config_path.write_text(json.dumps(dict(settings, native_fund_occurrence_write=True)))
+        self.assertEqual(self.client.get(PREFIX + "/config").json()["fund_occurrence_scope"],
+                         "portfolio.fund.occurrence.write")
+        self.assertTrue(self.client.get(PREFIX + "/me", headers=native).json()["fund_occurrence_write"])
+
     def test_mobile_occurrence_actions_require_authority_and_commit_receipt_once(self):
         import fund_db
         from fund.fund_ledger import _save, read
 
-        settings = dict(self.config, fund_occurrence_write=True, shadow_portfolio_read=True,
+        settings = dict(self.config, fund_occurrence_write=True, native_fund_occurrence_write=True, shadow_portfolio_read=True,
                         life_capture_resource="https://life.example.com", life_capture_client_id="shadow-android")
         self.config_path.write_text(json.dumps(settings))
         scope = "portfolio.read portfolio.fund.occurrence.write"

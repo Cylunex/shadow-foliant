@@ -8,7 +8,7 @@
 
 `POST /api/mobile/v1/fund-occurrences/{occurrence_id}/action` 需要本人账号、独立写入授权、`X-Foliant-Source` 和 `Idempotency-Key`。请求包含 `action`、期次 `revision`。确认时还需要渠道回执中的实际金额、净值、份额、费用、申请日、净值日、确认日和扣款日，可提供外部回执编号。服务端沿用期次保存的基金、账户和渠道绑定，并在一个事务中写入实际成交、更新期次和保存幂等回执。跳过把尚无成交的期次设为已取消，不产生基金流水。部分确认期次可以继续录入回执。
 
-私有移动配置需显式设置 `fund_occurrence_write`。独立投资授权的原生客户端还须由发行方登记 `portfolio.fund.occurrence.write`。统一 Shadow 登录沿用 `shadow_portfolio_read` 启用的本人主体、受众和原生客户端绑定，再由该开关授予期次写入。能力关闭或令牌缺少权限时，期次仍可只读浏览。
+私有移动配置需显式设置 `fund_occurrence_write`。统一 Shadow 登录沿用 `shadow_portfolio_read` 启用的本人主体、受众和原生客户端绑定。独立投资授权的客户端还须由发行方登记 `portfolio.fund.occurrence.write`，并设置 `native_fund_occurrence_write` 后才会声明和接受该范围。能力关闭或令牌缺少权限时，期次仍可只读浏览。
 
 ## 上线时的入口映射
 
