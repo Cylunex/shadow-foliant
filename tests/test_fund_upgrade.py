@@ -26,6 +26,18 @@ from fund.fund_calendar import executions
 from fund.fund_returns import return_frame
 
 
+def test_purchase_accepts_exact_hundredth_share_truncation():
+    receipt = {
+        "code": "000001", "txn_type": "定投", "trade_date": "2024-01-02",
+        "amount": "1000.00", "nav": "6.50", "shares": "153.84", "fee": "0",
+    }
+    trade = ledger.normalize(receipt)
+    assert contracts.decimal(trade["amount"]) == contracts.decimal("1000.00")
+    assert contracts.decimal(trade["shares"], "0.0001") == contracts.decimal("153.84", "0.0001")
+    with pytest.raises(ValueError, match="金额、份额、净值及费用不一致"):
+        ledger.normalize({**receipt, "shares": "153.83"})
+
+
 @pytest.fixture(params=["sqlite", "postgres"])
 def db(request, tmp_path, monkeypatch):
     if request.param == "sqlite":

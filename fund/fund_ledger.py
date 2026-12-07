@@ -56,6 +56,13 @@ def transaction(write=False):
         conn.close()
 
 
+def _matches_truncated_purchase(amount, nav, shares, fee):
+    # Some channels settle in hundredths of a share by rounding down.
+    net = amount - fee
+    cent = D(".01")
+    return shares % cent == 0 and shares * nav <= net < (shares + cent) * nav
+
+
 def normalize(row, index=0):
     aliases = {
         "代码": "code",
@@ -93,6 +100,7 @@ def normalize(row, index=0):
     if shares is not None and shares < 0:
         raise ValueError("份额不能为负")
     if kind in BUY:
+        reported_shares = shares is not None
         if nav <= 0:
             raise ValueError("成交净值必须大于零")
         if shares is None:
@@ -104,7 +112,9 @@ def normalize(row, index=0):
         expected = decimal(shares * nav + fee)
         if amount is None:
             amount = expected
-        if abs(amount - expected) > D(".01"):
+        if abs(amount - expected) > D(".01") and not (
+            reported_shares and _matches_truncated_purchase(amount, nav, shares, fee)
+        ):
             raise ValueError("金额、份额、净值及费用不一致")
     elif kind in SELL:
         if nav <= 0:

@@ -46,10 +46,25 @@ def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stam
     values = [(amount, _date(stamp(row))) for row in included if (amount := _amount(value(row))) is not None]
     dates = sorted(when for _, when in values if when)
     amount = sum((amount for amount, _ in values), Decimal(0)) if values or not rows else None
+    changes = []
+    for row in included:
+        when = _date(row.get("quote_as_of") if kind == "stocks" else row.get("nav_date"))
+        if not when or _amount(value(row)) is None or row.get("today_pnl") is None:
+            continue
+        try:
+            change = Decimal(str(row["today_pnl"]))
+        except InvalidOperation:
+            continue
+        if change.is_finite():
+            changes.append((when, change))
+    latest = max((when for when, _ in changes), default=None)
+    latest_changes = [change for when, change in changes if when == latest]
     return {
         "kind": kind, "amount": amount, "status": "complete" if len(values) == len(rows) else "partial",
         "position_count": len(rows), "valued_count": len(values), "excluded_count": len(rows) - len(included),
         "dated_count": len(dates), "as_of_from": dates[0] if dates else None, "as_of_to": dates[-1] if dates else None,
+        **({"daily_pnl": f"{sum(latest_changes, Decimal(0)):.2f}", "daily_pnl_on": latest,
+            "daily_pnl_count": len(latest_changes)} if latest_changes else {}),
     }
 
 

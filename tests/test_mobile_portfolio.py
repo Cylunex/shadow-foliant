@@ -223,10 +223,10 @@ class MobilePortfolioTest(TestCase):
         self.assertNotIn("account", result["plans"][0])
 
     def test_combined_assets_use_confirmed_cash_and_exclude_potential_cross_book_duplicates(self):
-        stocks = [{"code": "000001", "mv": "120.04", "quote_as_of": "2026-11-29T20:00:00Z"},
-                  {"code": "510000", "mv": "50", "valuation_date": "2026-11-28"},
+        stocks = [{"code": "000001", "mv": "120.04", "quote_as_of": "2026-11-29T20:00:00Z", "today_pnl": "-3.25"},
+                  {"code": "510000", "mv": "50", "quote_as_of": "2026-11-29T20:00:00Z", "today_pnl": "7"},
                   {"code": "000003", "mv": None}]
-        funds = {"holdings": [{"code": "510000", "shares": 25, "mv": "50.01", "nav_date": "2026-11-27"},
+        funds = {"holdings": [{"code": "510000", "shares": 25, "mv": "50.01", "nav_date": "2026-11-27", "today_pnl": "2.00"},
                              {"code": "000002", "shares": 2, "mv": "5", "profile": {"currency": "USD"}},
                              {"code": "000004", "shares": 0, "mv": 0}]}
         with patch("webui.mobile_portfolio.summary", return_value={"holdings": stocks}), patch(
@@ -239,7 +239,9 @@ class MobilePortfolioTest(TestCase):
         self.assertIsNone(result["total"])
         stocks, funds, cash = result["components"]
         self.assertEqual((stocks["valued_count"], stocks["excluded_count"], stocks["as_of_to"]), (1, 1, "2026-11-30"))
+        self.assertEqual((stocks["daily_pnl"], stocks["daily_pnl_on"], stocks["daily_pnl_count"]), ("-3.25", "2026-11-30", 1))
         self.assertEqual((funds["position_count"], funds["amount"]), (2, "50.01"))
+        self.assertEqual((funds["daily_pnl"], funds["daily_pnl_on"]), ("2.00", "2026-11-27"))
         self.assertEqual((cash["status"], cash["amount"]), ("complete", "30.07"))
 
     def test_combined_assets_report_verified_empty_positions_separately_from_missing_cash(self):
