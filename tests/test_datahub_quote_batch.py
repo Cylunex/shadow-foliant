@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import datahub
@@ -68,6 +69,24 @@ def test_sina_prefix_maps_shenzhen_lof_without_exchange_collision():
     assert sina_code("159516") == "sz159516"
     assert sina_code("160723") == "sz160723"
     assert sina_code("510880") == "sh510880"
+
+
+def test_listed_name_cache_separates_exchanges_and_rejects_unqualified_names(monkeypatch):
+    from data.listed_security_names import display_names, with_display_name
+
+    cache = {}
+    monkeypatch.setattr(datahub, "_cache_get", lambda key, _ttl: cache.get(key))
+    monkeypatch.setattr(datahub, "_cache_put", lambda key, value, _ttl: cache.__setitem__(
+        key, json.loads(json.dumps(value))))
+    datahub._name_remember({"000001": {"exchange": "sh", "name": "沪市名称"}})
+    datahub._name_remember({"000001": {"exchange": "sz", "name": "深市名称"}})
+    datahub._name_remember({"000001": {"name": "未提供交易所的名称"}})
+
+    names = display_names()
+    assert with_display_name({"code": "000001.SZ"}, names)["name"] == "深市名称"
+    assert with_display_name({"code": "000001", "exchange": "SSE"}, names)["name"] == "沪市名称"
+    conflict = {"code": "000001.SZ", "exchange": "SSE", "name": "原名"}
+    assert with_display_name(conflict, names) == conflict
 
 
 def test_fuyao_partial_batch_falls_through_and_priority_is_configurable():

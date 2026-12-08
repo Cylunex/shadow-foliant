@@ -192,11 +192,13 @@ def test_live_does_not_request_historical_day(monkeypatch):
 def test_quote_timestamp_and_cap_position(monkeypatch):
     values = ['0'] * 54
     values[1], values[30], values[44], values[45] = 'Sample', '20260901150100', '90', '100'
+    values[2] = '000001'
     monkeypatch.setattr(tencent.C, 'throttle', lambda *_: None)
     monkeypatch.setattr(tencent.C, 'http_get_text', lambda *a, **k: 'v_sz000001="' + '~'.join(values) + '";')
     quote = tencent.quotes(['000001'])['000001']
     assert quote['mcap_yi'] == 100 and quote['float_mcap_yi'] == 90
     assert quote['quote_time'] == '20260901150100'
+    assert quote['exchange'] == 'sz'
     monkeypatch.setattr(eastmoney.C, 'http_get_json', lambda *a, **k: {'data': {'diff': [{
         'f12': '000001', 'f20': 1e10, 'f21': 9e9,
         'f124': int(datetime(2026, 9, 1, 15, 1, tzinfo=TZ).timestamp()),

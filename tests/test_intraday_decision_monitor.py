@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -104,6 +105,79 @@ def test_portfolio_agent_result_exposes_complete_persisted_snapshot_without_refr
         intraday_snapshot_loader=lambda: {"status": "success", "data": snapshot}
     ).intraday_decision()
     assert complete["status"] == "complete"
+
+
+def test_portfolio_commands_correct_legacy_names_and_preserve_prices(monkeypatch):
+    from application import personal_skill
+
+    monkeypatch.setattr("datahub.cached_listed_names", lambda: {("sz", "164902"): "油气基金"})
+    holding = {"code": "164902", "name": "油气基金", "quantity": 100, "cost_price": 1.17}
+    other_exchange = {**holding, "exchange": "SSE", "name": "沪市同代码证券"}
+    decision = {"symbol": "164902.SZ", "name": "油气基金", "price": 1.120,
+                "stop_loss": 1.121, "action": "sell"}
+    plan = {"name": "油气基金", "stop_loss": 1.121, "available": True}
+    snapshot = {"trade_date": "2026-12-08", "holdings": [decision],
+                "plans": {"164902": plan}}
+    service = PortfolioAccessService(
+        portfolio_db=SimpleNamespace(get_all_stocks=lambda: [holding, other_exchange]),
+        intraday_snapshot_loader=lambda: {"status": "success", "data": snapshot},
+    )
+    monkeypatch.setattr(personal_skill, "services", lambda: SimpleNamespace(portfolio=service))
+
+    summary = personal_skill.invoke("portfolio.summary", {}, {})["data"]
+    saved = personal_skill.invoke("portfolio.intraday", {}, {})["data"]
+    assert summary["holdings"] == [{**holding, "name": "交银添利 LOF"}, other_exchange]
+    assert saved["holdings"] == [{**decision, "name": "交银添利 LOF"}]
+    assert saved["plans"]["164902"] == {**plan, "name": "交银添利 LOF"}
+    assert holding["name"] == decision["name"] == plan["name"] == "油气基金"
+
+
+def test_real_stop_renderer_shows_correct_fund_name_and_original_threshold(monkeypatch):
+    from notify.plain_language import compact_notification
+
+    monkeypatch.setattr("datahub.cached_listed_names", lambda: {})
+    now = datetime(2026, 12, 8, 10, 5, tzinfo=TZ)
+    formal = {"selection_date": now.date().isoformat(), "run_id": "formal-run-1",
+              "metadata": {"market_as_of": "2026-12-07"}}
+    plan = {"name": "油气基金", "available": True, "stop_loss": 1.121,
+            "plan_as_of": "2026-12-07", "adjustment_basis": "qfq",
+            "valid_until": (now + timedelta(hours=2)).isoformat(),
+            "price_basis": "trade_plan；formal_manifest_qfq"}
+    previous = {"trade_date": now.date().isoformat(), "selection_run_id": formal["run_id"],
+                "holdings": [{"symbol": "164902", "name": "油气基金", "price": 1.140, **plan}],
+                "plans": {"164902": plan}, "critical_notification_policy": {"states": {
+                    "164902": {"armed": True, "active": False, "epoch": "c" * 12,
+                               "plan_as_of": plan["plan_as_of"], "stop_loss": plan["stop_loss"]},
+                }}}
+    calls, deliveries, persisted = [], [], {}
+
+    def quote_loader(codes):
+        calls.append(codes)
+        return {"164902": {"name": "油气基金", "exchange": "sz", "price": 1.120,
+                           "source": "fixture", "quote_time": now.isoformat(),
+                           "adjustment_basis": "qfq", "tradeable": True}}
+
+    snapshot = monitor.run_cycle(
+        now=now, formal_loader=lambda: formal,
+        holdings_loader=lambda: [{"code": "164902", "name": "油气基金", "quantity": 100,
+                                  "cost_price": 1.17, "sellable_quantity": 100,
+                                  "sellability_source": "broker", "sellability_as_of": now.date().isoformat()}],
+        quote_loader=quote_loader, market_loader=lambda *_: {},
+        snapshot_loader=lambda key: previous if key == monitor.SNAPSHOT_KEY else {},
+        snapshot_saver=persisted.__setitem__,
+        notify_fn=lambda title, body: deliveries.append((title, compact_notification("alert", body))),
+    )
+
+    assert calls == [["164902"]]
+    assert persisted[monitor.SNAPSHOT_KEY] == snapshot
+    holding = snapshot["holdings"][0]
+    assert holding["name"] == snapshot["plans"]["164902"]["name"] == "交银添利 LOF"
+    assert (holding["price"], holding["stop_loss"]) == (1.120, 1.121)
+    assert len(deliveries) == 1
+    title, body = deliveries[0]
+    assert title == "盘中最高级止损风险"
+    assert "交银添利 LOF（164902）" in body
+    assert "同批现价：¥1.12｜权威止损：¥1.121" in body
 
 
 def test_cycle_uses_one_batch_quote_and_silences_ordinary_entry_rearms():
@@ -751,7 +825,8 @@ def test_five_event_summary_keeps_trusted_names_codes_actions_and_time():
     delivered = compact_notification("alert", body)
     for code, name, kind, action in rows:
         label = "目标触发" if kind == "target" else "动作升级"
-        assert f"{name}（{code}）｜{label}｜{action}" in delivered
+        shown_name = "交银添利 LOF" if code == "164902" else name
+        assert f"{shown_name}（{code}）｜{label}｜{action}" in delivered
     assert "14:57:17" in delivered
     assert "…" not in delivered
     assert len(delivered.splitlines()) <= 10
@@ -764,9 +839,14 @@ def test_missing_conflicting_and_reused_names_do_not_become_guessed_names():
     snapshot = {"holdings": [{"symbol": "600699", "name": "另一名称"}]}
     assert monitor._event_label(conflict, snapshot) == "名称待核验（600699）"
     reused = {"holdings": [{"symbol": "002204", "name": "同名基金"},
-                            {"symbol": "164902", "name": "同名基金"}]}
+                            {"symbol": "159892", "name": "同名基金"}]}
     assert monitor._event_label({"symbol": "002204"}, reused) == "同名基金（002204）"
-    assert monitor._event_label({"symbol": "164902"}, reused) == "同名基金（164902）"
+    assert monitor._event_label({"symbol": "159892"}, reused) == "同名基金（159892）"
+    colliding = {"holdings": [{"symbol": "164902.SZ", "name": "油气基金"},
+                              {"symbol": "164902.SH", "name": "沪市同代码证券"}]}
+    assert monitor._event_label({"symbol": "164902"}, colliding) == "名称待核验（164902）"
+    assert monitor._event_label({"symbol": "164902.SH"}, colliding) == "沪市同代码证券（164902）"
+    assert monitor._event_label({"symbol": "164902.SZ"}, colliding) == "交银添利 LOF（164902）"
     title, body = monitor.format_alert(
         {"symbol": "159892", "trigger_type": "stop",
          "item": {"symbol": "159892", "name": "", "sources": ["holding"],
@@ -787,11 +867,11 @@ def test_fixed_and_quality_summaries_use_the_same_verified_labels():
     summary = monitor.format_fixed_summary(snapshot, "14:30")
     assert "HK创新药（159892）" in summary
     assert "嘉实原油（160723）" in summary
-    assert "油气基金（164902）" in summary
+    assert "交银添利 LOF（164902）" in summary
     _, degraded = monitor.format_alert({"trigger_type": "quote_degraded"}, snapshot)
     assert "缺失:HK创新药（159892）" in degraded
     assert "陈旧:嘉实原油（160723）" in degraded
-    assert "计划不足:油气基金（164902）" in degraded
+    assert "计划不足:交银添利 LOF（164902）" in degraded
 
 
 def test_long_overflow_preserves_named_items_and_time_without_code_only_fallback():

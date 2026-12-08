@@ -15,6 +15,10 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from application.holding_review import ACTION_RANK
+from data.listed_security_names import (
+    DISCLOSED_NAMES, display_names, row_key, security_key, valid_name, with_display_name,
+    with_snapshot_names,
+)
 from notify.stock_report import price as display_price
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -155,8 +159,7 @@ def _formal_parts(formal: dict[str, Any]) -> tuple[list, list, dict, dict]:
     top5 = (artifacts.get("formal_top5") or {}).get("payload") or []
     overlay = (artifacts.get("display_overlay") or {}).get("payload") or []
     overlays = {
-        _code(row.get("code") or row.get("symbol")): row
-        for row in overlay if isinstance(row, dict) and _code(row.get("code") or row.get("symbol"))
+        row_key(row): row for row in overlay if isinstance(row, dict) and row_key(row)
     }
     from selection.strategy_cache import artifact_payload as wencai_artifact_payload
     wencai = wencai_artifact_payload(artifacts)
@@ -182,6 +185,7 @@ def build_monitor_pool(formal: dict[str, Any], holdings: Iterable[dict[str, Any]
             continue
         by_code[symbol] = {
             "symbol": symbol,
+            "exchange": (row_key(raw) or ("unknown",))[0],
             "name": str(raw.get("name") or ""),
             "sources": ["holding"],
             "priority": "holding",
@@ -207,10 +211,12 @@ def build_monitor_pool(formal: dict[str, Any], holdings: Iterable[dict[str, Any]
         symbol = _code(raw.get("code") or raw.get("symbol"))
         if not symbol:
             continue
-        overlay = overlays.get(symbol) or {}
+        identity = row_key(raw)
+        overlay = overlays.get(identity) or {}
         source = "formal_top5" if symbol in top5_codes else "formal_top15_watch"
         row = by_code.setdefault(symbol, {
             "symbol": symbol,
+            "exchange": (identity or ("unknown",))[0],
             "name": "",
             "sources": [],
             "priority": source,
@@ -219,7 +225,8 @@ def build_monitor_pool(formal: dict[str, Any], holdings: Iterable[dict[str, Any]
         })
         if source not in row["sources"]:
             row["sources"].append(source)
-        row["name"] = row.get("name") or str(overlay.get("name") or raw.get("name") or "")
+        if row_key(row) == identity:
+            row["name"] = row.get("name") or str(overlay.get("name") or raw.get("name") or "")
         row["selection_run_id"] = run_id
         row["selection_as_of"] = selection_as_of
         row["formal_rank"] = top15_rank.get(symbol)
@@ -229,7 +236,8 @@ def build_monitor_pool(formal: dict[str, Any], holdings: Iterable[dict[str, Any]
             row["priority"] = source
 
     priority = {"holding": 0, "formal_top5": 1, "formal_top15_watch": 2}
-    return sorted(by_code.values(), key=lambda row: (
+    names = display_names() if by_code else {}
+    return sorted((with_display_name(row, names) for row in by_code.values()), key=lambda row: (
         priority.get(str(row.get("priority")), 9), int(row.get("formal_rank") or 9999), row["symbol"]
     ))
 
@@ -552,32 +560,34 @@ def _row_price(row: dict[str, Any], key: str) -> str:
 
 
 def _trusted_event_name(event: dict[str, Any], snapshot: dict[str, Any]) -> str:
-    """Use only names tied to this event or the same decision snapshot."""
-    symbol = _code(event.get("symbol"))
-    if not symbol:
+    """Use issuer names or same-snapshot evidence for the same listing."""
+    code = event.get("symbol")
+    inferred = security_key(code)
+    if not inferred:
         return "名称待核验"
-
-    def valid_name(value: Any) -> str:
-        name = " ".join(str(value or "").split())
-        if (not name or len(name) > 40 or name == symbol
-                or name.lower() in {"none", "nan", "null", "unknown", "etf"}
-                or name in {"未知", "待确认", "股票", "基金"}
-                or any(ord(char) < 32 or char in "|｜<>" for char in name)):
-            return ""
-        return name
-
-    names = set()
     item = event.get("item") or {}
-    if isinstance(item, dict) and _code(item.get("symbol")) == symbol:
-        name = valid_name(item.get("name"))
-        if name:
-            names.add(name)
-    for section in ("holdings", "formal_top5", "formal_top15_watch"):
-        for row in snapshot.get(section) or []:
-            if isinstance(row, dict) and _code(row.get("symbol")) == symbol:
-                name = valid_name(row.get("name"))
-                if name:
-                    names.add(name)
+    item_key = row_key(item) if isinstance(item, dict) else None
+    rows = [row for section in ("holdings", "formal_top5", "formal_top15_watch")
+            for row in snapshot.get(section) or [] if isinstance(row, dict)]
+    if event.get("exchange") or security_key(code, infer=False):
+        key = security_key(code, event.get("exchange"), infer=False)
+    elif isinstance(item, dict) and _code(item.get("code") or item.get("symbol")) == inferred[1]:
+        key = item_key
+    else:
+        matches = {row_key(row) for row in rows
+                   if _code(row.get("code") or row.get("symbol")) == inferred[1]}
+        key = next(iter(matches)) if len(matches) == 1 else inferred if not matches else None
+    if not key:
+        return "名称待核验"
+    if key in DISCLOSED_NAMES:
+        return DISCLOSED_NAMES[key]
+    names = set()
+    if item_key == key:
+        names.add(valid_name(item.get("name"), key[1]))
+    for row in rows:
+        if row_key(row) == key:
+            names.add(valid_name(row.get("name"), key[1]))
+    names.discard("")
     return next(iter(names)) if len(names) == 1 else "名称待核验"
 
 
@@ -991,6 +1001,8 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
 
     # 一个调用覆盖全池；此后不逐股回退。
     quotes = quote_loader([row["symbol"] for row in pool]) or {}
+    named = with_snapshot_names({"monitor_pool": pool, "plans": plans}, display_names(quotes))
+    pool, plans = named["monitor_pool"], named["plans"]
     stale_minutes = max(1, int(os.getenv("INTRADAY_QUOTE_STALE_MINUTES", "8")))
     quality = assess_quotes(pool, quotes, current, stale_minutes=stale_minutes)
     plan_missing = [row["symbol"] for row in pool if not (plans.get(row["symbol"]) or {}).get("available")]

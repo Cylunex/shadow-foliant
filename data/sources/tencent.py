@@ -43,6 +43,8 @@ def quotes(codes: List[str]) -> Dict[str, dict]:
             continue
         result[key[2:]] = {
             "name": vals[1],
+            # The provider echoes both the qualified ticker and the numeric code.
+            "exchange": key[:2] if vals[2] == key[2:] else None,
             "price": float(vals[3]) if vals[3] else 0,
             "quote_time": vals[30],
             "last_close": float(vals[4]) if vals[4] else 0,

@@ -773,12 +773,22 @@ def quote(code: str) -> dict:
 # 妙想第二意见 等仍能显示中文名,不再退化成 "600595 600595"(代码当名字)。
 _NAME_TTL = int(_os.environ.get("DATAHUB_NAME_TTL", str(30 * 86400)))
 _NAME_KEY = "names:_map"
+_LISTED_NAME_KEY = "names:_listed_map"
 _NAME_LOCK = _threading.Lock()
 
 
 def _name_map() -> Dict[str, str]:
     m = _cache_get(_NAME_KEY, _NAME_TTL)
     return dict(m) if isinstance(m, dict) else {}
+
+
+def cached_listed_names() -> Dict[tuple[str, str], str]:
+    """Names from quotes that carried their exchange as well as their code."""
+    names = _cache_get(_LISTED_NAME_KEY, _NAME_TTL)
+    if not isinstance(names, dict):
+        return {}
+    return {(key[:2], key[2:]): name for key, name in names.items()
+            if isinstance(key, str) and len(key) == 8}
 
 
 def _name_remember(quote_map: Dict[str, dict]) -> None:
@@ -795,11 +805,22 @@ def _name_remember(quote_map: Dict[str, dict]) -> None:
             fresh[c] = nm
     if not fresh:
         return
+    from data.listed_security_names import quote_names
+
+    listed = quote_names(quote_map)
     with _NAME_LOCK:
         m = _name_map()
         if any(m.get(k) != v for k, v in fresh.items()):   # 有变化才落盘
             m.update(fresh)
             _cache_put(_NAME_KEY, m, _NAME_TTL)
+        if listed:
+            qualified = cached_listed_names()
+            if any(qualified.get(key) != name for key, name in listed.items()):
+                qualified.update(listed)
+                # Redis uses JSON and requires string keys.
+                _cache_put(_LISTED_NAME_KEY, {
+                    exchange + code: name for (exchange, code), name in qualified.items()
+                }, _NAME_TTL)
 
 
 def stock_names(codes: List[str]) -> Dict[str, str]:

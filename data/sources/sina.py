@@ -62,7 +62,7 @@ def quotes(codes: List[str]) -> Dict[str, dict]:
         chg = price - last
         pct = (chg / last * 100) if last else 0.0
         result[m.group(1)[2:]] = {
-            "name": f[0], "price": price, "last_close": last, "open": open_,
+            "name": f[0], "exchange": m.group(1)[:2], "price": price, "last_close": last, "open": open_,
             "change_amt": round(chg, 2), "change_pct": round(pct, 2),
             "high": high, "low": low, "amount_wan": amount / 1e4,
             "turnover_pct": 0.0, "pe_ttm": 0.0,

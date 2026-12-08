@@ -1278,17 +1278,21 @@ class PortfolioAccessService:
         return value.date()
 
     def summary(self, *, all_holdings: bool = False) -> dict[str, Any]:
+        from data.listed_security_names import display_names, with_display_name
+
         holdings = self._db().get_all_stocks() or []
         active = [row for row in holdings if float(row.get("quantity") or 0) > 0]
         total_cost = sum(
             float(row.get("cost_price") or 0) * float(row.get("quantity") or 0)
             for row in active
         )
+        names = display_names() if active else {}
+        visible = active if all_holdings else active[:100]
         data = {
             "portfolio_ref": "primary",
             "holdings_count": len(active),
             "total_cost": round(total_cost, 2),
-            "holdings": clean_json(active if all_holdings else active[:100]),
+            "holdings": clean_json([with_display_name(row, names) for row in visible]),
         }
         return tool_result(
             summary=f"当前持仓 {len(active)} 只，成本口径合计 {total_cost:.2f} 元",
@@ -1301,6 +1305,8 @@ class PortfolioAccessService:
 
     def intraday_decision(self) -> dict[str, Any]:
         """Read the latest persisted intraday decision artifact without fetching new data."""
+        from data.listed_security_names import with_snapshot_names
+
         if self._intraday_snapshot_loader is None:
             from jobs.intraday_decision_monitor import latest_snapshot
 
@@ -1309,6 +1315,8 @@ class PortfolioAccessService:
             loaded = self._intraday_snapshot_loader()
         loaded_result = loaded if isinstance(loaded, Mapping) else {}
         snapshot = loaded_result.get("data")
+        if isinstance(snapshot, Mapping):
+            snapshot = with_snapshot_names(snapshot)
         snapshot_status = str(loaded_result.get("status") or "missing")
         status = {
             "success": "complete",

@@ -1905,11 +1905,13 @@ def portfolio_daily_pnl(days: int = 30):
 @app.get("/api/portfolio/stocks")
 def portfolio_stocks():
     try:
+        from data.listed_security_names import display_names, with_display_name
         from portfolio_db import portfolio_db
         # 只展示在持(quantity>0);qty=0 的清仓股保留在库做历史,但不在持仓列表显示
         stocks = [s for s in (portfolio_db.get_all_stocks() or [])
                   if float(s.get("quantity") or s.get("shares") or 0) > 0]
         quotes = portfolio_quotes(stocks)
+        names = display_names(quotes) if stocks else {}
         out = []
         for s in stocks:
             code = str(s.get("code"))
@@ -1922,7 +1924,7 @@ def portfolio_stocks():
             change_pct = round((price - prev_close) / prev_close, 4) if prev_close else None
             # 今日收益 = 每股涨跌 × 持仓数量(持仓口径,直观);原来只给每股涨跌额、看着不直观
             today_change = round(qty * (price - prev_close), 2) if prev_close else None
-            out.append({"code": code, "name": s.get("name"), "qty": qty, "cost": cost,
+            out.append({"code": code, "name": with_display_name(s, names).get("name"), "qty": qty, "cost": cost,
                         "price": price, "mv": round(qty * price, 2),
                         "pnl_pct": round((price - cost) / cost, 4) if cost else None,
                         "today_change": today_change, "today_change_pct": change_pct,

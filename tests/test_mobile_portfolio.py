@@ -539,6 +539,18 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual((third["price"], third["valuation_basis"], third["valuation_date"]), (7, "snapshot", "2026-12-02"))
         self.assertNotIn("today_pnl", third)
 
+    def test_web_holdings_use_verified_fund_name_and_keep_the_quote(self):
+        from webui.api_server import portfolio_stocks
+
+        holding = {"code": "164902", "name": "油气基金", "quantity": 100, "cost_price": 1.17}
+        with (
+            patch("portfolio_db.portfolio_db.get_all_stocks", return_value=[holding]),
+            patch("webui.api_server.portfolio_quotes", return_value={"164902": {"price": 1.120}}),
+            patch("datahub.cached_listed_names", return_value={}),
+        ):
+            row, = portfolio_stocks()["data"]
+        self.assertEqual((row["name"], row["price"], row["cost"]), ("交银添利 LOF", 1.120, 1.17))
+
     def test_missing_fund_schema_returns_retryable_status_without_creating_tables(self):
         import fund_db
         path = str(Path(self.temporary.name) / "old.db")
