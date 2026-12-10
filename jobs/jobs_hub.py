@@ -1403,8 +1403,11 @@ def task_daily_pnl_snapshot():
         from automation_config import is_enabled
         if r and is_enabled('mx_daily_analysis'):
             task_mx_daily_analysis()
-        if r:
-            try:
+        try:
+            from postmarket_digest import render_digest
+
+            title = '🌙 盘后汇总｜收益数据待补'
+            if r:
                 try:
                     baseline = get_indicator_snapshot('_fund_pnl_report') or {}
                     if baseline.get('date') != snap_date:
@@ -1434,28 +1437,24 @@ def task_daily_pnl_snapshot():
                 ]
                 if s.get('mtd_pnl') is not None:
                     lines.append(f"  本月累计 {s['mtd_pnl']:+,.0f} · 近{s.get('period_days', 0)}日 {s.get('period_pnl', 0):+,.0f}(胜率{s.get('win_rate', 0)}%)")
-                from postmarket_digest import add_section, format_digest, format_notification_digest
-                add_section('pnl', '💰 ' + pnl_label, '\n'.join(lines), max_chars=600)
-                body = format_notification_digest(snap_date)
-                if body:
-                    from notification_router import send
-                    send('report', f"🌙 盘后汇总｜{pnl_label} {tp:+,.0f}", body,
-                         original_body=format_digest(snap_date),
-                         idempotency_key='postmarket:' + snap_date, business_as_of=snap_date)
-            except Exception as pe:
-                print(f'[daily_pnl_snapshot] 推送失败: {pe}')
-        else:
-            # 收益源偶发缺失时，仍把已完成的普通盘后报告送出，不让整晚内容被吞掉。
-            try:
-                from postmarket_digest import format_digest, format_notification_digest
-                body = format_notification_digest(snap_date)
-                if body:
-                    from notification_router import send
-                    send('report', '🌙 盘后汇总｜收益数据待补', body,
-                         original_body=format_digest(snap_date),
-                         idempotency_key='postmarket:' + snap_date, business_as_of=snap_date)
-            except Exception as pe:
-                print(f'[daily_pnl_snapshot] 盘后汇总推送失败: {pe}')
+                from postmarket_digest import add_section
+                add_section('pnl', '💰 ' + pnl_label, '\n'.join(lines), max_chars=600, day=snap_date)
+                title = f'🌙 盘后汇总｜{pnl_label} {tp:+,.0f}'
+            body, original = render_digest(snap_date)
+            if body:
+                from notification_router import send
+                from notify.notification_router import report_delivery_issue
+
+                deliveries = send('report', title, body, original_body=original,
+                                  idempotency_key='postmarket:' + snap_date, business_as_of=snap_date)
+                issue = report_delivery_issue(deliveries)
+                if issue:
+                    status = 'partial'
+                    err += f' {issue}'
+        except Exception as exc:
+            print(f'[daily_pnl_snapshot] 盘后汇总处理失败: {type(exc).__name__}')
+            status = 'partial'
+            err += ' notification_failed'
         _log_run(job, status, error=err, started_at=started,
                  finished_at=datetime.now(_RUN_TIMEZONE).isoformat())
         return {'status': status, 'error': err}
@@ -5742,8 +5741,9 @@ def task_unified_selection():
                     idempotency_key=f"selection:{local_result['run_id']}",
                     source_run_id=str(local_result['run_id']), business_as_of=selection_date,
                 )
-                if not any(ok or reason == 'archive_suppressed' for ok, reason in deliveries.values()):
-                    delivery_note = ' notification_unconfirmed'
+                from notify.notification_router import report_delivery_issue
+                issue = report_delivery_issue(deliveries)
+                delivery_note = f' {issue}' if issue else ''
             except Exception as _fpe:
                 delivery_note = ' notification_failed'
                 print(f'[unified_selection] 最终TOP5推送失败(正式产物已保存): '
@@ -6590,14 +6590,15 @@ def task_mx_daily_analysis():
     job = 'mx_daily_analysis'
     if _skip_if_not_trading(job):   # 收盘复盘只在交易日有意义:非交易日跳过,免白调妙想AI/推无效复盘
         return
-    started = datetime.now().isoformat()
+    started = datetime.now(_RUN_TIMEZONE).isoformat()
     try:
         from jobs.mx_advisor import run_daily_wrap
 
         result = run_daily_wrap()
         if result['report']:
             from postmarket_digest import add_section
-            add_section('mx_close', '🌙 妙想收盘复盘', result['report'], max_chars=1200)
+            add_section('mx_close', '🌙 妙想收盘复盘', result['report'], max_chars=1200,
+                        day=started[:10], reason=result['reason'])
         _log_run(job, result['status'], error=result['reason'], started_at=started,
                  finished_at=datetime.now().isoformat(), notify=False)
 

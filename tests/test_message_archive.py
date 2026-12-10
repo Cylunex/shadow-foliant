@@ -90,6 +90,61 @@ def test_same_slot_cannot_be_resent_or_changed(tmp_path):
         prepare(svc, final="changed")
 
 
+def test_archive_shanghai_day_and_order_accept_mixed_timestamp_formats(tmp_path, monkeypatch):
+    from application import message_archive as archive_module
+    from webui.notification_history import register_notification_history
+
+    svc, path = service(tmp_path)
+    stamps = [
+        "2026-09-23T15:59:59+00:00",
+        "2026-09-23T16:00:00+00:00",
+        "2026-09-24 00:02:00",
+        "2026-09-24T00:05:00+08:00",
+        "2026-09-23T16:06:00Z",
+        "2026-09-24T16:00:00+00:00",
+    ]
+    ids = [prepare(svc, key=f"day-filter:{i}")["message_id"] for i in range(len(stamps))]
+    with sqlite3.connect(path) as conn:
+        conn.executemany("UPDATE notification_messages SET generated_at=? WHERE message_id=?",
+                         zip(stamps, ids))
+    kwargs = {"from_date": "2026-09-24", "to_date": "2026-09-24"}
+    rows = svc.list_messages(**kwargs)
+    assert [row["message_id"] for row in rows] == ids[4:0:-1]
+    assert all("title" not in row for row in rows)
+    with pytest.raises(ValueError, match="message_archive_date_invalid"):
+        svc.list_messages(from_date="2026-02-30")
+
+    monkeypatch.setattr(archive_module, "MessageArchiveService", lambda: svc)
+    monkeypatch.setattr(svc, "detail", lambda _: pytest.fail("list should only decrypt titles"))
+    app = FastAPI()
+    register_notification_history(app)
+    body = TestClient(app).get("/notifications", params=kwargs).text
+    assert "2026-09-24 00:06:00" in body and "2026-09-24 00:00:00" in body
+    assert "2026-09-23" not in body and "完整原稿" not in body
+
+
+@pytest.mark.parametrize("receipt,expected", [
+    ((True, "HTTP 200"), None),
+    ((False, "HTTP 504"), "notification_unconfirmed"),
+])
+def test_report_replay_uses_prior_receipt_without_resending(tmp_path, monkeypatch, receipt, expected):
+    svc, _ = service(tmp_path)
+    monkeypatch.setattr(notification_router, "archive_action", lambda action, body: (
+        svc.prepare(**body) if action == "prepare" else
+        {"started": svc.start(body["delivery_id"])} if action == "start" else
+        {"recorded": svc.finish(**body)}))
+    calls = []
+    monkeypatch.setitem(notification_router.CHANNELS, "qq",
+                        lambda title, body: (calls.append(body) or receipt))
+    send = lambda: notification_router.send(
+        "report", "盘后汇总", "实际报告", only_channels=["qq"], idempotency_key="postmarket:2026-09-24")
+    assert notification_router.report_delivery_issue(send()) == expected
+    repeated = send()
+    assert repeated["qq"] == (False, "archive_suppressed")
+    assert notification_router.report_delivery_issue(repeated) == expected
+    assert calls == ["实际报告"]
+
+
 def test_scheduled_shanghai_slot_archives_once_with_timezone_offset(tmp_path, monkeypatch):
     svc, _ = service(tmp_path)
     monkeypatch.setattr(notification_router, "archive_action", lambda action, body: (

@@ -1,4 +1,5 @@
 """Owner/admin views of the existing encrypted notification archive."""
+from datetime import datetime
 from html import escape
 from urllib.parse import urlencode
 
@@ -21,10 +22,11 @@ def register_notification_history(app):
     @app.get("/notifications", response_class=HTMLResponse)
     def history(from_date: str | None = None, to_date: str | None = None,
                 offset: int = Query(0, ge=0)):
-        from application.message_archive import MessageArchiveService
+        from application.message_archive import MessageArchiveService, SHANGHAI
         service = MessageArchiveService()
         try:
-            rows = service.list_messages(from_date=from_date, to_date=to_date, offset=offset, limit=50)
+            rows = service.list_messages(from_date=from_date, to_date=to_date, offset=offset,
+                                         limit=50, include_title=True)
         except ValueError:
             return HTMLResponse("日期格式应为 YYYY-MM-DD", status_code=400)
         content = '<h1>通知记录</h1><p><a href="./">返回 Foliant</a></p>'
@@ -32,11 +34,16 @@ def register_notification_history(app):
                     + '"> 结束日期 <input type="date" name="to_date" value="' + escape(to_date or "")
                     + '"><button>查询</button></form>')
         for row in rows:
-            detail = service.detail(row["message_id"])
-            if detail:
-                content += (f'<article><a href="notifications/{row["message_id"]}">'
-                            f'{escape(detail["title"])}</a><br>{escape(str(row["generated_at"]))}'
-                            f' · {escape(row["status"])}</article>')
+            display_time = str(row["generated_at"])
+            try:
+                timestamp = datetime.fromisoformat(display_time)
+                local = timestamp.astimezone(SHANGHAI) if timestamp.tzinfo else timestamp
+                display_time = local.strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+            content += (f'<article><a href="notifications/{row["message_id"]}">'
+                        f'{escape(row["title"])}</a><br>{escape(display_time)}'
+                        f' · {escape(row["status"])}</article>')
         if len(rows) == 50:
             params = {"offset": offset + len(rows)}
             params.update({k: v for k, v in {"from_date": from_date, "to_date": to_date}.items() if v})

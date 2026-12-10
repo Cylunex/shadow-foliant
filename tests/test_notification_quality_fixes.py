@@ -1,6 +1,7 @@
 """Rendered payloads cross the actual router/archive boundary, with no transport."""
 import ast
 from datetime import datetime, timedelta
+from multiprocessing import get_context
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -33,6 +34,52 @@ def archive(tmp_path, monkeypatch):
     return service
 
 
+def _write_digest_sections(directory, worker, start):
+    from core import postmarket_digest as digest
+
+    digest._DIR = directory
+    start.wait(timeout=20)
+    for index in range(4):
+        digest.add_section(f"{worker}-{index}", "复盘", "完整内容" * 500, day="2026-11-09")
+
+
+def test_digest_retains_sections_from_concurrent_processes(tmp_path, monkeypatch):
+    from core import postmarket_digest as digest
+
+    monkeypatch.setattr(digest, "_DIR", str(tmp_path))
+    ctx = get_context("spawn")
+    start = ctx.Barrier(8)
+    workers = [ctx.Process(target=_write_digest_sections, args=(str(tmp_path), index, start))
+               for index in range(8)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=25)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.pid and worker.is_alive():
+                worker.terminate()
+                worker.join()
+    assert len(digest.load_sections("2026-11-09")) == 32
+
+
+def test_digest_pair_uses_one_read_and_reports_miaoxiang_unavailable(monkeypatch):
+    from core import postmarket_digest as digest
+    from unittest.mock import Mock
+
+    sections = Mock(return_value=[
+        {"key": "mx_close", "title": "妙想复盘", "text": "当日持仓事实",
+         "reason": "fund_pnl_partial,model_unavailable"},
+    ])
+    monkeypatch.setattr(digest, "load_sections", sections)
+    body, original = digest.render_digest("2026-11-09")
+    sections.assert_called_once_with("2026-11-09")
+    assert "妙想模型暂不可用" in body and "模型复盘已生成" not in body
+    assert "当日持仓事实" in original
+
+
 @pytest.mark.parametrize('channel', ['qq', 'dingtalk'])
 def test_digest_keeps_every_section_complete_original_and_one_delivery(tmp_path, monkeypatch, archive, channel):
     from core import postmarket_digest as digest
@@ -48,8 +95,7 @@ def test_digest_keeps_every_section_complete_original_and_one_delivery(tmp_path,
     }
     for key, (title, body) in sources.items():
         digest.add_section(key, title, body, day='2026-11-09', max_chars=100)
-    original = digest.format_digest('2026-11-09')
-    body = digest.format_notification_digest('2026-11-09')
+    body, original = digest.render_digest('2026-11-09')
     assert '原稿末尾完整保留' in original
     assert all(title in body for title, _ in sources.values())
     assert '来源和指标口径待核验' in body and '市净率76.37%' not in body
@@ -196,8 +242,10 @@ def test_partial_nav_changes_both_pnl_title_and_rendered_body(tmp_path, monkeypa
         'total_daily_pnl': 869, 'total_daily_pct': .18})
     monkeypatch.setattr(daily_pnl, 'get_summary', lambda _: {})
     sent = []
-    monkeypatch.setitem(sys.modules, 'notification_router', SimpleNamespace(send=lambda *a, **kw: sent.append((a, kw))))
-    hub.task_daily_pnl_snapshot()
+    monkeypatch.setitem(sys.modules, 'notification_router', SimpleNamespace(
+        send=lambda *a, **kw: (sent.append((a, kw)) or {'qq': (False, 'HTTP 504')})))
+    result = hub.task_daily_pnl_snapshot()
+    assert result['status'] == 'partial' and 'notification_unconfirmed' in result['error']
     assert len(sent) == 1
     args, kwargs = sent[0]
     assert '已更新部分盈亏' in args[1] and '已更新部分盈亏' in args[2]

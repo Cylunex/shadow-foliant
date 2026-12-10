@@ -32,8 +32,8 @@ def test_daily_snapshot_uses_fund_coverage_for_run_and_digest(monkeypatch, fresh
     monkeypatch.setattr(hub, 'save_indicator_snapshot', Mock())
     section = Mock()
     monkeypatch.setattr(postmarket_digest, 'add_section', section)
-    calls.render.return_value = ''
-    monkeypatch.setattr(postmarket_digest, 'format_notification_digest', calls.render)
+    calls.render.return_value = '', ''
+    monkeypatch.setattr(postmarket_digest, 'render_digest', calls.render)
     logs = Mock()
     monkeypatch.setattr(hub, '_log_run', logs)
     assert hub.task_daily_pnl_snapshot()['status'] == expected

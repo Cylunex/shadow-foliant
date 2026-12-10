@@ -66,7 +66,19 @@ class DeliveryResults(dict):
         self.archive_status = "unrecorded"
         self.message_id = None
         self.archive_outcomes = {}
+        self.delivery_outcomes = {}
         self.policy_status = None
+
+
+def report_delivery_issue(results):
+    """Require channel acceptance, including a receipt from an earlier attempt."""
+    if not results:
+        return "notification_unconfirmed"
+    prior = getattr(results, "delivery_outcomes", {})
+    accepted = sum(ok or prior.get(channel) == "accepted" for channel, (ok, _) in results.items())
+    if accepted == len(results):
+        return None
+    return "notification_partial" if accepted else "notification_unconfirmed"
 
 
 def _certified_critical_event(source: str, key: str | None,
@@ -553,6 +565,7 @@ def send(category: str, title: str, content: str,
             if not prepared["should_send"]:
                 results[ch] = (False, "archive_suppressed")
                 results.archive_outcomes[ch] = "suppressed"
+                results.delivery_outcomes[ch] = prepared.get("status", "unknown")
                 return
             delivery_id = prepared["delivery_id"]
             archive_ready = bool(archive_action("start", {"delivery_id": delivery_id})["started"])
@@ -593,6 +606,7 @@ def send(category: str, title: str, content: str,
             request_id = _GATEWAY_REQUEST_ID.get()
             _GATEWAY_REQUEST_ID.reset(request_token)
         receipt = _receipt(*results[ch])
+        results.delivery_outcomes[ch] = receipt["status"]
         if (target_label or ch) == "qq":
             print(f'[notify.qq] message_id={results.message_id or message_id} '
                   f'gateway_request_id={request_id or "-"} status={receipt["status"]} '
@@ -626,7 +640,8 @@ def send(category: str, title: str, content: str,
         "unknown" if "unknown" in outcomes else "unrecorded")
 
     # 审计日志:让"实际发到哪些渠道 / 哪些成功"可观察(否则无法验证路由配置生效)
-    audit = ' '.join(f'{ch}={"ok" if ok else "❌"}' for ch, (ok, _) in results.items())
+    audit = ' '.join(f'{ch}={results.delivery_outcomes.get(ch, message)}'
+                     for ch, (_, message) in results.items())
     print(f'[notify] {category} id={results.message_id or message_id} → {audit}', flush=True)
     return results
 

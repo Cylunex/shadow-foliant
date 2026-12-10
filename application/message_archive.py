@@ -6,7 +6,7 @@ that the recipient's client displayed the message.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -14,6 +14,7 @@ import re
 import stat
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 
@@ -25,6 +26,7 @@ SAFE_IDEMPOTENCY_KEY = re.compile(r"^[a-zA-Z0-9._:+-]{1,160}$")
 CHANNELS = {"qq", "email", "dingtalk", "feishu", "wechat_work",
             "telegram", "discord", "slack", "webhook"}
 STATUSES = {"accepted", "failed", "unknown"}
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def _digest(value: str) -> str:
@@ -241,31 +243,54 @@ class MessageArchiveService:
 
     def list_messages(self, *, from_date: str | None = None,
                       to_date: str | None = None, offset: int = 0,
-                      limit: int = 20) -> list[dict[str, Any]]:
+                      limit: int = 20, include_title: bool = False) -> list[dict[str, Any]]:
         offset, limit = max(0, int(offset)), max(1, min(int(limit), 50))
-        lower = str(from_date or "0001-01-01")
-        upper = str(to_date or "9999-12-31")
-        if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", lower)
-                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", upper)):
+        try:
+            lower = date.fromisoformat(from_date or "0001-01-01")
+            upper = date.fromisoformat(to_date or "9999-12-31")
+            if ((from_date and lower.isoformat() != from_date)
+                    or (to_date and upper.isoformat() != to_date) or lower > upper):
+                raise ValueError
+        except ValueError:
             raise ValueError("message_archive_date_invalid")
-        if lower > upper:
-            raise ValueError("message_archive_date_invalid")
-        upper_exclusive = (datetime.fromisoformat(upper) + timedelta(days=1)).date().isoformat() if upper != "9999-12-31" else "9999-12-31T23:59:59Z"
+
+        # Preserve historical timestamps. Zone-less rows were written in Shanghai
+        # business time, while newer rows normally include their UTC offset.
+        has_offset = ("(substr(generated_at, length(generated_at), 1)='Z' OR "
+                      "(substr(generated_at, length(generated_at)-5, 1) IN ('+','-') "
+                      "AND substr(generated_at, length(generated_at)-2, 1)=':'))")
+        if self.store._is_postgres:
+            instant = (f"(CASE WHEN {has_offset} THEN CAST(generated_at AS timestamptz) "
+                       "ELSE CAST(generated_at AS timestamp) AT TIME ZONE 'Asia/Shanghai' END)")
+            parameter = "CAST(? AS timestamptz)"
+        else:
+            instant = (f"(CASE WHEN {has_offset} THEN julianday(generated_at) "
+                       "ELSE julianday(generated_at, '-8 hours') END)")
+            parameter = "julianday(?)"
+        filters, bounds = [], []
+        if lower != date.min:
+            filters.append(f"{instant}>={parameter}")
+            bounds.append(datetime.combine(lower, time.min, SHANGHAI).isoformat())
+        if upper != date.max:
+            filters.append(f"{instant}<{parameter}")
+            bounds.append(datetime.combine(upper + timedelta(days=1), time.min, SHANGHAI).isoformat())
+        where = 'WHERE ' + ' AND '.join(filters) if filters else ''
+        title_column = ",title_cipher" if include_title else ""
         conn = self.store.connect()
         try:
             cur = conn.cursor()
-            cur.execute("""SELECT message_id,source,source_run_id,category,
+            cur.execute(f"""SELECT message_id,source,source_run_id,category,
                                   original_sha256,generated_at,business_as_of,
-                                  idempotency_key,sensitivity,version,status
+                                  idempotency_key,sensitivity,version,status{title_column}
                            FROM notification_messages
-                           WHERE generated_at>=? AND generated_at<?
-                           ORDER BY generated_at DESC,message_id DESC LIMIT ? OFFSET ?""",
-                        (lower, upper_exclusive,
-                         limit, offset))
+                           {where}
+                           ORDER BY {instant} DESC NULLS LAST,message_id DESC LIMIT ? OFFSET ?""",
+                        (*bounds, limit, offset))
             fields = ("message_id", "source", "source_run_id", "category",
                       "original_sha256", "generated_at", "business_as_of",
                       "idempotency_key", "sensitivity", "version", "status")
-            return [dict(zip(fields, row)) for row in cur.fetchall()]
+            return [dict(zip(fields, row), **({"title": self._decrypt(row[-1])} if include_title else {}))
+                    for row in cur.fetchall()]
         finally:
             conn.close()
 
