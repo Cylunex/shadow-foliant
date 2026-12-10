@@ -35,10 +35,15 @@ def replay_impact(store, *, impact, manifest_id):
         raise ValueError("manifest_missing")
     if not store.financial_revision_in_manifest(manifest, impact):
         return {"status": "excluded", "reason": "source_revision_not_in_original_inputs", "manifest_id": manifest_id}
+    coverage = store.manifest_market_coverage(manifest_id)
+    if not coverage["symbols_with_required_history"]:
+        return {"status": "unavailable", "reason": "frozen_market_history_insufficient",
+                "manifest_id": manifest_id, "frozen_market": coverage}
     corrected = store.replay_selection(manifest_id, financial_overrides={impact["table"]: {
         "symbol": impact["symbol"], "stat_date": impact["stat_date"], "values": impact["new_values"]}})
     if corrected["replay_status"] != "success":
-        return {"status": "unavailable", "reason": "frozen_replay_incomplete", "manifest_id": manifest_id}
+        return {"status": "unavailable", "reason": "frozen_replay_incomplete", "manifest_id": manifest_id,
+                "detail": corrected.get("reason"), "frozen_market": corrected.get("frozen_market")}
     conn = store.connect()
     try:
         cur = conn.cursor()
@@ -52,6 +57,26 @@ def replay_impact(store, *, impact, manifest_id):
               "comparison": compare_rankings(json.loads(old[0]), corrected["formal_top15"]),
               "class": "hindsight_correction", "original_preserved": True, "recomputed_hashes": corrected["artifacts"]}
     return ReliabilityStore(store).once("revision_replay", payload_hash({"impact": impact, "manifest": manifest_id}), result)
+
+
+def exhausted_replay_groups(store):
+    manifest = ("CAST(w.payload AS jsonb)->>'manifest_id'" if store._is_postgres
+                else "json_extract(w.payload,'$.manifest_id')")
+    reason = ("CAST(e.payload AS jsonb)->>'reason'" if store._is_postgres
+              else "json_extract(e.payload,'$.reason')")
+    conn = store.connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(f"""SELECT {manifest}, COALESCE({reason}, 'replay_attempt_failed'), COUNT(*)
+            FROM research_reliability_work w LEFT JOIN research_reliability_records e
+              ON e.kind='revision_replay_error' AND e.owner_id='research'
+              AND e.object_id=w.work_id||':'||CAST(w.attempts AS TEXT)
+            WHERE w.kind='revision_replay' AND w.state='pending' AND w.attempts>=3
+            GROUP BY 1,2 ORDER BY 1,2""")
+        return [{"manifest_id": identity, "reason": why, "count": count}
+                for identity, why, count in cur.fetchall()]
+    finally:
+        conn.close()
 
 
 def process_revision_impacts(store, *, now, limit=2):

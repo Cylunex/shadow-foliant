@@ -212,7 +212,7 @@ def daily_decision_loop(store=None):
     pending_day = min(remaining, default=None)
     waiting_books = sum(row.get("status") == "waiting_data" for row in model_books.values())
     formal_nav = {book: {key: model_books[book][key] for key in (
-        "trade_date", "status", "first_unverified_action_date", "missing_action_symbols")
+        "trade_date", "status", "first_unverified_action_date", "first_unverified_action", "missing_action_symbols")
         if key in model_books[book]} for book in FORMAL_BOOKS if book in model_books}
     pending_reason = ("original_execution_or_mark_facts_missing" if waiting_books
                       else "execution_evidence_or_settlement_pending" if pending_day

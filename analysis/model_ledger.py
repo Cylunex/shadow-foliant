@@ -95,8 +95,19 @@ def latest_nav_mark(ledger):
     mark = ledger["marks"][-1].copy()
     if mark.get("corporate_actions_complete") is False:
         dates = ledger.get("unverified_action_dates")
-        mark["first_unverified_action_date"] = (dates[0] if dates else next(
-            (m["trade_date"] for m in ledger["marks"] if m.get("corporate_actions_complete") is False), None))
+        if dates:
+            gap_day = dates[0]
+            first_gap = next((m for m in ledger["marks"] if m["trade_date"] == gap_day), {})
+        else:
+            first_gap = next((m for m in ledger["marks"] if m.get("corporate_actions_complete") is False), {})
+            gap_day = first_gap.get("trade_date")
+        mark["first_unverified_action_date"] = gap_day
+        if gap_day:
+            mark["first_unverified_action"] = {
+                "trade_date": gap_day,
+                "reason": "corporate_action_evidence_incomplete",
+                "symbols": first_gap.get("missing_action_symbols") or None,
+            }
     return mark
 
 

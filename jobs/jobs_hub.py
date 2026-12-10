@@ -110,20 +110,27 @@ def _json_sanitize(obj):
     return obj
 
 
-def save_indicator_snapshot(symbol: str, indicators: Dict):
-    """保存某只股票当日指标快照（重复触发会覆盖当天的）"""
-    today = datetime.now().strftime('%Y-%m-%d')
+def save_indicator_snapshot(symbol: str, indicators: Dict, *, freeze_on: str | None = None):
+    """保存当日指标。指定 freeze_on 时，保留该业务日先写入的快照。"""
     conn = db_connect(_SNAPSHOT_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        INSERT INTO indicator_snapshots(symbol, snapshot_date, indicators)
-        VALUES (?, ?, ?)
-        ON CONFLICT(symbol, snapshot_date) DO UPDATE SET
-            indicators = excluded.indicators,
-            created_at = CURRENT_TIMESTAMP
-    ''', (symbol, today, json.dumps(_json_sanitize(indicators), ensure_ascii=False, default=str)))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        conflict = ('DO NOTHING' if freeze_on else
+                    'DO UPDATE SET indicators=excluded.indicators, created_at=CURRENT_TIMESTAMP')
+        snap_date = freeze_on or datetime.now().strftime('%Y-%m-%d')
+        cur.execute(f"""INSERT INTO indicator_snapshots(symbol, snapshot_date, indicators)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(symbol, snapshot_date) {conflict}""",
+                    (symbol, snap_date, json.dumps(_json_sanitize(indicators), ensure_ascii=False, default=str)))
+        result = None
+        if freeze_on:
+            cur.execute("SELECT indicators FROM indicator_snapshots WHERE symbol=? AND snapshot_date=?",
+                        (symbol, snap_date))
+            result = _coerce_json(cur.fetchone()[0])
+        conn.commit()
+        return result
+    finally:
+        conn.close()
 
 
 def _coerce_json(value):
@@ -734,20 +741,34 @@ def task_daily_backtest(*, retry_only=False):
                      started_at=started, finished_at=datetime.now().isoformat())
             return
 
-        # ── 2. 获取数据，筛出有数据的股票 ──
-        valid_stocks = []  # [(code, name, df)]
+        # Freeze the first usable frame per symbol and session. A later quote
+        # provider change must not invalidate all of the same batch's checkpoints.
+        from io import StringIO
+        import pandas as pd
+
+        valid_stocks = []
         stale_skipped = 0
         for code, name in pool.items():
+            key = f'_genome_backtest_bars:{code}'
             try:
-                df = fetcher.get_stock_data(code, "2y", adjust='qfq')  # 策略形态扫描用前复权
-                if df is not None and not isinstance(df, dict) and hasattr(df, '__len__') and len(df) > 60:
-                    quality = datahub.kline_quality(df, max_stale_days=3)
-                    if not quality.get('actionable', True):
+                saved = get_indicator_snapshot(key, day) or {}
+                if saved.get('day') == day:
+                    frame_json = saved['frame']
+                else:
+                    df = fetcher.get_stock_data(code, "2y", adjust='qfq')
+                    if not isinstance(df, pd.DataFrame) or len(df) <= 60:
+                        continue
+                    if not datahub.kline_quality(df, max_stale_days=3).get('actionable', True):
                         stale_skipped += 1
                         continue
-                    valid_stocks.append((code, name, df))
-            except Exception:
-                continue
+                    frame_json = df.to_json(orient='split', date_format='iso', double_precision=15)
+                    frame_json = save_indicator_snapshot(
+                        key, {'day': day, 'frame': frame_json}, freeze_on=day,
+                    )['frame']
+                frame = pd.read_json(StringIO(frame_json), orient='split', precise_float=True)
+                valid_stocks.append((code, name, frame))
+            except Exception as exc:
+                print(f'[daily_backtest] {code} input unavailable: {type(exc).__name__}', flush=True)
 
         if stale_skipped:
             print(f'[daily_backtest] 跳过 {stale_skipped} 只超过 3 天的陈旧 K 线，'
@@ -817,6 +838,12 @@ def task_daily_backtest(*, retry_only=False):
                     f'inputs_missing={n_pool - len(valid_stocks)}')
         if completed < n_pool:
             from postmarket_digest import add_section
+
+            evaluated = {rows[0][1].get('code') for rows in _per_stock if rows}
+            outstanding = sorted(dict(plan['stocks']).keys() - evaluated)
+            save_indicator_snapshot('_genome_backtest_pending', {
+                'day': day, 'completed': completed, 'universe': n_pool, 'remaining': outstanding,
+            })
             add_section('strategy_evolution', '🧬 策略回测',
                         f'已完成 {completed}/{n_pool} 只，剩余 {n_pool - completed} 只。'
                         '本轮策略评分暂未更新。', max_chars=900, day=day)
@@ -957,6 +984,9 @@ def task_daily_backtest(*, retry_only=False):
         # downstream call so an outer timeout cannot follow a premature success.
         if not scan_done:
             _daily_strategy_scan()
+        save_indicator_snapshot('_genome_backtest_pending', {
+            'day': day, 'completed': completed, 'universe': n_pool, 'remaining': [],
+        })
         _log_run(job, 'success',
                  error=(f'{coverage} backtests={total_backtests} '
                         f'variants={len(all_variants)} new_variants={new_variant_count} '
@@ -1158,17 +1188,32 @@ def task_eod_outcomes():
 
 
 def task_revision_replay():
-    from application.revision_replay import process_revision_impacts
+    from application.results import payload_hash
+    from application.revision_replay import exhausted_replay_groups, process_revision_impacts
     from data.research_store import ResearchStore
 
+    job = 'revision_replay'
     started = datetime.now(_RUN_TIMEZONE).isoformat()
-    result = process_revision_impacts(ResearchStore(ensure_schema=False), now=started)
+    store = ResearchStore(ensure_schema=False)
+    result = process_revision_impacts(store, now=started)
     queue = result["queue"]
-    status = 'partial' if queue.get('pending') or queue.get('exhausted') else 'success'
-    _log_run('revision_replay', status, error=(
-        f"completed={result['completed']} excluded={result['excluded']} "
-        f"pending={queue.get('pending', 0)} exhausted={queue.get('exhausted', 0)}"
-    ), started_at=started, finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
+    pending, exhausted = queue.get('pending', 0), queue.get('exhausted', 0)
+    groups = exhausted_replay_groups(store) if exhausted else []
+    reason = (f"completed={result['completed']} excluded={result['excluded']} "
+              f"pending={pending} exhausted={exhausted}")
+    status = 'partial' if pending or exhausted else 'success'
+    if groups:
+        fingerprint = payload_hash(groups)
+        previous = (_latest_job_run_since(job, '2000-01-01T00:00:00+08:00') or {}).get('error') or ''
+        changed = f'blockers={fingerprint}' not in previous
+        reason += f' blocked_manifests={len({row["manifest_id"] for row in groups})} blockers={fingerprint}'
+        if changed:
+            print(f'[{job}] exhausted replay groups: {json.dumps(groups)}', flush=True)
+        elif not pending and not result['completed']:
+            status = 'skipped'
+            reason = f'awaiting_frozen_inputs {reason}'
+    _log_run(job, status, error=reason, started_at=started,
+             finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
 
 
 def _fund_gate(job: str) -> bool:
@@ -1354,7 +1399,10 @@ def task_daily_pnl_snapshot():
         err = (f'stock={r["stock_count"]}/{r["stock_daily_pnl"]:.0f} '
                f'fund={fund_fresh}/{fund_total}'
                f'/{r["fund_daily_pnl"]:.0f}') if r else 'no data'
-        # 收盘后推送"今日盈亏"一条(通知驱动:一眼看到今天股票+基金合计赚亏)
+        # Run the optional review after the upsert and before rendering the single nightly digest.
+        from automation_config import is_enabled
+        if r and is_enabled('mx_daily_analysis'):
+            task_mx_daily_analysis()
         if r:
             try:
                 try:
@@ -5305,12 +5353,7 @@ def task_unified_selection():
                 },
             }
         source_count = dict(local_result.get('metadata', {}).get('lane_counts') or {})
-        print(
-            f'[unified_selection] 本地融合 {len(top_list)} 只{source_count}；问财参考 '
-            f'{len(local_result.get("wencai_reference", []))} 只；重合 '
-            f'{len(local_result.get("comparison", {}).get("overlap", []))} 只',
-            flush=True,
-        )
+        print(f'[unified_selection] 本地融合 {len(top_list)} 只{source_count}', flush=True)
         held_codes = {c for c, _ in _holdings_codes()}
 
         # 批量拉行情（一次性比15次单独调快得多）
@@ -5656,6 +5699,7 @@ def task_unified_selection():
         except Exception:
             pass
 
+        delivery_note = '' if final_rows else ' notification_input_missing'
         if final_rows:
             try:
                 notification_reference = wencai_strategy_runs
@@ -5666,6 +5710,16 @@ def task_unified_selection():
                         expected_market_as_of=str(effective_market_date),
                     )
                 from notify.stock_report import selection_report
+                from selection.reference_display import wencai_group_counts
+
+                groups, verified = wencai_group_counts(notification_reference)
+                unverified = {
+                    name: group.get('failure_code') or 'unverified'
+                    for name, group in (notification_reference.get('strategies') or {}).items()
+                    if group.get('status') not in {'ready', 'trial_verified'}
+                }
+                print(f'[unified_selection] 问财 参与正式排名=0 返回组={groups}/5 '
+                      f'已核验组={verified}/5 待核验={unverified}', flush=True)
                 _final_body = selection_report(
                     final_rows, held_codes=held_codes, names=name_map,
                     as_of=datetime.now().strftime('%Y-%m-%d %H:%M'),
@@ -5682,17 +5736,24 @@ def task_unified_selection():
                                       if _openapi_trial_reference_enabled() else None),
                 )
                 from notification_router import send
-                send('report', 'A股选股观察', _final_body,
-                     original_body=_final_body + '\n\n' + _full_reference)
+                deliveries = send(
+                    'report', 'A股选股观察', _final_body,
+                    original_body=_final_body + '\n\n' + _full_reference,
+                    idempotency_key=f"selection:{local_result['run_id']}",
+                    source_run_id=str(local_result['run_id']), business_as_of=selection_date,
+                )
+                if not any(ok or reason == 'archive_suppressed' for ok, reason in deliveries.values()):
+                    delivery_note = ' notification_unconfirmed'
             except Exception as _fpe:
+                delivery_note = ' notification_failed'
                 print(f'[unified_selection] 最终TOP5推送失败(正式产物已保存): '
                       f'{type(_fpe).__name__}: {str(_fpe)[:80]}')
         _rf = globals().pop('_UNIFIED_REC_FAIL', 0)
         _independent_count = len(independent_selection.get('top15') or [])
         _note = (f'picks={len(top_list)} final={len(final_rows)} '
                  f'independent={independent_selection.get("status")}/{_independent_count}'
-                 + (f' rec_fail={_rf}' if _rf else ''))
-        _log_run(job, 'success', error=_note,
+                 + (f' rec_fail={_rf}' if _rf else '') + delivery_note)
+        _log_run(job, 'partial' if delivery_note else 'success', error=_note,
                  started_at=started, finished_at=datetime.now().isoformat())
         if _openapi_trial_reference_enabled():
             # The 09:05 sample is already on disk. Attach it as soon as the
@@ -6901,7 +6962,7 @@ def register_default_jobs():
       18:45 portfolio_indicator_snapshot— 📸 持仓指标快照(prefetch 成功后提交;次日早盘读它)
       18:50 eod_outcomes                — 🎯 盘后后验合并(prefetch 成功后提交:推荐池回填+信号后验)
       19:30 daily_backtest              — 📐 预热完成后回测+基因组进化(尾接策略扫描→推荐池)
-      17:00 mx_daily_analysis           — 🌙 妙想收盘复盘
+      22:30 mx_daily_analysis           — 🌙 盈亏快照后做妙想收盘复盘
       17:30 sector_rotation             — 📈 题材轮动雷达(智策板块引擎进每日节奏)
       20:15 rag_ingest                  — 🔎 可选 RAG 摄取(默认关闭;启用时也在 21:15 前结束)
       22:00 fund_evening                — 🏦 基金晚间合并(B:净值入库→定投止盈检查) · 22:30 daily_pnl_snapshot
@@ -6990,7 +7051,7 @@ def register_default_jobs():
         hub.register('daily_backtest', retry_time, task_daily_backtest, retry_only=True)
 
     # ---- 🌙 夜间 ----
-    hub.register('mx_daily_analysis',           '17:00', task_mx_daily_analysis)
+    # The P&L job runs mx_daily_analysis after persisting the same day's snapshot.
     hub.register('sector_rotation',             '17:30', task_sector_rotation)        # 📈 题材轮动雷达(盘后,智策引擎)
     hub.register('daily_pnl_snapshot', EVENING_TIMES['daily_pnl_snapshot'], task_daily_pnl_snapshot)
     # B 合并(2026-06-26):fund_evening = 原 fund_nav_refresh(22:00 净值入库)→ fund_target_check(止盈检查)

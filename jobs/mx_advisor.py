@@ -377,7 +377,7 @@ def run_daily_wrap(*, now=None) -> dict:
         data_parts.append('今日正式 TOP5：' + '、'.join(str(row.get('code') or row.get('symbol')) for row in picks))
     else:
         gaps.append('same_day_top5_missing')
-    if pnl is None or not pnl[2]:
+    if pnl is None:
         data_parts.append('今日收益快照待夜间汇总。')
         gaps.append('same_day_pnl_pending')
     else:

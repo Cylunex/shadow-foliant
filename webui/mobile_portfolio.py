@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import logging
 import re
 import sqlite3
+from time import perf_counter
 from urllib.parse import urlsplit
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -15,7 +17,7 @@ from application.mobile_ledger import MobileConfig
 from webui.portfolio_quotes import portfolio_quote_time, portfolio_quotes
 
 import jwt
-from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PREFIX = "/api/mobile/v1"
@@ -25,6 +27,7 @@ FUND_OCCURRENCE_SCOPE = "portfolio.fund.occurrence.write"
 REDIRECT = "com.shadow.app:/foliant/oauth2redirect"
 router = APIRouter(prefix=PREFIX)
 MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets")
+log = logging.getLogger(__name__)
 
 
 def mobile_config():
@@ -288,11 +291,22 @@ def funds():
 
 
 @router.get("/portfolio/combined")
-def combined():
+def combined(request: Request = None, response: Response = None):
     from fund.fund_service import holdings_snapshot
     from webui.mobile_assets import combined_overview
 
-    return combined_overview(summary, holdings_snapshot)
+    started = perf_counter()
+    timings = {}
+    result = combined_overview(summary, holdings_snapshot, timings=timings)
+    timings["combined"] = (perf_counter() - started) * 1000
+    metrics = ", ".join(f"{part};dur={elapsed:.1f}" for part, elapsed in timings.items())
+    if response is not None:
+        response.headers["Server-Timing"] = metrics
+    if request is not None:
+        # Correlate with the access log without including asset values or credentials.
+        log.info("mobile_combined request_id=%s status=%s timing=%s",
+                 getattr(request.state, "request_id", ""), result["status"], metrics)
+    return result
 
 
 @router.get("/fund-plans")

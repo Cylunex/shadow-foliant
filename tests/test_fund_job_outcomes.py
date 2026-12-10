@@ -17,22 +17,29 @@ from jobs import jobs_hub as hub
 ])
 def test_daily_snapshot_uses_fund_coverage_for_run_and_digest(monkeypatch, fresh, total, fund_pending, expected):
     from portfolio import daily_pnl
+    import automation_config
     import postmarket_digest
     monkeypatch.setattr(hub, '_skip_if_not_trading', lambda _: False)
-    monkeypatch.setattr(daily_pnl, 'merge_save', lambda _: {
+    calls = Mock()
+    calls.merge.return_value = {
         'stock_count': 1, 'stock_daily_pnl': 3, 'fund_daily_pnl': -4, 'total_daily_pnl': -1,
-        'fund_count': total, 'fund_total_count': total, 'fund_fresh_count': fresh, 'fund_pending': fund_pending})
+        'fund_count': total, 'fund_total_count': total, 'fund_fresh_count': fresh, 'fund_pending': fund_pending}
+    monkeypatch.setattr(daily_pnl, 'merge_save', calls.merge)
+    monkeypatch.setattr(hub, 'task_mx_daily_analysis', calls.review)
+    monkeypatch.setattr(automation_config, 'is_enabled', lambda name: name == 'mx_daily_analysis')
     monkeypatch.setattr(daily_pnl, 'get_summary', lambda _: {})
     monkeypatch.setattr(hub, 'get_indicator_snapshot', lambda _: {})
     monkeypatch.setattr(hub, 'save_indicator_snapshot', Mock())
     section = Mock()
     monkeypatch.setattr(postmarket_digest, 'add_section', section)
-    monkeypatch.setattr(postmarket_digest, 'format_notification_digest', lambda _: '')
+    calls.render.return_value = ''
+    monkeypatch.setattr(postmarket_digest, 'format_notification_digest', calls.render)
     logs = Mock()
     monkeypatch.setattr(hub, '_log_run', logs)
     assert hub.task_daily_pnl_snapshot()['status'] == expected
     assert logs.call_args.args == ('daily_pnl_snapshot', expected)
     assert ('部分盈亏' in section.call_args.args[1]) == (expected == 'partial')
+    assert [name for name, _, _ in calls.mock_calls] == ['merge', 'review', 'render']
 
 
 def test_task_read_corrects_legacy_partial_snapshot_only_with_coverage_evidence():

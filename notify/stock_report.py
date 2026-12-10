@@ -49,7 +49,7 @@ def report(label: str, as_of: object, sections: list, notes=(), *, fund=False) -
     return validate("\n".join(lines))
 
 
-def _selection_labels(rows, names=None, *, limit=5) -> list[str]:
+def _selection_labels(rows, names=None, *, limit=5, show_review=False) -> list[str]:
     labels, seen = [], set()
     for row in rows or []:
         code = str(row.get("code") or row.get("symbol") or "")
@@ -57,7 +57,17 @@ def _selection_labels(rows, names=None, *, limit=5) -> list[str]:
             continue
         seen.add(code)
         name = text(row.get("name") or (names or {}).get(code), 8)
-        labels.append(f"{name}（{code}）" if name else code)
+        label = f"{name}（{code}）" if name else code
+        if show_review:
+            verdict = row.get("debate_verdict")
+            if verdict == "否决":
+                reason = text(row.get("debate_reason"), 20) or "原因待核验"
+                label += f"〔否决，{reason}〕"
+            elif verdict in {"买入", "谨慎", "待复核"}:
+                label += f"〔{verdict}〕"
+            else:
+                label += "〔待复核〕"
+        labels.append(label)
         if len(labels) == limit:
             break
     return labels
@@ -99,11 +109,14 @@ def _wencai_sections(reference, names):
 
 def selection_report(rows, *, held_codes=(), as_of="", market_as_of="", names=None,
                      reference=None, data_note="", top15_rows=()) -> str:
+    from selection.reference_display import wencai_group_counts
+
     held = {str(code)[-6:] for code in held_codes}
     selected, seen = [], set()
     for row in rows or []:
         code = str(row.get("code") or row.get("symbol") or "")[-6:]
-        if not re.fullmatch(r"\d{6}", code) or code in held or code in seen or code.startswith("688"):
+        if (not re.fullmatch(r"\d{6}", code) or code in held or code in seen or code.startswith("688")
+                or row.get("debate_verdict") == "否决"):
             continue
         seen.add(code)
         name = text(row.get("name") or (names or {}).get(code) or code, 8)
@@ -114,19 +127,18 @@ def selection_report(rows, *, held_codes=(), as_of="", market_as_of="", names=No
             break
     notes = ["项目候选，仅作观察；排名不代表买入时机。"]
     if reference is not None:
-        ready = sum(group.get("status") in {"ready", "trial_verified"}
-                    for group in (reference.get("strategies") or {}).values())
+        _, ready = wencai_group_counts(reference)
         notes.append(f"问财{ready}/5组已核验；参考结果不参与正式排名。")
     if data_note:
         notes.append("数据说明：" + text(data_note, 80))
     top15 = _selection_labels(top15_rows, names, limit=15)
-    top5 = _selection_labels(rows, names)
+    top5 = _selection_labels(rows, names, show_review=True)
     return report("选股观察", as_of, [
         ("正式 TOP15（完整候选）", [
             "、".join(f"{j + 1}.{top15[j]}" for j in range(i, min(i + 3, len(top15))))
             for i in range(0, len(top15), 3)
         ] or ["本轮未产出。"]),
-        ("正式 TOP5（最终优选）", ["、".join(top5) or "本轮未产出。"]),
+        ("正式 TOP5（最终优选）", top5 or ["本轮未产出。"]),
         *_wencai_sections(reference, names),
         ("新选股观察（非持仓、无688）", selected or ["本轮暂无符合条件的新候选。"]),
         ("参考口径", [f"选股依据截至 {text(market_as_of, 20) or '待核验'}；报价为筛选时参考价。"]),

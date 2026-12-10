@@ -231,6 +231,8 @@ def test_openapi_picks_survive_selection_delivery_archive_and_dedup(
     rows = [{'code': f'601{i:03}', 'name': '𠮷' * 100, 'price': 12.34,
              'reason': '候选理由' * 100}
             for i in range(15)]
+    rows[10].update(debate_verdict='否决', debate_reason='成交额不足')
+    rows[11].update(debate_verdict='谨慎')
     body = selection_report(rows[10:15], top15_rows=rows,
         as_of='2026-10-20 09:45', market_as_of='2026-10-19',
         data_note='数据状态说明' * 40, reference=reference)
@@ -263,6 +265,8 @@ def test_openapi_picks_survive_selection_delivery_archive_and_dedup(
     formal5 = delivered.split('正式 TOP5（最终优选）', 1)[1].split('\n\n', 1)[0]
     assert all(row['code'] in formal5 for row in rows[10:15])
     assert rows[0]['code'] not in formal5
+    assert '601010）〔否决，成交额不足〕' in formal5 and '601011）〔谨慎〕' in formal5
+    assert '601010' not in delivered.split('新选股观察（非持仓、无688）', 1)[1]
     wencai5 = delivered.split('问财 TOP5（项目汇总，非官方排名）', 1)[1].split('\n')[1]
     expected_top5 = (['600000', '600010', '600020', '600040', '600001']
                      if reference_mode == 'partial' else

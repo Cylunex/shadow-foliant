@@ -251,9 +251,9 @@ REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     'mx_daily_analysis': {
         'cn': '🌙 妙想收盘复盘',
-        'schedule': '17:00 每日',
+        'schedule': f"{EVENING_TIMES['daily_pnl_snapshot']} 盈亏快照后",
         'category': '核心', 'default': True, 'core': True,
-        'description': '收盘后东财妙想一站式复盘，结果进入22:30盘后汇总（不影响盘前/盘中通知）',
+        'description': '合并当日盈亏后复核尾盘持仓、正式选股与基金覆盖，结果进入同一条盘后汇总',
     },
     'sector_rotation': {
         'cn': '📈 题材轮动雷达',

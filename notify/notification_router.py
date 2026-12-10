@@ -29,6 +29,7 @@ import hashlib
 import requests
 import re
 from datetime import datetime
+from time import perf_counter
 from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -578,6 +579,7 @@ def send(category: str, title: str, content: str,
                 return
             results.archive_outcomes[ch] = "unrecorded"
             log.warning("message archive unavailable before %s delivery; source=%s", ch, source)
+        started = perf_counter()
         request_token = _GATEWAY_REQUEST_ID.set(None)
         try:
             token = IN_ROUTER_DELIVERY.set(True)
@@ -590,9 +592,14 @@ def send(category: str, title: str, content: str,
         finally:
             request_id = _GATEWAY_REQUEST_ID.get()
             _GATEWAY_REQUEST_ID.reset(request_token)
+        receipt = _receipt(*results[ch])
+        if (target_label or ch) == "qq":
+            print(f'[notify.qq] message_id={results.message_id or message_id} '
+                  f'gateway_request_id={request_id or "-"} status={receipt["status"]} '
+                  f'http={receipt["http_status"] or "-"} reason={receipt["error_code"] or "-"} '
+                  f'elapsed_ms={round((perf_counter() - started) * 1000)}', flush=True)
         if archive_ready and delivery_id:
             try:
-                receipt = _receipt(*results[ch])
                 if request_id:
                     receipt["gateway_request_id"] = request_id
                 recorded = archive_action("finish", {"delivery_id": delivery_id, **receipt})["recorded"]

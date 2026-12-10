@@ -304,6 +304,10 @@ def test_formal_nav_distinguishes_current_and_inherited_action_gaps(store):
     latest = DecisionLoopService(store).dashboard()["model_books"][0]["latest"]
     assert latest["net_return_pct"] is None and latest["nav_max_drawdown_pct"] is None
     assert latest["first_unverified_action_date"] == first["trade_date"]
+    assert latest["first_unverified_action"] == {
+        "trade_date": first["trade_date"], "reason": "corporate_action_evidence_incomplete",
+        "symbols": [symbol],
+    }
 
 
 def test_trial_cannot_promote_by_bypassing_registered_protocol(store):

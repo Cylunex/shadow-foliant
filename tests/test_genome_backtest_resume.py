@@ -81,8 +81,14 @@ def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
     monkeypatch.setattr(hub, '_log_run', lambda job, status, **kw: outcomes.append((status, kw['error'])))
     monkeypatch.setattr(hub, '_daily_strategy_scan', lambda: None)
     monkeypatch.setattr(hub, 'get_indicator_snapshot', lambda key, *args: snapshots.get(key))
-    monkeypatch.setattr(hub, 'save_indicator_snapshot',
-                        lambda key, value: snapshots.update({key: json.loads(json.dumps(value))}))
+
+    def save_snapshot(key, value, *, freeze_on=None):
+        payload = json.loads(json.dumps(value))
+        if freeze_on:
+            return snapshots.setdefault(key, payload)
+        snapshots[key] = payload
+
+    monkeypatch.setattr(hub, 'save_indicator_snapshot', save_snapshot)
     monkeypatch.setattr(postmarket_digest, 'add_section', lambda *args, **kw: None)
     monkeypatch.setattr(portfolio_db.portfolio_db, 'get_all_stocks', lambda: holdings)
     monkeypatch.setattr(stock_data.StockDataFetcher, 'get_stock_data',
@@ -97,18 +103,21 @@ def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
 
     attempts = []
     def batch(tasks, *args, **kwargs):
-        attempts.append([(task[0], task[3], task[4], task[5]) for task in tasks])
-        return [[('enter:1', {'trigger_count': 0})]]  # one completed stock so far
+        attempts.append([(code, frame['Close'].tolist(), variants, split, size)
+                         for code, _, frame, variants, split, size in tasks])
+        return [[('enter:1', {'code': '600001', 'trigger_count': 0})]]
 
     monkeypatch.setattr(genome_bt_worker, 'portfolio_batch', batch)
     hub.task_daily_backtest()
 
     holdings[:] = [{'code': '600003', 'name': '丙'}]
     availability.remove('600002')
+    bars['Close'] += 10
     hub.task_daily_backtest(retry_only=True)
 
     assert selections == ['enter', 'composed']
     assert [task[0] for task in attempts[0]] == ['600001', '600002']
-    assert attempts[1] == attempts[0][:1]
+    assert attempts[1] == attempts[0]
     assert outcomes[-1][0] == 'partial'
-    assert 'completed=1/2' in outcomes[-1][1] and 'inputs_missing=1' in outcomes[-1][1]
+    assert 'completed=1/2' in outcomes[-1][1] and 'inputs_missing=0' in outcomes[-1][1]
+    assert snapshots['_genome_backtest_pending']['remaining'] == ['600002']

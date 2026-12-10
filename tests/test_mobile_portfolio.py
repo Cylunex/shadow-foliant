@@ -236,6 +236,8 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual(response.status_code, 200)
         result = response.json()
         self.assertEqual(result["known_total"], "200.12")
+        self.assertEqual(set(part.split(";")[0] for part in response.headers["Server-Timing"].split(", ")),
+                         {"stocks", "funds", "cash", "combined"})
         self.assertIsNone(result["total"])
         stocks, funds, cash = result["components"]
         self.assertEqual((stocks["valued_count"], stocks["excluded_count"], stocks["as_of_to"]), (1, 1, "2026-11-30"))

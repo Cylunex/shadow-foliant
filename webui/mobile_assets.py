@@ -1,13 +1,16 @@
 """Read the personal ledger's recorded asset values without inventing a balance."""
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from time import perf_counter
 
 from fund.fund_contracts import TZ
 from fund.fund_portfolio import potential_fund_duplicate
 
 log = logging.getLogger(__name__)
+_ASSET_READS = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mobile-assets")
 
 
 def _amount(value):
@@ -31,12 +34,14 @@ def _date(value):
 
 
 def _load(kind, read):
+    started = perf_counter()
     try:
-        return read()
+        value = read()
     except Exception as exc:
         # A failed source leaves that asset class unknown. Keep the other readings usable.
         log.warning("Mobile asset source unavailable: %s (%s)", kind, type(exc).__name__)
-        return None
+        value = None
+    return value, (perf_counter() - started) * 1000
 
 
 def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stamp):
@@ -77,13 +82,22 @@ def _cash(date_limit):
     )
 
 
-def combined_overview(read_stocks, read_funds):
+def combined_overview(read_stocks, read_funds, *, timings=None):
     today = datetime.now(TZ).date().isoformat()
-    stocks = _load("stocks", lambda: read_stocks()["holdings"])
-    funds = _load("funds", lambda: [
-        row for row in read_funds()["holdings"] if (_amount(row.get("shares")) or Decimal(0)) > 0
-    ])
-    cash = _load("cash", lambda: _cash(today)) or {}
+    readers = {
+        "stocks": lambda: read_stocks()["holdings"],
+        "funds": lambda: [
+            row for row in read_funds()["holdings"] if (_amount(row.get("shares")) or Decimal(0)) > 0
+        ],
+        "cash": lambda: _cash(today),
+    }
+    reads = {kind: _ASSET_READS.submit(_load, kind, read) for kind, read in readers.items()}
+    stocks, stock_ms = reads["stocks"].result()
+    funds, fund_ms = reads["funds"].result()
+    cash, cash_ms = reads["cash"].result()
+    cash = cash or {}
+    if timings is not None:
+        timings.update(stocks=stock_ms, funds=fund_ms, cash=cash_ms)
 
     cash_date = _date(cash.get("as_of"))
     cash_amount = _amount(cash.get("amount")) if cash_date and cash.get("status") == "confirmed" else None

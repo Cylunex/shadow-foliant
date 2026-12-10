@@ -5,6 +5,15 @@ import os
 import re
 from typing import Any
 
+
+def wencai_group_counts(reference):
+    groups = (reference or {}).get("strategies") or {}
+    verified = sum(group.get("status") in {"ready", "trial_verified"} for group in groups.values())
+    returned = sum(group.get("status") in {"ready", "trial_verified", "trial_unverified", "degraded"}
+                   for group in groups.values())
+    return returned, verified
+
+
 def openapi_trial_reference(
     shadow: dict[str, Any] | None, *, cached_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:

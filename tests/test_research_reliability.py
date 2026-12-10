@@ -392,6 +392,24 @@ def test_revision_replay_zero_budget_leaves_queue_unclaimed(monkeypatch):
     assert result == {"completed": 0, "queue": {"pending": 4}, "deferred": True}
 
 
+def test_exhausted_revision_replays_are_grouped_by_original_manifest_and_reason(store):
+    from application.revision_replay import exhausted_replay_groups
+
+    repo = ReliabilityStore(store)
+    for key in ("first", "second", "third"):
+        identity = repo.enqueue("revision_replay", key, {"manifest_id": "manifest"})
+        for minute in ("00:00", "00:15", "00:30"):
+            repo.claim("revision_replay", now=f"2099-01-01T{minute}:00+00:00", work_id=identity)
+        if key != "third":
+            repo.once("revision_replay_error", f"{identity}:3",
+                      {"reason": "frozen_market_history_insufficient"})
+
+    assert exhausted_replay_groups(store) == [
+        {"manifest_id": "manifest", "reason": "frozen_market_history_insufficient", "count": 2},
+        {"manifest_id": "manifest", "reason": "replay_attempt_failed", "count": 1},
+    ]
+
+
 def test_missing_older_target_prevents_newer_fills(store):
     from application.model_portfolios import ModelPortfolios
     from application.decision_capsule import build_capsule

@@ -868,7 +868,7 @@ _TASKS = {
     'portfolio_indicator_snapshot': ('📸 组合指标快照', '16:45'),
     'daily_market_snapshot':    ('📷 每日市场快照', '16:48'),
     'eod_outcomes':             ('🎯 盘后后验(推荐池回填+决策信号后验)', '16:55'),
-    'mx_daily_analysis':        ('🌙 妙想收盘复盘', '17:00'),
+    'mx_daily_analysis':        ('🌙 妙想收盘复盘', EVENING_TIMES['daily_pnl_snapshot'] + ' 快照后'),
     'sector_rotation':          ('📈 题材轮动雷达', '17:30'),
     'dragon_tiger_archive':     ('🐉 龙虎榜归档', '18:30'),
     'announcement_scan':        ('📢 公告/研报/解禁三合一预警', '18:35'),
