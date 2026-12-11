@@ -10,7 +10,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -374,6 +374,42 @@ class WebAuthTests(unittest.TestCase):
             admin_session = self.service.store.create_session(admin, ttl_seconds=300)
             client.cookies.set(platform_auth.SESSION_COOKIE, admin_session.session_token)
             self.assertEqual(client.get("/api/env").status_code, 200)
+
+    def test_exit_advice_releases_the_session_lock_if_analysis_fails(self):
+        from exit_advisor import refresh_exit_advice
+
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = (True,)
+
+        def fail_analysis(**kwargs):
+            conn.commit.assert_called_once()
+            self.assertIn("pg_try_advisory_lock(", conn.execute.call_args.args[0])
+            raise RuntimeError("analysis failed")
+
+        with patch("db_compat.connect", return_value=conn), patch("exit_advisor.run_exit_advice", side_effect=fail_analysis):
+            with self.assertRaisesRegex(RuntimeError, "analysis failed"):
+                refresh_exit_advice(9)
+        self.assertIn("pg_advisory_unlock(", conn.execute.call_args.args[0])
+        self.assertEqual(conn.commit.call_count, 2)
+        conn.close.assert_called_once()
+
+    def test_stock_kline_keeps_available_ohlcv_without_inventing_missing_values(self):
+        import pandas as pd
+        from webui.api_server import stock_kline
+
+        frame = pd.DataFrame(
+            {"Open": [8.0, float("nan")], "Close": [9.0, 10.0], "High": [9.5, 11.0],
+             "Low": [7.0, 9.0], "Volume": [1200.0, float("inf")]},
+            index=pd.DatetimeIndex(["2026-11-20", "2026-11-23"], name="Date"),
+        )
+        with patch("datahub.kline", return_value=frame), patch(
+            "webui.api_server._cache_or", side_effect=lambda key, ttl, getter, **kwargs: getter()
+        ):
+            result = stock_kline("600000")
+        self.assertEqual(result["data"], [
+            {"date": "2026-11-20", "open": 8.0, "close": 9.0, "low": 7.0, "high": 9.5, "volume": 1200.0},
+            {"date": "2026-11-23", "close": 10.0, "low": 9.0, "high": 11.0},
+        ])
 
     def test_exit_advice_page_reads_snapshot_and_only_admin_post_refreshes_it(self):
         from webui.api_server import app

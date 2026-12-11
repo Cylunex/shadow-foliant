@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 import logging
+from math import isfinite
 import gzip
 from typing import Annotated, Any, Literal
 
@@ -986,13 +987,25 @@ def stock_kline(code: str, period: str = "1y"):
         if df is None or getattr(df, "empty", True):
             return None
         df = df.reset_index()
-        date_col = "Date" if "Date" in df.columns else df.columns[0]
-        close_col = "Close" if "Close" in df.columns else "close"
-        return [{"date": str(d)[:10], "close": float(c)}
-                for d, c in zip(df[date_col], df[close_col]) if c == c]
+        columns = {str(name).lower(): name for name in df.columns}
+        date_col = columns.get("date", df.columns[0])
+        fields = ("open", "close", "low", "high", "volume")
+        rows = []
+        for _, row in df.iterrows():
+            point = {"date": str(row[date_col])[:10]}
+            for field in fields:
+                try:
+                    value = float(row[columns[field]])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if isfinite(value):
+                    point[field] = value
+            if "close" in point:
+                rows.append(point)
+        return rows
     try:
         # 日K 盘中变动有限,缓存 10 分钟(非空才缓存)
-        out = _cache_or(f"kline:{code}:{period}", 600, compute, keep=lambda v: bool(v))
+        out = _cache_or(f"kline:ohlcv:{code}:{period}", 600, compute, keep=lambda v: bool(v))
         if not out:
             return _err("无数据")
         return _ok(out)

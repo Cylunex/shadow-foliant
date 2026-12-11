@@ -77,6 +77,7 @@ const NAV_GROUPS = [
   ]},
 ]
 const NAV = NAV_GROUPS.flatMap(group => group.items)
+const PUBLIC_HOME = NAV.find(item=>!item.admin)
 
 function iconNode(name){
   return h('span', { class:'nav-icon', innerHTML:`<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]||ICONS.overview}</svg>` })
@@ -87,7 +88,8 @@ createApp({
     function readRoute(){
       const [name,query]=(location.hash||'#cockpit').slice(1).split('?')
       const code=new URLSearchParams(query).get('code')
-      return {item:NAV.find(n=>n.k===name)||NAV[0],code:/^[0-9]{6}$/.test(code||'')?code:''}
+      const item=NAV.find(n=>n.k===name)
+      return {item:item||PUBLIC_HOME,code:item&&/^[0-9]{6}$/.test(code||'')?code:''}
     }
     const initial=readRoute()
     const cur=shallowRef(initial.item), code=ref(initial.code)
@@ -100,6 +102,7 @@ createApp({
     const theme = ref(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
     const health = ref(null)
     const identity = ref(null)
+    const identityStatus = ref('loading')
     const visibleGroups = computed(()=>NAV_GROUPS.map(group=>({
       ...group, items:group.items.filter(item=>!item.admin || identity.value?.is_admin)
     })).filter(group=>group.items.length))
@@ -120,15 +123,23 @@ createApp({
     function goHash(hash){ const item=visibleGroups.value.flatMap(g=>g.items).find(n=>n.k===hash); if(item) go(item) }
     async function loadHealth(){ try { health.value = await api('/api/health') } catch(e) { health.value = null } }
     async function loadIdentity(){
+      identityStatus.value='loading'
       try {
         identity.value = await api('/api/auth/me')
-        if(cur.value.admin && !identity.value?.is_admin) cur.value = visibleGroups.value[0]?.items[0] || NAV.find(n=>!n.admin)
-      } catch(e) {}
+        identityStatus.value='ready'
+        await onHash(false)
+      } catch(e) { identityStatus.value='error' }
     }
-    async function onHash(){
-      scrollPositions.set(pageKey.value,window.scrollY)
+    async function onHash(event){
+      if(identityStatus.value!=='ready')return
       const next=readRoute()
-      if(next.item.admin&&identity.value&&!identity.value.is_admin)return
+      if(next.item.admin&&!identity.value?.is_admin){
+        next.item=cur.value.admin?PUBLIC_HOME:cur.value
+        next.code=cur.value.admin?'':code.value
+      }
+      const hash='#'+next.item.k+(next.code?'?code='+next.code:'')
+      if(location.hash!==hash)history.replaceState(history.state,'',hash)
+      if(event!==false)scrollPositions.set(pageKey.value,window.scrollY)
       cur.value=next.item
       code.value=next.code
       await nextTick()
@@ -151,7 +162,7 @@ createApp({
     return () => [
       h('div', { class:'appbar' }, [
         h('button', { class:'icon-button hamburger', 'aria-label':'打开菜单', onClick:()=>{ navOpen.value=!navOpen.value } }, '☰'),
-        h('div', { class:'mobile-brand' }, [h('span',{class:'brand-mark'},'S'), h('span',cur.value.t)]),
+        h('div', { class:'mobile-brand' }, [h('span',{class:'brand-mark'},'S'), h('span',identityStatus.value==='ready'?cur.value.t:'投资工作台')]),
         h('span',{class:['status-dot',health.value?.status==='ok'?'ready':'offline']}),
         h('button', { class:'icon-button', 'aria-label':'切换主题', onClick:toggleTheme }, theme.value==='dark'?'☾':'☀'),
       ]),
@@ -205,16 +216,20 @@ createApp({
       ]),
       h('main',{class:['main',{expanded:collapsed.value}]},[
         h('header',{class:'page-topbar'},[
-          h('div',[h('div',{class:'page-kicker'},visibleGroups.value.find(g=>g.items.includes(cur.value))?.title||'工作台'),h('div',{class:'page-title'},cur.value.t)]),
+          h('div',[h('div',{class:'page-kicker'},visibleGroups.value.find(g=>identityStatus.value==='ready'&&g.items.includes(cur.value))?.title||'工作台'),h('div',{class:'page-title'},identityStatus.value==='ready'?cur.value.t:'投资工作台')]),
           h('div',{class:'page-tools'},[
             h('span',{class:'market-legend'},[h('i',{class:'up'}), '红涨', h('i',{class:'down'}), '绿跌']),
             h('button',{class:'icon-button desktop-theme','aria-label':'切换主题',onClick:toggleTheme},theme.value==='dark'?'☾':'☀'),
           ])
         ]),
-        h(IndexBar),
+        identityStatus.value==='ready'?h(IndexBar):null,
         h('div',{class:'page-content'},[
-          h(KeepAlive,{max:12},()=>cachePages.has(cur.value.k)?renderPage():null),
-          cachePages.has(cur.value.k)?null:renderPage(),
+          identityStatus.value==='error'?h('div',{class:'card',role:'alert'},[
+            h('p','暂时无法读取账户状态。'),
+            h('button',{type:'button',onClick:loadIdentity},'重试'),
+          ]):identityStatus.value==='loading'?h('p',{role:'status'},'正在读取账户状态…'):null,
+          h(KeepAlive,{max:12},()=>identityStatus.value==='ready'&&cachePages.has(cur.value.k)?renderPage():null),
+          identityStatus.value==='ready'&&!cachePages.has(cur.value.k)?renderPage():null,
         ])
       ]),
     ]

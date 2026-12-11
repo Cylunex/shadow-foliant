@@ -370,7 +370,7 @@ export default {
     async function del(holding){
       if(m.removing || !confirm(`移除 ${holding.name || holding.code} 的当前持有记录？历史流水会保留。`)) return
       m.removing = true; m.err = ''
-      try{ await api('/api/fund/holdings/'+holding.code,{method:'DELETE'}); await loadMine() }
+      try{ await api('/api/fund/holdings/'+holding.code,{method:'DELETE'}); await Promise.all([loadMine(),fundWorkspace.value?.reload()]) }
       catch(e){ m.err=''+e }finally{ m.removing=false }
     }
     async function navRefresh(){
@@ -461,21 +461,21 @@ export default {
         await api('/api/fund/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
           code:np.code, amount:np.amount, period:np.period, day_of:np.day_of, anchor_date:np.anchor_date||null, strategy:np.strategy,
           target_profit_pct:np.target_profit_pct||null })})
-        await loadPlans()
+        await Promise.all([loadPlans(),fundWorkspace.value?.reload()])
       }catch(e){ pl.err=''+e }finally{ np.busy=false }
     }
     async function setAnchor(p){
-      try{ await api('/api/fund/plan/'+p.id+'/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:{anchor_date:p.new_anchor}})});await loadPlans() }catch(e){pl.err=String(e)}
+      try{ await api('/api/fund/plan/'+p.id+'/settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:{anchor_date:p.new_anchor}})});await Promise.all([loadPlans(),fundWorkspace.value?.reload()]) }catch(e){pl.err=String(e)}
     }
     async function togglePlan(p){
       pl.err=''
-      try{ await api('/api/fund/plan/'+p.id+'/toggle',{method:'POST'}); await loadPlans() }
+      try{ await api('/api/fund/plan/'+p.id+'/toggle',{method:'POST'}); await Promise.all([loadPlans(),fundWorkspace.value?.reload()]) }
       catch(e){ pl.err=''+e }
     }
     async function delPlan(p){
       if(!confirm('删除定投计划 '+(p.name||p.code)+'?')) return
       pl.err=''
-      try{ await api('/api/fund/plan/'+p.id,{method:'DELETE'}); await loadPlans() }
+      try{ await api('/api/fund/plan/'+p.id,{method:'DELETE'}); await Promise.all([loadPlans(),fundWorkspace.value?.reload()]) }
       catch(e){ pl.err=''+e }
     }
 

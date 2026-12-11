@@ -117,7 +117,7 @@ export default {
       <table v-if="!p.opt.error && p.opt.weights" style="width:100%">
         <thead><tr><th>标的</th><th>风险平价</th><th>逆波动</th><th>最小方差</th><th>等权</th></tr></thead>
         <tbody><tr v-for="code in p.opt.used" :key="code">
-          <td>{{(p.opt.names&&p.opt.names[code])||code}} {{code}}</td>
+          <td><a class="link" :href="symbolHref('stock',code)">{{code}}</a> {{p.opt.names?.[code]||''}}</td>
           <td>{{p.opt.weights.risk_parity&&p.opt.weights.risk_parity[code]}}%</td>
           <td>{{p.opt.weights.inverse_vol&&p.opt.weights.inverse_vol[code]}}%</td>
           <td>{{p.opt.weights.min_variance&&p.opt.weights.min_variance[code]}}%</td>
@@ -175,7 +175,7 @@ export default {
         <div class="flex1" v-if="p.insights.timeline">
           <div class="sub" style="margin-bottom:4px">最活跃(变动最多)</div>
           <table style="font-size:13px;width:100%"><tbody>
-            <tr v-for="s in (p.insights.timeline.most_active||[]).slice(0,6)" :key="s.code"><td>{{s.code}} {{s.name}}</td><td style="text-align:right">{{s.count}}次</td></tr>
+            <tr v-for="s in (p.insights.timeline.most_active||[]).slice(0,6)" :key="s.code"><td><a class="link" :href="symbolHref('stock',s.code)">{{s.code}}</a> {{s.name}}</td><td style="text-align:right">{{s.count}}次</td></tr>
           </tbody></table>
         </div>
       </div>
@@ -192,7 +192,7 @@ export default {
         <div v-if="p.sig.reduce&&p.sig.reduce.length" style="margin-top:6px">
           <b>💰 减仓信号 ({{p.sig.reduce.length}})</b>
           <div v-for="x in p.sig.reduce" :key="'r'+x.symbol" style="font-size:13px;padding:3px 0;border-bottom:1px solid var(--bdr)">
-            {{x.symbol}} {{x.name}} <span :class="cls(x.profit_pct)">{{pct((x.profit_pct||0)/100)}}</span>
+            <a class="link" :href="symbolHref('stock',x.symbol)">{{x.symbol}}</a> {{x.name}} <span :class="cls(x.profit_pct)">{{pct((x.profit_pct||0)/100)}}</span>
             <span v-for="(a,i) in x.actions" :key="i" :style="{color:sigColor(a.severity)}"> · {{a.recommendation}}</span>
           </div>
         </div>
@@ -200,7 +200,7 @@ export default {
           <b>📈 加仓审核 ({{p.sig.add.length}})</b>
           <div v-for="x in p.sig.add" :key="'a'+x.symbol" style="font-size:13px;padding:3px 0;border-bottom:1px solid var(--bdr)">
             <span :style="{color:x.verdict==='approve'?'#3da35d':'#e0a030',fontWeight:700}">{{x.verdict==='approve'?'✅可加':'⚠️勿加'}}</span>
-            {{x.symbol}} {{x.name}} <span :class="cls(x.holding_pnl_pct)">{{pct((x.holding_pnl_pct||0)/100)}}</span>
+            <a class="link" :href="symbolHref('stock',x.symbol)">{{x.symbol}}</a> {{x.name}} <span :class="cls(x.holding_pnl_pct)">{{pct((x.holding_pnl_pct||0)/100)}}</span>
             <span style="color:var(--muted)"> · {{x.verdict==='approve'?'触发跌幅且质地审核通过':(x.reason_codes||[]).join('; ')}}</span>
           </div>
         </div>
@@ -223,7 +223,7 @@ export default {
           <div v-if="p.cls.by_class[grp]&&p.cls.by_class[grp].length" style="margin-top:6px">
             <b>{{grp==='alert'?'🔴 警报':'🟡 观察'}} ({{p.cls.by_class[grp].length}})</b>
             <div v-for="x in p.cls.by_class[grp]" :key="x.symbol" style="font-size:13px;padding:2px 0;border-bottom:1px solid var(--bdr)">
-              {{x.symbol}} {{x.name}} <span :class="cls(x.holding_pnl_pct)">{{pct((x.holding_pnl_pct||0)/100)}}</span>
+              <a class="link" :href="symbolHref('stock',x.symbol)">{{x.symbol}}</a> {{x.name}} <span :class="cls(x.holding_pnl_pct)">{{pct((x.holding_pnl_pct||0)/100)}}</span>
               <span style="color:var(--muted)">· <span v-if="x.fundamental_grade&&x.fundamental_grade!=='N/A'">{{x.fundamental_grade}} · </span>{{(x.reasons||[]).join('; ')}}</span>
             </div>
           </div>

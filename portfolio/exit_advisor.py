@@ -21,7 +21,7 @@ import _bootstrap  # noqa: F401  路径引导
 接口:run_exit_advice(target_positions=15, record_signals=True) -> dict
 """
 
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -44,18 +44,24 @@ def refresh_exit_advice(target_positions: int):
     from db_compat import connect
     from jobs_hub import save_indicator_snapshot
 
-    # Use a database lock so multiple Web workers cannot start the same
-    # portfolio analysis concurrently.
+    # Keep the lock across workers without keeping a transaction open during analysis.
     with closing(connect()) as conn:
-        cursor = conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(?))", (_SNAPSHOT_SYMBOL,))
-        if not cursor.fetchone()[0]:
+        with closing(conn.execute("SELECT pg_try_advisory_lock(hashtext(?))", (_SNAPSHOT_SYMBOL,))) as cursor:
+            acquired = cursor.fetchone()[0]
+        conn.commit()
+        if not acquired:
             raise ExitAdviceInProgress
-        advice = run_exit_advice(target_positions=target_positions, record_signals=True)
-        if not advice['ok'] and advice.get('status') != 'empty':
-            raise RuntimeError(advice['summary'])
-        snapshot = {**advice, 'analyzed_at': datetime.now(timezone.utc).isoformat()}
-        save_indicator_snapshot(_SNAPSHOT_SYMBOL, snapshot)
-        return snapshot
+        try:
+            advice = run_exit_advice(target_positions=target_positions, record_signals=True)
+            if not advice['ok'] and advice.get('status') != 'empty':
+                raise RuntimeError(advice['summary'])
+            snapshot = {**advice, 'analyzed_at': datetime.now(timezone.utc).isoformat()}
+            save_indicator_snapshot(_SNAPSHOT_SYMBOL, snapshot)
+            return snapshot
+        finally:
+            # Even if the lock connection broke, closing it releases the session lock.
+            with suppress(Exception), closing(conn.execute("SELECT pg_advisory_unlock(hashtext(?))", (_SNAPSHOT_SYMBOL,))):
+                conn.commit()
 
 
 def _holding_days(created_at) -> Optional[int]:

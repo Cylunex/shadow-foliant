@@ -29,6 +29,7 @@ export default {
         <button v-if="!s.trade" type="button" @click="openTrade()">记录实际成交</button>
         <form v-else aria-label="成交回执" @input="s.preview=null" @submit.prevent="previewTrade">
           <p v-if="s.trade.occurrence_id">{{s.trade.code}} · {{s.trade.name}} · {{s.trade.scheduled_date}} 期次 · {{s.trade.account}} / {{s.trade.channel}}</p>
+          <p v-if="s.trade.occurrence_id" class="sub">计划金额 {{money(s.trade.planned_amount)}} 元。实际金额、日期、净值和份额以成交回执为准。</p>
           <div class="row">
             <label v-if="!s.trade.occurrence_id">基金代码<input v-model.trim="s.trade.code" required pattern="[0-9]{6}" inputmode="numeric"/></label>
             <label v-if="!s.trade.occurrence_id">类型<select v-model="s.trade.txn_type"><option>申购</option><option>定投</option><option>赎回</option></select></label>
@@ -104,24 +105,59 @@ export default {
   setup(props,{emit,expose}){
     const s=reactive({workspace:null,initialized:false,error:'',message:'',busy:false,rowsText:'[]',preview:null,previewRows:null,trade:null,
       openingsText:'[]',migration:null,migrationRows:null,code:'',research:null,profileText:'{}',
-      cash:0,targetsText:'{}',feesText:'{}',allocations:[{code:'',weight:null,purchase_fee:null,redemption_fee:null,status_verified:false,holding_verified:false}],redemptions:false,rebalance:null,replay:null})
+      cash:0,allocations:[{code:'',weight:null,purchase_fee:null,redemption_fee:null,status_verified:false,holding_verified:false}],redemptions:false,rebalance:null,replay:null})
     const pending=computed(()=>s.workspace?.overview.pending||[])
     const experiments=computed(()=>s.workspace?.experiments||[])
-    async function action(fn){if(s.busy)return;s.busy=true;s.error='';s.message='';try{return await fn()}catch(e){s.error=String(e)}finally{s.busy=false}}
-    async function reload(){return action(async()=>{s.workspace=await api('/api/fund/workspace');if(!s.initialized&&s.workspace.targets?.length){const t=s.workspace.targets[0];s.targetsText=JSON.stringify(t.targets,null,2);s.cash=t.available_cash;s.feesText=JSON.stringify(t.fee_rules,null,2);s.redemptions=t.allow_redemptions;s.allocations=Object.entries(t.targets).map(([code,w])=>({code,weight:w*100,purchase_fee:t.fee_rules?.[code]?.purchase_rate==null?null:t.fee_rules[code].purchase_rate*100,redemption_fee:t.fee_rules?.[code]?.redemption_rate==null?null:t.fee_rules[code].redemption_rate*100,status_verified:t.fee_rules?.[code]?.subscription_status==='open',holding_verified:!!t.fee_rules?.[code]?.holding_period_verified}))}s.initialized=true})}
+    let reloadRequested=false
+    async function action(fn){
+      if(s.busy)return
+      const mode=props.mode
+      s.busy=true;s.error='';s.message=''
+      try{return await fn()}catch(e){s.error=String(e)}
+      finally{
+        s.busy=false
+        if(mode!==props.mode){s.error='';s.message=''}
+        if(reloadRequested){
+          reloadRequested=false
+          void reload()
+        }
+      }
+    }
+    async function reload(){
+      if(s.busy){reloadRequested=true;return}
+      return action(async()=>{
+        s.workspace=await api('/api/fund/workspace')
+        if(!s.initialized&&s.workspace.targets?.length){
+          const target=s.workspace.targets[0]
+          s.cash=target.available_cash
+          s.redemptions=target.allow_redemptions
+          s.allocations=Object.entries(target.targets).map(([code,weight])=>{
+            const fees=target.fee_rules?.[code]
+            return {
+              code,weight:weight*100,
+              purchase_fee:fees?.purchase_rate==null?null:fees.purchase_rate*100,
+              redemption_fee:fees?.redemption_rate==null?null:fees.redemption_rate*100,
+              status_verified:fees?.subscription_status==='open',
+              holding_verified:!!fees?.holding_period_verified,
+            }
+          })
+        }
+        s.initialized=true
+      })
+    }
     function clearPreview(){s.preview=null;s.previewRows=null}
     function openTrade(occurrence,prefill){
       clearPreview()
       s.trade={
         code:occurrence?.code||prefill?.code||'',name:occurrence?.name,account:occurrence?.account,channel:occurrence?.channel,
-        occurrence_id:occurrence?.occurrence_id,scheduled_date:occurrence?.scheduled_date,
+        occurrence_id:occurrence?.occurrence_id,scheduled_date:occurrence?.scheduled_date,planned_amount:occurrence?.amount,
         txn_type:occurrence?'定投':'申购',nav:'',amount:'',shares:'',fee:'0',
         confirmation_date:'',application_date:'',nav_date:'',settlement_date:'',external_id:'',
       }
     }
     function closeTrade(){s.trade=null;clearPreview()}
     function rowsFromTrade(){
-      const {scheduled_date,...row}=s.trade
+      const {scheduled_date,planned_amount,...row}=s.trade
       if(row.txn_type==='赎回')delete row.amount
       return [Object.fromEntries(Object.entries(row).filter(([,value])=>value!==''&&value!=null))]
     }
@@ -165,7 +201,10 @@ export default {
       s.rebalance=await post(save?'targets':'rebalance-preview',{targets,available_cash:s.cash,fee_rules,allow_redemptions:s.redemptions},save?'PUT':'POST')
     })}
 
-    watch(()=>props.mode,mode=>{if(mode&&!s.workspace)void reload()},{immediate:true})
+    watch(()=>props.mode,mode=>{
+      s.error='';s.message=''
+      if(mode&&!s.workspace)void reload()
+    },{immediate:true})
     watch(()=>props.tradePrefill,value=>{if(value)openTrade(undefined,value)})
     expose({reload})
     return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}

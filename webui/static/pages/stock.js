@@ -1,5 +1,5 @@
 import { reactive, ref, nextTick, onMounted, computed, watch } from 'vue'
-import { api, fmt, pct, cls, zh, cell, lineChart, symbolHref } from '../lib.js'
+import { api, fmt, pct, cls, zh, cell, stockHistoryChart, symbolHref } from '../lib.js'
 
 const ITABS = [
   { k:'chan', t:'缠论' }, { k:'chip', t:'筹码分布' }, { k:'signals', t:'策略信号' },
@@ -40,7 +40,7 @@ export default {
         <div class="metric"><div class="k">市值(亿)</div><div class="v">{{fmt(s.info.mcap_yi)}}</div></div>
       </div>
     </div>
-    <div v-if="s.info" class="card"><h3>K线(近一年收盘)</h3><div ref="chart" class="chart"></div></div>
+    <div v-if="s.info" class="card"><h3>近一年股价走势</h3><div ref="chart" class="chart"></div></div>
     <div v-if="s.info" class="card">
       <h3>🤖 多智能体 AI 深度分析
         <button v-if="ai.res" class="ghost" style="float:right" @click="exportReport">📄 导出研报(MD)</button></h3>
@@ -240,7 +240,7 @@ export default {
       try{
         s.info = await api('/api/stock/'+s.loadedCode)
         const k = await api('/api/stock/'+s.loadedCode+'/kline')
-        await nextTick(); lineChart(chart.value, k, 'date','close','#4f7cff')
+        await nextTick(); stockHistoryChart(chart.value, k)
       }catch(e){ s.err=''+e }finally{ s.loading=false }
     }
     async function deep(){
@@ -251,7 +251,7 @@ export default {
     function exportReport(){
       const r=ai.res||{}, d=r.decision||{}, info=s.info||{}
       const today=new Date().toISOString().slice(0,10)
-      let md='# '+(info.name||'')+'('+s.code+') 多智能体研报\n\n'
+      let md='# '+(info.name||'')+'('+s.loadedCode+') 多智能体研报\n\n'
       md+='> 生成日期 '+today+' · 现价 '+(info.price??'—')+' · PE '+(info.pe_ttm??'—')+' · PB '+(info.pb??'—')+'\n\n'
       md+='## 决策\n\n- 评级:'+(d.action||d.rating||'—')+'\n'
       if(d.target_price) md+='- 目标价:'+d.target_price+'\n'
@@ -262,7 +262,7 @@ export default {
       md+='\n---\n*本研报由 shadow-foliant 多智能体生成,仅供参考,不构成投资建议。*\n'
       const blob=new Blob([md],{type:'text/markdown;charset=utf-8'})
       const a=document.createElement('a'); a.href=URL.createObjectURL(blob)
-      a.download=(info.name||s.code)+'_'+s.code+'_研报_'+today+'.md'; a.click(); URL.revokeObjectURL(a.href)
+      a.download=(info.name||s.loadedCode)+'_'+s.loadedCode+'_研报_'+today+'.md'; a.click(); URL.revokeObjectURL(a.href)
     }
     onMounted(load)
     return { s, heldCodes, symbolHref, ai, chart, summary, load, deep, exportReport,

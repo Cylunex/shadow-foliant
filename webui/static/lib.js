@@ -60,8 +60,13 @@ export async function api(path, opts){
     location.assign('/auth/login?return_to=' + encodeURIComponent(here))
     throw new Error('登录已失效')
   }
-  const j = await r.json()
-  if(!j.ok) throw new Error(j.error || (typeof j.detail==='string'?j.detail:'请求失败'))
+  let j
+  try { j = JSON.parse(await r.text()) }
+  catch { throw new Error(r.ok ? '服务返回了无法读取的数据' : `请求失败（HTTP ${r.status}）`) }
+  if(!r.ok || !j?.ok) {
+    const message = typeof j?.error === 'string' ? j.error : typeof j?.detail === 'string' ? j.detail : ''
+    throw new Error(message || (r.ok ? '请求失败' : `请求失败（HTTP ${r.status}）`))
+  }
   return j.data
 }
 
@@ -80,7 +85,7 @@ export async function loadHeldStockCodes(){
 export const fmt  = v => (v==null||v==='')?'—':(+v).toFixed(2)
 export const fmt4 = v => (v==null)?'—':(+v).toFixed(4)
 export const pct  = v => (v==null)?'—':((v>=0?'+':'')+(v*100).toFixed(2)+'%')
-export const money= v => (v==null)?'—':(+v).toLocaleString('zh',{minimumFractionDigits:3,maximumFractionDigits:3})
+export const money= v => (v==null||v==='')?'—':(+v).toLocaleString('zh',{minimumFractionDigits:2,maximumFractionDigits:2})
 // A股惯例:红涨绿跌 —— 正(涨)→红,负(跌)→绿(与欧美相反)
 export const cls  = v => v==null||Number(v)===0?'':(Number(v)>0?'red':'green')
 
@@ -148,6 +153,50 @@ export function lineChart(el, data, xKey, yKey, color){
       lineStyle:{color:accent,width:2},areaStyle:{color:'rgba(79,124,255,.12)'}}]
   }, true)
   c.resize()
+}
+
+export function stockHistoryChart(el, data){
+  if(!el || !window.echarts)return
+  const prices=data.map(row=>[row.open,row.close,row.low,row.high])
+  if(!prices.some(values=>values.every(Number.isFinite))){
+    lineChart(el,data,'date','close')
+    return
+  }
+  const dates=data.map(row=>row.date)
+  const muted=_cv('--muted','#8b93ad'), line=_cv('--line','#2a3350')
+  const up=_cv('--danger','#e05353'), down=_cv('--success','#26c281')
+  const hasVolume=data.some(row=>Number.isFinite(row.volume))
+  const xAxis={type:'category',data:dates,axisLabel:{color:muted},axisLine:{lineStyle:{color:line}}}
+  const yAxis={type:'value',scale:true,axisLabel:{color:muted},splitLine:{lineStyle:{color:line}}}
+  const series=[{
+    name:'日 K',type:'candlestick',data:prices.map(values=>values.every(Number.isFinite)?values:'-'),
+    itemStyle:{color:up,color0:down,borderColor:up,borderColor0:down},
+  }]
+  for(const [window,color] of [[5,'#e4a839'],[20,'#8a88e5'],[60,'#51a6dd']]){
+    if(data.length<window)continue
+    series.push({
+      name:'MA'+window,type:'line',showSymbol:false,
+      data:data.map((_,index)=>index+1<window?null:data.slice(index+1-window,index+1)
+        .reduce((sum,row)=>sum+row.close,0)/window),
+      lineStyle:{color,width:1},
+    })
+  }
+  if(hasVolume)series.push({
+    name:'成交量（股）',type:'bar',xAxisIndex:1,yAxisIndex:1,
+    data:data.map(row=>Number.isFinite(row.volume)?{value:row.volume,
+      itemStyle:{color:row.close>=row.open?up:down}}:null),
+  })
+  const chart=_inst(el)
+  chart.setOption({
+    animation:false,tooltip:{trigger:'axis'},legend:{textStyle:{color:muted}},
+    grid:hasVolume?[{left:68,right:16,top:34,height:'50%'},{left:68,right:16,top:'68%',bottom:28}]
+      :{left:68,right:16,top:34,bottom:28},
+    xAxis:hasVolume?[{...xAxis,axisLabel:{show:false}},{...xAxis,gridIndex:1}]:xAxis,
+    yAxis:hasVolume?[yAxis,{...yAxis,gridIndex:1,scale:false}]:yAxis,
+    axisPointer:{link:[{xAxisIndex:'all'}]},
+    dataZoom:[{type:'inside',xAxisIndex:hasVolume?[0,1]:[0]}],series,
+  },true)
+  chart.resize()
 }
 
 export function pieChart(el, entries){

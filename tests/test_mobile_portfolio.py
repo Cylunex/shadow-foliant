@@ -253,6 +253,20 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual((funds["daily_pnl"], funds["daily_pnl_on"]), ("2.00", "2026-11-27"))
         self.assertEqual((cash["status"], cash["amount"]), ("complete", "30.07"))
 
+    def test_combined_assets_remain_complete_when_stock_funds_are_deduplicated(self):
+        duplicate = {"code": "510000", "mv": "50"}
+        stock = {"code": "000001", "mv": "120.04"}
+        funds = {"holdings": [{"code": "510000", "shares": 25, "mv": "50.01"}]}
+        for holdings, equity, total in (([stock, duplicate], "120.04", "170.05"), ([duplicate], "0.00", "50.01")):
+            with self.subTest(equity=equity), patch("webui.mobile_portfolio.summary", return_value={"holdings": holdings}), patch(
+                "fund.fund_service.holdings_snapshot", return_value=funds
+            ), patch("webui.mobile_assets._cash", return_value={"status": "missing"}):
+                result = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
+                self.assertEqual((result["status"], result["total_scope"], result["total"]), ("complete", "securities_only", total))
+                stocks = result["components"][0]
+                self.assertEqual((stocks["status"], stocks["amount"], stocks["excluded_count"]), ("complete", equity, 1))
+                self.assertEqual(stocks["valued_count"], len(holdings) - 1)
+
     def test_combined_assets_report_verified_empty_positions_separately_from_missing_cash(self):
         with patch("webui.mobile_portfolio.summary", return_value={"holdings": []}), patch(
             "fund.fund_service.holdings_snapshot", return_value={"holdings": []}
