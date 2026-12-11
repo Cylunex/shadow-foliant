@@ -39,6 +39,23 @@ def _sectors(rows):
     ]
 
 
+def _holding_signals(value, *, selling):
+    signals = []
+    for _, row in _rows(value, 30):
+        code = _label(row.get("code")) or ""
+        if not _STOCK_CODE.fullmatch(code):
+            continue
+        signal = {"code": code, "name": _label(row.get("name"))}
+        if selling:
+            reasons = row.get("sell_reasons")
+            signal["score"] = _number(row.get("sell_score"))
+            signal["reasons"] = [text for item in reasons[:8] if (text := _label(item))] if isinstance(reasons, list) else []
+        else:
+            signal["reason"] = _label(row.get("buy_reason"))
+        signals.append(signal)
+    return signals
+
+
 def read_market_briefing():
     from core.briefing import cached_briefing
 
@@ -61,10 +78,15 @@ def read_market_briefing():
                 "price": _number(row.get("price")), "score": _number(row.get("composite")),
             })
 
+    has_signals = any(isinstance(saved.get(key), list) for key in ("sell", "hold_buy"))
+    signals_status = "unavailable" if not has_signals or saved.get("sell_error") else "partial" if saved.get("partial") else "complete"
     return {
         "saved_at": saved.get("_cached_at"),
         "indices": indices,
         "sectors_up": _sectors(market.get("sector_top")),
         "sectors_down": _sectors(market.get("sector_bottom")),
         "candidates": candidates,
+        "holding_signals_status": signals_status,
+        "sell": _holding_signals(saved.get("sell"), selling=True),
+        "hold_buy": _holding_signals(saved.get("hold_buy"), selling=False),
     }

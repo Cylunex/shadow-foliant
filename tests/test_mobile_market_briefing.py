@@ -13,7 +13,8 @@ def test_missing_and_partial_saved_briefings_never_start_a_scan(tmp_path, monkey
         raise AssertionError("a saved briefing read must never start a scan")
 
     monkeypatch.setattr(briefing, "build_briefing", fail_scan)
-    empty = {"saved_at": None, "indices": [], "sectors_up": [], "sectors_down": [], "candidates": []}
+    empty = {"saved_at": None, "indices": [], "sectors_up": [], "sectors_down": [], "candidates": [],
+             "sell": [], "hold_buy": [], "holding_signals_status": "unavailable"}
     assert read_market_briefing() == empty
     path.write_text("incomplete", encoding="utf-8")
     assert read_market_briefing() == empty
@@ -28,7 +29,10 @@ def test_saved_market_sections_project_only_public_quote_and_candidate_fields(tm
     monkeypatch.setattr(briefing, "_cache_path", lambda: str(path))
     secret = "private-document-or-holding"
     path.write_text(json.dumps({
-        "scanned": 13, "hold_buy": [{"name": secret}], "sell": [{"reason": secret}], "notes": secret,
+        "scanned": 13, "partial": True, "notes": secret,
+        "hold_buy": [{"name": secret}, {"code": "000001", "name": "样例", "buy_reason": "企稳", "analysis": secret}],
+        "sell": [{"reason": secret}, {"code": "600001", "name": "样例二", "sell_score": 2,
+                                     "sell_reasons": ["破位", None, "x" * 81], "note": secret}],
         "market": {
             "indices": [{"name": "上证指数", "v": "3201.24 (+1.20%)", "comment": secret}],
             "sector_top": [{"板块": "银行", "涨跌幅": 2.31, "领涨": "样例银行", "source": secret}],
@@ -47,5 +51,8 @@ def test_saved_market_sections_project_only_public_quote_and_candidate_fields(tm
         "sectors_up": [{"name": "银行", "change_pct": 2.31, "leader": "样例银行"}],
         "sectors_down": [{"name": "运输", "change_pct": -1.2, "leader": None}],
         "candidates": [{"rank": 1, "code": "SZ000001", "name": "样例", "price": 10.1, "score": 0.0}],
+        "holding_signals_status": "partial",
+        "sell": [{"code": "600001", "name": "样例二", "score": 2.0, "reasons": ["破位"]}],
+        "hold_buy": [{"code": "000001", "name": "样例", "reason": "企稳"}],
     }
     assert secret not in repr(result)

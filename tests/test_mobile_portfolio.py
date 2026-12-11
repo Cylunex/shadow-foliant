@@ -87,6 +87,13 @@ class MobilePortfolioTest(TestCase):
         self.assertNotIn("order_id", row)
         self.client.get(PREFIX+"/trades", params={"q": " 示例 ", "cursor": "opaque"}, headers=headers)
         self.ledger.trade_page.assert_called_with(cursor="opaque", limit=50, query="示例")
+        from datetime import date
+        filtered = self.client.get(PREFIX+"/trades",
+                                   params={"start_on": "2026-11-12", "end_on": "2026-11-13", "direction": "sell"},
+                                   headers=headers)
+        self.assertEqual(filtered.status_code, 200)
+        self.ledger.trade_page.assert_called_with(cursor=None, limit=50, query="", direction="sell",
+                                                  start_on=date(2026, 11, 12), end_on=date(2026, 11, 13))
         with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[]):
             self.assertIsNone(self.client.get(PREFIX+"/portfolio", headers=headers).json()["valuation"])
 
@@ -253,10 +260,34 @@ class MobilePortfolioTest(TestCase):
             cash.return_value = {"status": "confirmed", "amount": "0", "as_of": "2024-01-02"}
             response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
             self.assertEqual((response["status"], response["total"]), ("complete", "0.00"))
+            self.assertEqual(response["total_scope"], "cash_and_securities")
+            cash.return_value = {"status": "missing", "as_of": None}
+            response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
+            self.assertEqual((response["status"], response["total_scope"], response["total"]),
+                             ("complete", "securities_only", "0.00"))
+            self.assertIsNone(response["components"][2]["amount"])
             cash.return_value = {"status": "ambiguous", "as_of": "2024-01-02"}
             response = self.client.get(PREFIX + "/portfolio/combined", headers=self.header()).json()
             self.assertIsNone(response["total"])
             self.assertEqual(response["components"][2]["reason"], "ambiguous")
+
+    def test_combined_timeout_keeps_responsive_sources_and_explains_missing_value(self):
+        from threading import Event
+        from webui.mobile_assets import combined_overview
+
+        release = Event()
+        def slow_funds():
+            release.wait(3)
+            return {"holdings": []}
+        try:
+            with patch("webui.mobile_assets._READ_TIMEOUT_SECONDS", .15), patch(
+                "webui.mobile_assets._cash", return_value={"status": "missing"},
+            ):
+                result = combined_overview(lambda: {"holdings": [{"code":"000001", "mv": 20}]}, slow_funds)
+            self.assertEqual((result["total"], result["known_total"], result["status"]), (None, "20.00", "partial"))
+            self.assertEqual(result["components"][1]["reason"], "timeout")
+        finally:
+            release.set()
 
     def test_shared_occurrence_write_does_not_require_or_advertise_an_unregistered_native_scope(self):
         settings = dict(self.config, fund_occurrence_write=True, shadow_portfolio_read=True,
@@ -493,6 +524,10 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(body["valuation"], {"snap_date": "2026-12-03", "total_mv": 220})
+        self.assertEqual(body["current_valuation"], {
+            "status": "partial", "total_mv": None, "known_mv": 125, "basis": "snapshot",
+            "position_count": 5, "valued_count": 3, "as_of_from": "2026-12-03", "as_of_to": "2026-12-03",
+        })
         rows = {row["code"]: row for row in body["holdings"]}
         self.assertEqual((rows["000001"]["pnl"], rows["000001"]["pnl_pct"]), (10, 0.2))
         self.assertEqual((rows["000002"]["pnl"], rows["000002"]["pnl_pct"]), (-5, -0.1))

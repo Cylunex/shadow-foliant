@@ -26,7 +26,7 @@ CAPTURE_SCOPE = "portfolio.trade.import"
 FUND_OCCURRENCE_SCOPE = "portfolio.fund.occurrence.write"
 REDIRECT = "com.shadow.app:/foliant/oauth2redirect"
 router = APIRouter(prefix=PREFIX)
-MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets")
+MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets", "trade-filters")
 log = logging.getLogger(__name__)
 
 
@@ -166,6 +166,24 @@ def holding_valuation(holding, quote, saved, snap_date):
     return {}
 
 
+def current_stock_valuation(holdings):
+    from webui.mobile_assets import asset_business_day
+
+    valued = [row for row in holdings if "mv" in row]
+    known = sum((row["mv"] for row in valued), Decimal(0)) if valued or not holdings else None
+    bases = {row["valuation_basis"] for row in valued}
+    dates = sorted(day for row in valued
+                   if (day := asset_business_day(row.get("quote_as_of") or row.get("valuation_date"))))
+    complete = len(valued) == len(holdings)
+    return {
+        "status": "complete" if complete else "partial" if valued else "unavailable",
+        "total_mv": known if complete else None, "known_mv": known,
+        "valued_count": len(valued), "position_count": len(holdings),
+        "basis": next(iter(bases)) if len(bases) == 1 else "mixed" if bases else None,
+        "as_of_from": dates[0] if dates else None, "as_of_to": dates[-1] if dates else None,
+    }
+
+
 @router.get("/portfolio")
 def summary():
     from portfolio.portfolio_snapshot import get_snapshots
@@ -181,19 +199,29 @@ def summary():
         values = holding_valuation(row, quotes.get(code), stored.get(code), snap_date)
         holdings.append(fields(row, ("code", "name", "quantity", "cost_price")) | values)
     return {"currency": "CNY", "mobile_views": MOBILE_VIEWS, "total_cost": data["total_cost"], "holdings_count": data["holdings_count"],
-            "holdings": holdings, "valuation": fields(snapshot, ("snap_date", "total_mv")) if snapshot else None}
+            "holdings": holdings, "current_valuation": current_stock_valuation(holdings),
+            "valuation": fields(snapshot, ("snap_date", "total_mv")) if snapshot else None}
 
 
 TRADE_FIELDS = ("id", "code", "name", "trade_type", "trade_time", "price", "quantity", "amount", "commission", "tax")
 
 
 @router.get("/trades")
-def trades(cursor: str | None = Query(None, max_length=80), q: str = Query("", max_length=120)):
+def trades(
+    cursor: str | None = Query(None, max_length=80),
+    q: str = Query("", max_length=120),
+    start_on: date | None = None,
+    end_on: date | None = None,
+    direction: Literal["buy", "sell"] | None = None,
+):
     from application.services import ApplicationError
     try:
-        page = portfolio().trade_page(cursor=cursor, limit=50, query=q.strip())["data"]
+        filters = {key: value for key, value in (
+            ("start_on", start_on), ("end_on", end_on), ("direction", direction)
+        ) if value is not None}
+        page = portfolio().trade_page(cursor=cursor, limit=50, query=q.strip(), **filters)["data"]
     except ApplicationError as exc:
-        raise HTTPException(400, "invalid trade cursor") from exc
+        raise HTTPException(exc.status_code, exc.message) from None
     return {"records": [fields(row, TRADE_FIELDS) for row in page["records"]], "next_cursor": page["next_cursor"]}
 
 

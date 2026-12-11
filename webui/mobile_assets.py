@@ -1,9 +1,10 @@
 """Read the personal ledger's recorded asset values without inventing a balance."""
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from threading import BoundedSemaphore
 from time import perf_counter
 
 from fund.fund_contracts import TZ
@@ -11,6 +12,8 @@ from fund.fund_portfolio import potential_fund_duplicate
 
 log = logging.getLogger(__name__)
 _ASSET_READS = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mobile-assets")
+_SOURCE_SLOTS = {name: BoundedSemaphore(2) for name in ("stocks", "funds", "cash")}
+_READ_TIMEOUT_SECONDS = 10
 
 
 def _amount(value):
@@ -21,13 +24,18 @@ def _amount(value):
     return amount if amount.is_finite() and amount >= 0 else None
 
 
-def _date(value):
-    if not isinstance(value, str):
-        return None
+def asset_business_day(value):
     try:
-        if len(value) == 10:
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, date):
+            return value.isoformat()
+        elif not isinstance(value, str):
+            return None
+        elif len(value) == 10:
             return date.fromisoformat(value).isoformat()
-        parsed = datetime.fromisoformat(value)
+        else:
+            parsed = datetime.fromisoformat(value)
         return parsed.astimezone(TZ).date().isoformat() if parsed.tzinfo else parsed.date().isoformat()
     except ValueError:
         return None
@@ -40,20 +48,20 @@ def _load(kind, read):
     except Exception as exc:
         # A failed source leaves that asset class unknown. Keep the other readings usable.
         log.warning("Mobile asset source unavailable: %s (%s)", kind, type(exc).__name__)
-        value = None
-    return value, (perf_counter() - started) * 1000
+        return None, (perf_counter() - started) * 1000, "unavailable"
+    return value, (perf_counter() - started) * 1000, None
 
 
-def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stamp):
+def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stamp, error=None):
     if rows is None:
-        return {"kind": kind, "amount": None, "status": "unavailable"}
+        return {"kind": kind, "amount": None, "status": "unavailable", "reason": error or "unavailable"}
     included = [row for row in rows if not potential_fund_duplicate(row, excluded)]
-    values = [(amount, _date(stamp(row))) for row in included if (amount := _amount(value(row))) is not None]
+    values = [(amount, asset_business_day(stamp(row))) for row in included if (amount := _amount(value(row))) is not None]
     dates = sorted(when for _, when in values if when)
     amount = sum((amount for amount, _ in values), Decimal(0)) if values or not rows else None
     changes = []
     for row in included:
-        when = _date(row.get("quote_as_of") if kind == "stocks" else row.get("nav_date"))
+        when = asset_business_day(row.get("quote_as_of") if kind == "stocks" else row.get("nav_date"))
         if not when or _amount(value(row)) is None or row.get("today_pnl") is None:
             continue
         try:
@@ -91,38 +99,64 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
         ],
         "cash": lambda: _cash(today),
     }
-    reads = {kind: _ASSET_READS.submit(_load, kind, read) for kind, read in readers.items()}
-    stocks, stock_ms = reads["stocks"].result()
-    funds, fund_ms = reads["funds"].result()
-    cash, cash_ms = reads["cash"].result()
+    reads = {}
+    results = {}
+    started = perf_counter()
+    for kind, read in readers.items():
+        slot = _SOURCE_SLOTS[kind]
+        if not slot.acquire(blocking=False):
+            results[kind] = None, 0, "busy"
+            continue
+        try:
+            future = _ASSET_READS.submit(_load, kind, read)
+        except Exception:
+            slot.release()
+            raise
+        future.add_done_callback(lambda _, slot=slot: slot.release())
+        reads[kind] = future
+    finished, _ = wait(reads.values(), timeout=max(0, _READ_TIMEOUT_SECONDS - (perf_counter() - started)))
+    elapsed = (perf_counter() - started) * 1000
+    for kind, future in reads.items():
+        if future in finished:
+            results[kind] = future.result()
+        else:
+            future.cancel()
+            results[kind] = None, elapsed, "timeout"
+    stocks, stock_ms, stock_error = results["stocks"]
+    funds, fund_ms, fund_error = results["funds"]
+    cash, cash_ms, cash_error = results["cash"]
     cash = cash or {}
     if timings is not None:
         timings.update(stocks=stock_ms, funds=fund_ms, cash=cash_ms)
 
-    cash_date = _date(cash.get("as_of"))
+    cash_date = asset_business_day(cash.get("as_of"))
     cash_amount = _amount(cash.get("amount")) if cash_date and cash.get("status") == "confirmed" else None
+    cash_reason = cash_error or cash.get("status", "unavailable")
     components = [
         _positions(
             "stocks", stocks, excluded={str(row["code"]) for row in funds or ()},
-            stamp=lambda row: row.get("quote_as_of") or row.get("valuation_date"),
+            stamp=lambda row: row.get("quote_as_of") or row.get("valuation_date"), error=stock_error,
         ),
         _positions(
-            "funds", funds, stamp=lambda row: row.get("nav_date"),
+            "funds", funds, stamp=lambda row: row.get("nav_date"), error=fund_error,
             value=lambda row: row.get("mv") if row.get("profile", {}).get("currency") in (None, "CNY") else None,
         ),
         {
             "kind": "cash", "amount": cash_amount, "status": "complete" if cash_amount is not None and cash_date else "unavailable",
-            "reason": cash.get("status", "unavailable"), "as_of_from": cash_date, "as_of_to": cash_date,
+            "reason": cash_reason, "as_of_from": cash_date, "as_of_to": cash_date,
         },
     ]
     known = [item["amount"] for item in components if item["amount"] is not None]
     known_total = sum(known, Decimal(0)) if known else None
-    complete = all(item["status"] == "complete" for item in components)
+    complete = all(item["status"] == "complete" for item in components[:2]) and (
+        cash_amount is not None or cash_reason == "missing"
+    )
+    total_scope = ("cash_and_securities" if cash_amount is not None else "securities_only") if complete else None
     for item in components:
         if item["amount"] is not None:
             item["amount"] = f"{item['amount']:.2f}"
     total = f"{known_total:.2f}" if known_total is not None else None
     return {
         "currency": "CNY", "as_of": today, "status": "complete" if complete else "partial",
-        "total": total if complete else None, "known_total": total, "components": components,
+        "total": total if complete else None, "total_scope": total_scope, "known_total": total, "components": components,
     }

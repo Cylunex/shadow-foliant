@@ -1355,7 +1355,9 @@ class PortfolioAccessService:
             model_payload=snapshot,
         )
 
-    def trade_page(self, *, cursor: str | None = None, limit: int = 50, query: str = "") -> dict[str, Any]:
+    def trade_page(self, *, cursor: str | None = None, limit: int = 50, query: str = "",
+                   start_on: date | None = None, end_on: date | None = None,
+                   direction: str | None = None) -> dict[str, Any]:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ApplicationError("invalid_limit", "limit must be an integer between 1 and 500")
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1368,7 +1370,24 @@ class PortfolioAccessService:
                 before = (epoch + timedelta(microseconds=int(match[1])), int(match[2]))
             except OverflowError as exc:
                 raise ApplicationError("invalid_cursor", "invalid trade history cursor") from exc
-        rows = self._db().get_trades(limit=limit + 1, before=before, **({"query": query} if query else {}))
+        if start_on and end_on and start_on > end_on:
+            raise ApplicationError("invalid_trade_period", "trade start date must not follow its end date")
+        sides = {"buy": "买入", "sell": "卖出"}
+        if direction is not None and direction not in sides:
+            raise ApplicationError("invalid_trade_direction", "trade direction must be buy or sell")
+        shanghai = ZoneInfo("Asia/Shanghai")
+        filters = {"query": query} if query else {}
+        if start_on is not None:
+            filters["from_time"] = datetime.combine(start_on, datetime.min.time(), tzinfo=shanghai)
+        if end_on is not None:
+            try:
+                next_day = end_on + timedelta(days=1)
+            except OverflowError as exc:
+                raise ApplicationError("invalid_trade_period", "trade end date is out of range") from exc
+            filters["until_time"] = datetime.combine(next_day, datetime.min.time(), tzinfo=shanghai)
+        if direction is not None:
+            filters["trade_type"] = sides[direction]
+        rows = self._db().get_trades(limit=limit + 1, before=before, **filters)
         records = rows[:limit]
         next_cursor = None
         if len(rows) > limit:

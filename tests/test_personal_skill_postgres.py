@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -120,3 +121,33 @@ def test_personal_trade_pages_read_old_executions_and_survive_a_removed_anchor(d
     last = page(cursor=older['next_cursor'], limit=1)
     assert [r['order_id'] for r in last['records']] == ['3']
     assert last['next_cursor'] is None
+
+
+def test_trade_filters_apply_before_keyset_pagination_in_shanghai_time(database):
+    from application.services import ApplicationError, PortfolioAccessService
+
+    db, connect = database
+    service = PortfolioAccessService(portfolio_db=db)
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO trade_records(stock_code, stock_name, trade_type, order_id, trade_time)
+            SELECT '600001', '测试股', '买入', n::text, TIMESTAMPTZ '2026-01-05 10:30:00+08'
+            FROM generate_series(1, 360) AS sample(n)
+        """)
+        cur.execute("""
+            INSERT INTO trade_records(stock_code, stock_name, trade_type, order_id, trade_time)
+            VALUES ('600001', '测试股', '卖出', 'first', TIMESTAMPTZ '2026-01-05 00:00:00+08'),
+                   ('600001', '测试股', '卖出', 'second', TIMESTAMPTZ '2026-01-05 00:00:00+08'),
+                   ('600001', '测试股', '卖出', 'previous-day', TIMESTAMPTZ '2026-01-04 23:59:59+08'),
+                   ('600001', '测试股', '卖出', 'next-day', TIMESTAMPTZ '2026-01-06 00:00:00+08')
+        """)
+    filters = {"start_on": date(2026, 1, 5), "end_on": date(2026, 1, 5),
+               "direction": "sell", "limit": 1, "query": "测试股"}
+    first = service.trade_page(**filters)["data"]
+    assert [row["order_id"] for row in first["records"]] == ["second"]
+    second = service.trade_page(cursor=first["next_cursor"], **filters)["data"]
+    assert [row["order_id"] for row in second["records"]] == ["first"]
+    assert second["next_cursor"] is None
+
+    with pytest.raises(ApplicationError, match="start date"):
+        service.trade_page(start_on=date(2026, 1, 6), end_on=date(2026, 1, 5))
