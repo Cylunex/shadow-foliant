@@ -1,5 +1,5 @@
 import { reactive, computed } from 'vue'
-import { api, cls, loadHeldStockCodes } from '../lib.js'
+import { api, cls, loadHeldStockCodes, symbolHref } from '../lib.js'
 
 export default {
   template: `
@@ -32,7 +32,7 @@ export default {
           <div v-if="!(r.res.short_term||[]).length" class="loading">无达标短线标的。</div>
           <div v-for="(x,i) in r.res.short_term" :key="i" class="reco-item">
             <div class="reco-head">
-              <b>{{x.name}} <span style="color:var(--muted);font-weight:400">{{x.code}}</span></b>
+              <b>{{x.name}} <a class="link" :href="symbolHref('stock',x.code)">{{x.code}}</a></b>
               <span class="reco-score">{{x.score}}分</span>
               <span class="pill">{{x.horizon}}</span>
               <span v-if="x.confidence" class="pill">信心 {{x.confidence}}</span>
@@ -47,7 +47,7 @@ export default {
           <div v-if="!(r.res.long_term||[]).length" class="loading">无达标长期标的。</div>
           <div v-for="(x,i) in r.res.long_term" :key="i" class="reco-item">
             <div class="reco-head">
-              <b>{{x.name}} <span style="color:var(--muted);font-weight:400">{{x.code}}</span></b>
+              <b>{{x.name}} <a class="link" :href="symbolHref('stock',x.code)">{{x.code}}</a></b>
               <span class="reco-score">{{x.score}}分</span>
               <span class="pill">{{x.horizon}}</span>
               <span v-if="x.confidence" class="pill">信心 {{x.confidence}}</span>
@@ -80,6 +80,6 @@ export default {
       try{ const m = await api('/api/screen/multifactor?index=000300&n=20'); r.codesText=(m.top||[]).map(x=>x.symbol).join(' ') }
       catch(e){ r.err='取多因子失败: '+e }
     }
-    return { r, codeCount, run, useHoldings, useHs300, cls }
+    return { symbolHref, r, codeCount, run, useHoldings, useHs300, cls }
   }
 }

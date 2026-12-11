@@ -1,5 +1,5 @@
 import { reactive, computed, onMounted } from 'vue'
-import { api } from '../lib.js'
+import { api, symbolHref } from '../lib.js'
 
 const TAG = { sell: '🟢清仓', reduce: '🟠减仓', hold: '⚪持有' }
 const CATCLS = { '割肉止损': 'green', '止盈锁定': 'red', '破位减仓': 'green', '死钱调出': 'green', '健康保留': '' }
@@ -38,7 +38,7 @@ export default {
           <tr v-for="it in s.d.items" :key="it.code" style="border-bottom:1px solid var(--bdr)"
               :style="{opacity: it.action==='hold'?0.55:1}">
             <td><b>{{TAG[it.action]}}</b></td>
-            <td><b>{{it.code}}</b> {{it.name}}</td>
+            <td><a class="link" :href="symbolHref('stock',it.code)">{{it.code}}</a> {{it.name}}</td>
             <td align=center :class="CATCLS[it.category]||''">{{it.category}}</td>
             <td align=right><b :style="{color: it.exit_score>=55?'#e05050':(it.exit_score>=40?'#e0a030':'inherit')}">{{it.exit_score}}</b></td>
             <td align=right :class="it.pnl>0?'red':(it.pnl<0?'green':'')">{{it.pnl!=null?(it.pnl>0?'+':'')+it.pnl.toFixed(1)+'%':'—'}}</td>
@@ -70,6 +70,6 @@ export default {
       }catch(e){ s.err = '' + e }finally{ s.loading = false }
     }
     onMounted(loadLatest)
-    return { s, analyzedAt, TAG, CATCLS, analyze }
+    return { symbolHref, s, analyzedAt, TAG, CATCLS, analyze }
   }
 }

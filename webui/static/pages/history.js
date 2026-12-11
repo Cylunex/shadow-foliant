@@ -1,5 +1,5 @@
 import { reactive, ref, onMounted } from 'vue'
-import { api } from '../lib.js'
+import { api, symbolHref } from '../lib.js'
 
 const RATINGS = ['', '买入', '持有', '卖出']
 const RATING_LABELS = { '': '全部评级', '买入': '买入', '持有': '持有', '卖出': '卖出' }
@@ -37,7 +37,7 @@ export default {
           </tr></thead>
           <tbody>
             <tr v-for="it in r.list" :key="it.id">
-              <td v-if="r.mode==='all'">{{it.symbol||'—'}}</td>
+              <td v-if="r.mode==='all'"><a class="link" :href="symbolHref('stock',it.symbol)">{{it.symbol||'—'}}</a></td>
               <td>{{it.date}}</td>
               <td>{{it.stock_name||it.symbol}}({{r.mode==='all'?it.symbol:r.code}})</td>
               <td><b :class="{red:it.rating==='买入',green:it.rating==='卖出'}">{{it.rating||'—'}}</b></td>
@@ -180,7 +180,7 @@ export default {
     }
 
     onMounted(doSearch)
-    return { tab, r, h, u, doSearch, switchEval, switchUsage, loadDim, loadUsage, fmt,
+    return { symbolHref, tab, r, h, u, doSearch, switchEval, switchUsage, loadDim, loadUsage, fmt,
              RATINGS, RATING_LABELS, DIMS }
   }
 }

@@ -1,5 +1,5 @@
 import { reactive, ref, computed, onMounted } from 'vue'
-import { api, fmt, zh, cls, useSort, loadHeldStockCodes } from '../lib.js'
+import { api, fmt, zh, cls, useSort, loadHeldStockCodes, symbolHref } from '../lib.js'
 import { referenceGroups } from '../selection-view.js'
 
 const INDEXES = [
@@ -130,7 +130,7 @@ export default {
           <th @click="sortMf('symbol')" style="cursor:pointer;user-select:none">代码{{arrowMf('symbol')}}</th>
           <th @click="sortMf('composite')" style="cursor:pointer;user-select:none">综合分{{arrowMf('composite')}}</th>
           <th v-for="f in mcols" :key="f" @click="sortMf(f)" style="cursor:pointer;user-select:none">{{zh(f)}}{{arrowMf(f)}}</th></tr></thead>
-          <tbody><tr v-for="r in sortedTop" :key="r.symbol"><td>{{r.rank}}</td><td>{{r.symbol}}</td><td>{{fmt(r.composite)}}</td><td v-for="f in mcols">{{fmt(r[f])}}</td></tr></tbody></table>
+          <tbody><tr v-for="r in sortedTop" :key="r.symbol"><td>{{r.rank}}</td><td><a class="link" :href="symbolHref('stock',r.symbol)">{{r.symbol}}</a></td><td>{{fmt(r.composite)}}</td><td v-for="f in mcols">{{fmt(r[f])}}</td></tr></tbody></table>
       </div>
     </div>
 
@@ -170,7 +170,7 @@ export default {
       <div v-if="rp.res" class="card">
         <h3>{{rp.res.recipe}} · 命中 {{(rp.res.hits||[]).length}}/{{rp.res.universe_size}}</h3>
         <div v-if="(rp.res.hits||[]).length" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-          <span v-for="c in rp.res.hits" :key="c" class="pill" style="font-size:14px">{{c}}</span>
+          <a v-for="c in rp.res.hits" :key="c" class="pill link" :href="symbolHref('stock',c)">{{c}}</a>
         </div>
         <div v-else class="loading">候选池中无满足该配方的标的。</div>
         <div style="color:var(--muted);font-size:13px">
@@ -202,7 +202,7 @@ export default {
     const strategyStatusClass=v=>v==='ready'?'success':v==='degraded'?'warning':v==='unavailable'?'danger':'info'
     const signed=v=>v==null||v===''||!Number.isFinite(Number(v))?'—':`${Number(v)>=0?'+':''}${Number(v).toFixed(2)}%`
     const laneText=v=>({core:'PIT核心',satellite:'本地策略',timing:'技术基因组'}[v]||v||'本地')
-    function openStock(code){if(code){try{sessionStorage.setItem('sf-stock-code',code)}catch(e){};location.hash='stock'}}
+    function openStock(code){const href=symbolHref('stock',code);if(href)location.hash=href}
     const s = reactive({ index:'000300', n:15, style:'balanced', res:null, err:'', loading:false })
     const mcols = reactive([])
     const w = reactive({ strat:'', rows:null, msg:'', err:'', loading:false })
@@ -244,7 +244,7 @@ export default {
     onMounted(loadLatest)
     return { tab, latest, policy, latestFinal, latestRows, laneCounts, localStrategies, genomeRows,
              genomeStatus, externalReferences, loadLatest, statusCn, debateClass,
-             strategyStatusText, strategyStatusClass, signed, laneText, openStock,
+             strategyStatusText, strategyStatusClass, signed, laneText, openStock, symbolHref,
              s, mcols, w, wcols, sortedTop, sortMf, arrowMf, sortedWc, sortWc, arrowWc,
              idx:INDEXES, styles:STYLES, strats:STRATS, runMf, setStyle, runWc,
              rp, recipes:RECIPES, rpCount, runRecipe, rpHoldings, rpHs300,

@@ -1,5 +1,5 @@
 import { reactive, onMounted } from 'vue'
-import { api } from '../lib.js'
+import { api, symbolHref } from '../lib.js'
 
 const ACTION_CN = { buy:'买入', add:'增持', hold:'持有', reduce:'减持', sell:'卖出', watch:'观望', avoid:'回避', alert:'预警' }
 const ACTION_CLS = { buy:'red', add:'red', sell:'green', reduce:'green' }   // A股红涨绿跌
@@ -45,7 +45,7 @@ export default {
           </tr></thead>
           <tbody>
             <tr v-for="it in s.list" :key="it.id" style="border-bottom:1px solid var(--bdr)">
-              <td><b>{{it.code}}</b> {{it.name||''}}</td>
+              <td><a class="link" :href="symbolHref('stock',it.code)">{{it.code}}</a> {{it.name||''}}</td>
               <td align=center><b :class="ACTION_CLS[it.action]||''">{{it.action_cn||ACTION_CN[it.action]}}</b></td>
               <td align=center>{{it.confidence||'—'}}<span v-if="it.score" style="color:var(--muted)">/{{it.score}}</span></td>
               <td align=right>{{it.ref_price??'—'}}</td>
@@ -128,6 +128,6 @@ export default {
     function switchStats(){ s.tab='stats'; if(!st.data) loadStats() }
 
     onMounted(load)
-    return { s, st, ACTION_CN, ACTION_CLS, STATUS_CN, SOURCE_CN, DIMS, load, runOutcomes, close, loadStats, switchStats }
+    return { symbolHref, s, st, ACTION_CN, ACTION_CLS, STATUS_CN, SOURCE_CN, DIMS, load, runOutcomes, close, loadStats, switchStats }
   }
 }

@@ -1,5 +1,5 @@
 import { reactive, computed, onMounted, onUnmounted } from 'vue'
-import { api, cls, fmt } from '../lib.js'
+import { api, cls, fmt, symbolHref } from '../lib.js'
 import DecisionLoop from './decision-loop.js'
 
 const STATUS_CN = {
@@ -168,7 +168,7 @@ export default {
     const ratingClass=v=>String(v||'').includes('买')?'market-buy':String(v||'').includes('卖')?'market-sell':'info'
     const signed=v=>v==null?'—':`${Number(v)>=0?'+':''}${Number(v).toFixed(2)}`
     function go(hash){location.hash=hash}
-    function openStock(code){if(code){try{sessionStorage.setItem('sf-stock-code',code)}catch(e){};location.hash='stock'}}
+    function openStock(code){const href=symbolHref('stock',code);if(href)location.hash=href}
     async function load(){
       s.loading=true;s.err=''
       try{

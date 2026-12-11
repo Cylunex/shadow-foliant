@@ -1,10 +1,10 @@
-import { reactive, computed, onMounted } from 'vue'
+import { reactive, computed, watch } from 'vue'
 import { api, money, pct, fmt4 } from '../lib.js'
 
 const post = (path, body, method='POST') => api('/api/fund/'+path, {method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
 const stateNames = {ready:'已确认',partial:'部分数据',pending_disclosure:'待披露',stale:'已超期',error:'数据异常',pending:'待确认',confirmed:'已确认',cancelled:'已撤销',failed:'失败'}
 export default {
-  props: {mode:{type:String,default:'overview'}},
+  props: {mode:{type:String,default:'overview'}, tradePrefill:Object},
   emits:['refresh'],
   template:`<section>
     <div v-if="s.error" class="err">{{s.error}}</div>
@@ -21,18 +21,44 @@ export default {
       <div class="card"><h3>待确认定投</h3>
         <table v-if="pending.length"><thead><tr><th>到期日</th><th>基金</th><th>金额</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="r in pending" :key="r.occurrence_id"><td>{{r.scheduled_date}}</td><td>{{r.code}} {{r.name}}</td><td>{{money(r.amount)}}</td><td>{{stateName(r.status)}}</td>
-          <td><button @click="fillOccurrence(r)">填写回执</button><button class="ghost" @click="cancel(r)">撤销待办</button></td></tr></tbody></table>
+          <td><button :disabled="s.busy" @click="openTrade(r)">填写回执</button><button class="ghost" :disabled="s.busy" @click="cancel(r)">撤销待办</button></td></tr></tbody></table>
         <p v-else class="sub">暂无待确认事项。到期提醒不会直接增加真实持仓。</p>
       </div>
-      <div class="card"><h3>成交导入预览</h3>
-        <p class="sub">填写实际成交回执。支持 account、channel、external_id、申请/确认/到账日期、费用和份额；期初余额以前的记录需先核对迁移。</p>
-        <textarea v-model="s.rowsText" rows="8" style="width:100%;box-sizing:border-box" aria-label="成交流水 JSON"></textarea>
-        <button :disabled="s.busy" @click="preview">预览导入</button>
+      <div class="card">
+        <h3>{{s.trade?.occurrence_id?'定投回执':'成交记录'}}</h3>
+        <button v-if="!s.trade" type="button" @click="openTrade()">记录实际成交</button>
+        <form v-else aria-label="成交回执" @input="s.preview=null" @submit.prevent="previewTrade">
+          <p v-if="s.trade.occurrence_id">{{s.trade.code}} · {{s.trade.name}} · {{s.trade.scheduled_date}} 期次 · {{s.trade.account}} / {{s.trade.channel}}</p>
+          <div class="row">
+            <label v-if="!s.trade.occurrence_id">基金代码<input v-model.trim="s.trade.code" required pattern="[0-9]{6}" inputmode="numeric"/></label>
+            <label v-if="!s.trade.occurrence_id">类型<select v-model="s.trade.txn_type"><option>申购</option><option>定投</option><option>赎回</option></select></label>
+            <label v-if="s.trade.txn_type!=='赎回'">实际金额（元）<input v-model="s.trade.amount" required type="number" min="0.01" step="0.01"/></label>
+            <label>成交净值<input v-model="s.trade.nav" required type="number" min="0.000001" step="0.000001"/></label>
+            <label>实际份额<input v-model="s.trade.shares" :required="!!s.trade.occurrence_id||s.trade.txn_type==='赎回'" type="number" min="0.0001" step="0.0001"/></label>
+            <label>费用（元）<input v-model="s.trade.fee" type="number" min="0" step="0.01"/></label>
+            <label>确认日<input v-model="s.trade.confirmation_date" required type="date"/></label>
+            <template v-if="s.trade.occurrence_id">
+              <label>申请日<input v-model="s.trade.application_date" required type="date"/></label>
+              <label>净值日<input v-model="s.trade.nav_date" required type="date"/></label>
+              <label>到账日<input v-model="s.trade.settlement_date" required type="date"/></label>
+            </template>
+            <label>回执编号（选填）<input v-model.trim="s.trade.external_id" maxlength="96"/></label>
+          </div>
+          <div class="row">
+            <button type="submit" :disabled="s.busy">预览成交</button>
+            <button type="button" class="ghost" :disabled="s.busy" @click="closeTrade">取消</button>
+          </div>
+        </form>
+        <details v-if="!s.trade" @toggle="clearPreview">
+          <summary>批量导入成交</summary>
+          <textarea v-model="s.rowsText" @input="s.preview=null" rows="8" style="width:100%;box-sizing:border-box" aria-label="成交流水 JSON"></textarea>
+          <button type="button" :disabled="s.busy" @click="previewImport">预览导入</button>
+        </details>
         <template v-if="s.preview">
           <p>新增 {{s.preview.imported}} 笔，跳过重复 {{s.preview.skipped}} 笔</p>
-          <table><thead><tr><th>账户/渠道</th><th>基金</th><th>确认后份额</th><th>成本</th></tr></thead>
-          <tbody><tr v-for="p in s.preview.positions" :key="p.account+p.channel+p.code"><td>{{p.account}} / {{p.channel}}</td><td>{{p.code}}</td><td>{{fmt4(p.shares)}}</td><td>{{money(p.cost)}}</td></tr></tbody></table>
-          <button :disabled="s.busy" @click="commit">确认所预览的成交</button>
+          <div class="table-wrap"><table><thead><tr><th>账户/渠道</th><th>基金</th><th>确认后份额</th><th>成本</th></tr></thead>
+          <tbody><tr v-for="p in s.preview.positions" :key="p.account+p.channel+p.code"><td>{{p.account}} / {{p.channel}}</td><td>{{p.code}}</td><td>{{fmt4(p.shares)}}</td><td>{{money(p.cost)}}</td></tr></tbody></table></div>
+          <button type="button" :disabled="s.busy" @click="commit">确认所预览的成交</button>
         </template>
       </div>
       <details class="card"><summary>核对期初余额与历史迁移</summary>
@@ -75,17 +101,48 @@ export default {
       <p v-if="s.rebalance&&s.rebalance.reason">{{s.rebalance.reason}}</p>
     </div>
   </section>`,
-  setup(props,{emit}){
-    const s=reactive({workspace:null,initialized:false,error:'',message:'',busy:false,rowsText:'[]',preview:null,previewRows:null,
+  setup(props,{emit,expose}){
+    const s=reactive({workspace:null,initialized:false,error:'',message:'',busy:false,rowsText:'[]',preview:null,previewRows:null,trade:null,
       openingsText:'[]',migration:null,migrationRows:null,code:'',research:null,profileText:'{}',
       cash:0,targetsText:'{}',feesText:'{}',allocations:[{code:'',weight:null,purchase_fee:null,redemption_fee:null,status_verified:false,holding_verified:false}],redemptions:false,rebalance:null,replay:null})
     const pending=computed(()=>s.workspace?.overview.pending||[])
     const experiments=computed(()=>s.workspace?.experiments||[])
-    async function action(fn){s.busy=true;s.error='';s.message='';try{return await fn()}catch(e){s.error=String(e)}finally{s.busy=false}}
+    async function action(fn){if(s.busy)return;s.busy=true;s.error='';s.message='';try{return await fn()}catch(e){s.error=String(e)}finally{s.busy=false}}
     async function reload(){return action(async()=>{s.workspace=await api('/api/fund/workspace');if(!s.initialized&&s.workspace.targets?.length){const t=s.workspace.targets[0];s.targetsText=JSON.stringify(t.targets,null,2);s.cash=t.available_cash;s.feesText=JSON.stringify(t.fee_rules,null,2);s.redemptions=t.allow_redemptions;s.allocations=Object.entries(t.targets).map(([code,w])=>({code,weight:w*100,purchase_fee:t.fee_rules?.[code]?.purchase_rate==null?null:t.fee_rules[code].purchase_rate*100,redemption_fee:t.fee_rules?.[code]?.redemption_rate==null?null:t.fee_rules[code].redemption_rate*100,status_verified:t.fee_rules?.[code]?.subscription_status==='open',holding_verified:!!t.fee_rules?.[code]?.holding_period_verified}))}s.initialized=true})}
-    async function preview(){return action(async()=>{const rows=JSON.parse(s.rowsText);s.preview=await post('ledger/preview',{rows});s.previewRows=JSON.stringify(rows)})}
-    async function commit(){return action(async()=>{if(JSON.stringify(JSON.parse(s.rowsText))!==s.previewRows)throw Error('流水已修改，请重新预览');await post('ledger/commit',{rows:JSON.parse(s.previewRows),expected_version:s.preview.version});s.preview=null;s.message='成交已确认';s.workspace=await api('/api/fund/workspace');emit('refresh')})}
-    function fillOccurrence(r){s.rowsText=JSON.stringify([{code:r.code,account:r.account,channel:r.channel,txn_type:'定投',amount:r.amount,nav:null,fee:0,confirmation_date:new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Shanghai'}),occurrence_id:r.occurrence_id}],null,2);s.preview=null}
+    function clearPreview(){s.preview=null;s.previewRows=null}
+    function openTrade(occurrence,prefill){
+      clearPreview()
+      s.trade={
+        code:occurrence?.code||prefill?.code||'',name:occurrence?.name,account:occurrence?.account,channel:occurrence?.channel,
+        occurrence_id:occurrence?.occurrence_id,scheduled_date:occurrence?.scheduled_date,
+        txn_type:occurrence?'定投':'申购',nav:'',amount:'',shares:'',fee:'0',
+        confirmation_date:'',application_date:'',nav_date:'',settlement_date:'',external_id:'',
+      }
+    }
+    function closeTrade(){s.trade=null;clearPreview()}
+    function rowsFromTrade(){
+      const {scheduled_date,...row}=s.trade
+      if(row.txn_type==='赎回')delete row.amount
+      return [Object.fromEntries(Object.entries(row).filter(([,value])=>value!==''&&value!=null))]
+    }
+    async function previewRows(rows){
+      clearPreview()
+      s.preview=await post('ledger/preview',{rows})
+      s.previewRows=JSON.stringify(rows)
+    }
+    async function previewTrade(){return action(()=>previewRows(rowsFromTrade()))}
+    async function previewImport(){return action(()=>previewRows(JSON.parse(s.rowsText)))}
+    async function commit(){
+      return action(async()=>{
+        const rows=s.trade?rowsFromTrade():JSON.parse(s.rowsText)
+        if(JSON.stringify(rows)!==s.previewRows)throw Error('流水已修改，请重新预览')
+        await post('ledger/commit',{rows,expected_version:s.preview.version})
+        closeTrade()
+        s.message='成交已确认'
+        emit('refresh')
+        s.workspace=await api('/api/fund/workspace')
+      })
+    }
     async function cancel(r){await action(async()=>{await post('occurrences/'+r.occurrence_id+'/status',{status:'cancelled'});s.workspace=await api('/api/fund/workspace')})}
     async function migrationPreview(){await action(async()=>{const rows=JSON.parse(s.openingsText);s.migration=await post('migration/preview',{rows});s.migrationRows=JSON.stringify(rows)})}
     async function migrationCommit(){await action(async()=>{if(JSON.stringify(JSON.parse(s.openingsText))!==s.migrationRows)throw Error('期初余额已修改，请重新预览');await post('migration/commit',{rows:JSON.parse(s.migrationRows),expected_version:s.migration.version});s.migration=null;s.message='期初余额已确认';emit('refresh')})}
@@ -108,7 +165,9 @@ export default {
       s.rebalance=await post(save?'targets':'rebalance-preview',{targets,available_cash:s.cash,fee_rules,allow_redemptions:s.redemptions},save?'PUT':'POST')
     })}
 
-    onMounted(reload)
-    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,preview,commit,fillOccurrence,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}
+    watch(()=>props.mode,mode=>{if(mode&&!s.workspace)void reload()},{immediate:true})
+    watch(()=>props.tradePrefill,value=>{if(value)openTrade(undefined,value)})
+    expose({reload})
+    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}
   }
 }

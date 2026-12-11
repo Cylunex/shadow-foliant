@@ -65,6 +65,11 @@ export async function api(path, opts){
   return j.data
 }
 
+export function symbolHref(page, code){
+  const value=String(code??'')
+  return /^[0-9]{6}$/.test(value)?`#${page}?code=${value}`:undefined
+}
+
 export async function loadHeldStockCodes(){
   const stocks = await api('/api/portfolio/stocks')
   const codes = stocks.map(stock => stock.code).filter(Boolean)

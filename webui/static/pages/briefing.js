@@ -1,5 +1,5 @@
 import { reactive, onMounted } from 'vue'
-import { api, mdLite, cls, fmt } from '../lib.js'
+import { api, mdLite, cls, fmt, symbolHref } from '../lib.js'
 
 export default {
   template: `
@@ -42,7 +42,7 @@ export default {
       <div class="card">
         <h3>🔴 今日买入候选 <span style="color:var(--muted);font-weight:400;font-size:12px">沪深300多因子 Top</span></h3>
         <table v-if="b.data.buy&&b.data.buy.length"><thead><tr><th>代码</th><th>名称</th><th>现价</th><th>综合分</th></tr></thead>
-          <tbody><tr v-for="x in b.data.buy" :key="x.code"><td>{{x.code}}</td><td>{{x.name||'—'}}</td><td>{{x.price?fmt(x.price):'—'}}</td><td>{{x.composite}}</td></tr></tbody></table>
+          <tbody><tr v-for="x in b.data.buy" :key="x.code"><td><a class="link" :href="symbolHref('stock',x.code)">{{x.code}}</a></td><td>{{x.name||'—'}}</td><td>{{x.price?fmt(x.price):'—'}}</td><td>{{x.composite}}</td></tr></tbody></table>
         <div v-else class="loading">暂无(多因子数据未就绪)。</div>
         <p class="sub" style="margin:6px 0 0">仅横截面打分候选,买入前自行结合大盘与个股研判。</p>
       </div>
@@ -52,7 +52,7 @@ export default {
         <h3>🟢 持仓建议关注卖出 <span style="color:var(--muted);font-weight:400;font-size:12px">扫了 {{b.data.scanned}} 只持仓,按风险信号排序</span></h3>
         <div v-if="b.data.sell&&b.data.sell.length">
           <div v-for="s in b.data.sell" :key="s.code" style="padding:9px 0;border-bottom:1px solid var(--line)">
-            <b>{{s.name}} <span style="color:var(--muted);font-weight:400">{{s.code}}</span></b>
+            <b>{{s.name}} <a class="link" :href="symbolHref('stock',s.code)">{{s.code}}</a></b>
             <span class="pill" style="margin-left:8px">风险分 {{s.sell_score}}</span>
             <div style="color:var(--muted);font-size:13px;margin-top:3px">{{s.sell_reasons.join(' · ')}}</div>
           </div>
@@ -64,7 +64,7 @@ export default {
       <div v-if="b.data.hold_buy&&b.data.hold_buy.length" class="card">
         <h3>🟡 持仓出现买点/企稳 <span style="color:var(--muted);font-weight:400;font-size:12px">可考虑加仓</span></h3>
         <div v-for="s in b.data.hold_buy" :key="s.code" style="padding:7px 0;border-bottom:1px solid var(--line)">
-          <b>{{s.name}} <span style="color:var(--muted);font-weight:400">{{s.code}}</span></b>
+          <b>{{s.name}} <a class="link" :href="symbolHref('stock',s.code)">{{s.code}}</a></b>
           <span style="color:var(--muted);font-size:13px;margin-left:8px">{{s.buy_reason}}</span>
         </div>
       </div>
@@ -86,6 +86,6 @@ export default {
     }
     const marketCls=v=>cls(Number.parseFloat(String(v||'').replace('%','')))
     onMounted(()=> load(false))
-    return { b, ai, load, aiSummary, marketCls, md:mdLite, cls, fmt }
+    return { symbolHref, b, ai, load, aiSummary, marketCls, md:mdLite, cls, fmt }
   }
 }

@@ -1,4 +1,4 @@
-import { createApp, shallowRef, ref, computed, h, onMounted, onUnmounted } from 'vue'
+import { createApp, shallowRef, ref, computed, h, onMounted, onUnmounted, nextTick, KeepAlive } from 'vue'
 import { api } from './lib.js'
 import Stock from './pages/stock.js'
 import Fund from './pages/fund.js'
@@ -84,8 +84,17 @@ function iconNode(name){
 
 createApp({
   setup(){
-    const initial = (location.hash || '#cockpit').slice(1)
-    const cur = shallowRef(NAV.find(n=>n.k===initial) || NAV[0])
+    function readRoute(){
+      const [name,query]=(location.hash||'#cockpit').slice(1).split('?')
+      const code=new URLSearchParams(query).get('code')
+      return {item:NAV.find(n=>n.k===name)||NAV[0],code:/^[0-9]{6}$/.test(code||'')?code:''}
+    }
+    const initial=readRoute()
+    const cur=shallowRef(initial.item), code=ref(initial.code)
+    const scrollPositions=new Map()
+    const cachePages=new Set(['stock','screen','port','trade','reco','exit','fund','briefing','history'])
+    const pageKey=computed(()=>cur.value.k+(code.value?'/'+code.value:''))
+    if('scrollRestoration' in history)history.scrollRestoration='manual'
     const navOpen = ref(false)
     const collapsed = ref(false)
     const theme = ref(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')
@@ -107,7 +116,7 @@ createApp({
       collapsed.value = !collapsed.value
       try { localStorage.setItem('sf-nav-collapsed', String(collapsed.value)) } catch(e) {}
     }
-    function go(it){ cur.value = it; location.hash = it.k; navOpen.value = false }
+    function go(it){ location.hash = it.k; navOpen.value = false }
     function goHash(hash){ const item=visibleGroups.value.flatMap(g=>g.items).find(n=>n.k===hash); if(item) go(item) }
     async function loadHealth(){ try { health.value = await api('/api/health') } catch(e) { health.value = null } }
     async function loadIdentity(){
@@ -116,7 +125,23 @@ createApp({
         if(cur.value.admin && !identity.value?.is_admin) cur.value = visibleGroups.value[0]?.items[0] || NAV.find(n=>!n.admin)
       } catch(e) {}
     }
-    function onHash(){ const it=NAV.find(n=>n.k===location.hash.slice(1)); if(it) cur.value=it }
+    async function onHash(){
+      scrollPositions.set(pageKey.value,window.scrollY)
+      const next=readRoute()
+      if(next.item.admin&&identity.value&&!identity.value.is_admin)return
+      cur.value=next.item
+      code.value=next.code
+      await nextTick()
+      window.scrollTo(0,scrollPositions.get(pageKey.value)||0)
+      window.dispatchEvent(new Event('resize'))
+    }
+    function renderPage(){
+      const name=cur.value.k
+      const props={key:pageKey.value}
+      if(['stock','fund','trade','monitor'].includes(name))props.initialCode=code.value
+      if(name==='stock'||name==='screen')props.canUseHoldings=Boolean(identity.value?.is_admin)
+      return h(cur.value.comp,props)
+    }
     onMounted(()=>{
       window.addEventListener('hashchange', onHash)
       loadIdentity(); loadHealth(); healthTimer=setInterval(()=>{ if(!document.hidden) loadHealth() }, 60000)
@@ -172,7 +197,10 @@ createApp({
           ])
         ]),
         h(IndexBar),
-        h('div',{class:'page-content'},[h(cur.value.comp, cur.value.k === 'screen' ? {canUseHoldings: Boolean(identity.value?.is_admin)} : null)])
+        h('div',{class:'page-content'},[
+          h(KeepAlive,{max:12},()=>cachePages.has(cur.value.k)?renderPage():null),
+          cachePages.has(cur.value.k)?null:renderPage(),
+        ])
       ]),
     ]
   }

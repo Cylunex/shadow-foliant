@@ -1,5 +1,5 @@
 import { reactive, ref, onMounted } from 'vue'
-import { api, fmt, money, cls, useSort } from '../lib.js'
+import { api, fmt, money, cls, useSort, symbolHref } from '../lib.js'
 
 const COLS = [
   { k: 'trade_time', t: '时间' }, { k: 'trade_type', t: '方向' },
@@ -10,6 +10,7 @@ const COLS = [
 ]
 
 export default {
+  props:{initialCode:String},
   template: `
   <div>
     <div class="h1">📋 成交记录</div>
@@ -110,7 +111,7 @@ export default {
       <tbody><tr v-for="x in sorted" :key="x.id">
         <td>{{(x.trade_time||'').slice(0,16)}}</td>
         <td :class="x.trade_type==='买入'?'red':'green'">{{x.trade_type}}</td>
-        <td>{{x.stock_code}}</td><td>{{x.stock_name}}</td>
+        <td><a class="link" :href="symbolHref('stock',x.stock_code)">{{x.stock_code}}</a></td><td>{{x.stock_name}}</td>
         <td>{{fmt(x.price)}}</td><td>{{x.quantity}}</td>
         <td>{{money(x.amount)}}</td><td>{{fmt(x.commission)}}</td>
         <td :class="cls(x.profit_loss)">{{x.profit_loss!=null?(x.profit_loss>0?'+':'')+fmt(x.profit_loss):'—'}}</td>
@@ -119,7 +120,7 @@ export default {
     </table></div>
     <div v-else class="loading">暂无成交记录</div>
   </div>`,
-  setup(){
+  setup(props){
     const f = reactive({ code:'', ttype:'', days:30 })
     const rows = ref(null)
     const busy = ref(false)
@@ -129,7 +130,7 @@ export default {
     const realized = ref(null)
     const behavior = ref(null)
     const entry = reactive({
-      code:'', name:'', trade_type:'买入', price:null, quantity:null, trade_time:'',
+      code:props.initialCode||'', name:'', trade_type:'买入', price:null, quantity:null, trade_time:'',
       commission:0, tax:0, note:'', update_position:true, table:'', busy:false,
       preview:null, idempotency_key:'', message:'', ok:false,
     })
@@ -194,7 +195,7 @@ export default {
     }
 
     onMounted(load)
-    return { f, rows, busy, err, cols:COLS, sorted, sortBy, arrow, totalPnl, realized, behavior,
+    return { symbolHref, f, rows, busy, err, cols:COLS, sorted, sortBy, arrow, totalPnl, realized, behavior,
       entry, previewEntry, confirmEntry, load, fmt, money, cls }
   }
 }

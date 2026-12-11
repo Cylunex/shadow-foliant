@@ -14,6 +14,7 @@ const NCOLS = [
 ]
 
 export default {
+  props:{initialCode:String},
   template: `
   <div>
     <div class="h1">👁️ 监测 · 盯盘</div>
@@ -51,9 +52,9 @@ export default {
       <div v-else class="loading">暂无通知。</div>
     </div>
   </div>`,
-  setup(){
+  setup(props){
     const m = reactive({ stocks:[], notifs:[], err:'', msg:'', saving:false })
-    const form = reactive({code:'',name:'',rating:'持有',entry_low:null,entry_high:null,
+    const form = reactive({code:props.initialCode||'',name:'',rating:'持有',entry_low:null,entry_high:null,
       take_profit:null,stop_loss:null,check_interval:60,notification_enabled:true,trading_hours_only:true})
     const { sortBy:sortS, arrow:arrowS, sorted:sortedS } = useSort(()=> m.stocks, '', 1)
     const { sortBy:sortN, arrow:arrowN, sorted:sortedN } = useSort(()=> m.notifs, '', 1)
