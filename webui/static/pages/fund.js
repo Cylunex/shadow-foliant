@@ -44,7 +44,7 @@ export default {
         <h3>持有基金 <span style="color:var(--muted);font-weight:400;font-size:12px">(净值读库,秒开;成交确认后更新账本)</span>
           <button class="ghost" style="float:right;margin-left:8px" :disabled="m.loading||m.navBusy" @click="loadMine">↻ 刷新</button>
           <button class="ghost" style="float:right" :disabled="m.navBusy" @click="navRefresh" title="抓最新净值入库(每日收盘后跑一次即可)">{{m.navBusy?'更新净值中…':'⟳ 更新净值'}}</button></h3>
-        <table v-if="m.holdings&&m.holdings.length">
+        <div v-if="m.holdings&&m.holdings.length" class="table-wrap" tabindex="0" aria-label="基金持有明细"><table>
           <thead><tr><th v-for="c in hcols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th><th></th></tr></thead>
           <tbody><tr v-for="h in sortedHoldings" :key="h.code">
             <td><a class="link" :href="symbolHref('fund',h.code)">{{h.code}}</a></td><td>{{h.name||'—'}}</td><td>{{fmt(h.shares)}}</td>
@@ -53,7 +53,7 @@ export default {
             <td :class="cls(h.daily_return)">{{h.daily_return!=null ? pct(h.daily_return/100) : '—'}}</td><td :class="cls(h.today_pnl)">{{h.today_pnl!=null ? money(h.today_pnl) : '—'}}</td>
             <td><button type="button" class="ghost" :disabled="m.removing" @click="del(h)">移除</button></td>
           </tr></tbody>
-        </table>
+        </table></div>
         <div v-else class="loading">暂无持有。到“流水与计划”录入实际成交回执。</div>
       </div>
 
@@ -309,13 +309,13 @@ export default {
     <div v-if="tab==='plans'">
       <div class="card" v-if="m.txns&&m.txns.length">
         <h3>申赎流水(最近)</h3>
-        <table>
+        <div class="table-wrap" tabindex="0" aria-label="申赎流水"><table>
           <thead><tr><th>日期</th><th>代码</th><th>名称</th><th>类型</th><th>净值</th><th>份额</th><th>金额</th><th>持有后份额</th></tr></thead>
           <tbody><tr v-for="(x,i) in m.txns.slice(0,30)" :key="i">
             <td>{{(x.trade_date||x.created_at||'').slice(0,10)}}</td><td><a class="link" :href="symbolHref('fund',x.code)">{{x.code}}</a></td><td>{{x.name||'—'}}</td>
             <td>{{x.txn_type}}</td><td>{{fmt4(x.nav)}}</td><td>{{fmt(x.shares)}}</td><td>{{money(x.amount)}}</td><td>{{fmt(x.pos_shares)}}</td>
           </tr></tbody>
-        </table>
+        </table></div>
       </div>
       <div v-if="pl.err" class="err">{{pl.err}}</div>
       <div class="card">
@@ -334,7 +334,7 @@ export default {
       </div>
       <div class="card">
         <h3>定投计划列表 <button class="ghost" style="float:right" @click="loadPlans">↻ 刷新</button></h3>
-        <table v-if="pl.plans&&pl.plans.length">
+        <div v-if="pl.plans&&pl.plans.length" class="table-wrap" tabindex="0" aria-label="定投计划列表"><table>
           <thead><tr><th>代码</th><th>名称</th><th>金额</th><th>周期</th><th>扣款日</th><th>策略</th><th>止盈%</th><th>启用</th><th>操作</th></tr></thead>
           <tbody><tr v-for="p in pl.plans" :key="p.id">
             <td><a class="link" :href="symbolHref('fund',p.code)">{{p.code}}</a></td><td>{{p.name||'—'}}</td><td>{{money(p.amount)}}</td><td>{{periodCn(p.period)}}</td>
@@ -343,7 +343,7 @@ export default {
             <td><span class="link" style="cursor:pointer" @click="togglePlan(p)">{{p.enabled?'停用':'启用'}}</span>
               &nbsp;<span class="link-del" style="cursor:pointer" @click="delPlan(p)">删除</span></td>
           </tr></tbody>
-        </table>
+        </table></div>
         <div v-else class="loading">暂无定投计划。</div>
       </div>
     </div>

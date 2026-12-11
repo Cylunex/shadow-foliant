@@ -33,14 +33,19 @@ export default {
       </div>
       <div class="metrics">
         <div class="metric"><div class="k">现价</div><div class="v">{{fmt(s.info.price)}}</div></div>
-        <div class="metric"><div class="k">涨跌幅</div><div class="v" :class="cls(s.info.change_pct)">{{pct(s.info.change_pct/100)}}</div></div>
+        <div class="metric"><div class="k">涨跌幅</div><div class="v" :class="cls(s.info.change_pct)">{{pct(s.info.change_pct==null?null:s.info.change_pct/100)}}</div></div>
         <div class="metric"><div class="k">PE(TTM)</div><div class="v">{{fmt(s.info.pe_ttm)}}</div></div>
         <div class="metric"><div class="k">PB</div><div class="v">{{fmt(s.info.pb)}}</div></div>
-        <div class="metric"><div class="k">换手率</div><div class="v">{{fmt(s.info.turnover_pct)}}%</div></div>
+        <div class="metric"><div class="k">换手率</div><div class="v">{{s.info.turnover_pct==null?'—':fmt(s.info.turnover_pct)+'%'}}</div></div>
         <div class="metric"><div class="k">市值(亿)</div><div class="v">{{fmt(s.info.mcap_yi)}}</div></div>
       </div>
     </div>
-    <div v-if="s.info" class="card"><h3>近一年股价走势</h3><div ref="chart" class="chart"></div></div>
+    <div v-if="s.info" class="card">
+      <h3>近一年股价走势</h3>
+      <p v-if="trend.loading" role="status">正在读取行情…</p>
+      <div v-if="trend.err" class="err" role="alert">{{trend.err}} <button type="button" class="ghost" @click="loadTrend">重试行情</button></div>
+      <div v-if="trend.rows" ref="chart" class="chart"></div>
+    </div>
     <div v-if="s.info" class="card">
       <h3>🤖 多智能体 AI 深度分析
         <button v-if="ai.res" class="ghost" style="float:right" @click="exportReport">📄 导出研报(MD)</button></h3>
@@ -110,8 +115,8 @@ export default {
         </div>
 
         <div v-else-if="icur==='flow'" style="margin-top:12px">
-          <table v-if="flowRows.length"><thead><tr><th v-for="c in flowCols" :key="c">{{zh(c)}}</th></tr></thead>
-            <tbody><tr v-for="(r,i) in flowRows" :key="i"><td v-for="c in flowCols">{{cell(r[c])}}</td></tr></tbody></table>
+          <div v-if="flowRows.length" class="table-wrap" tabindex="0" aria-label="个股资金流"><table><thead><tr><th v-for="c in flowCols" :key="c">{{zh(c)}}</th></tr></thead>
+            <tbody><tr v-for="(r,i) in flowRows" :key="i"><td v-for="c in flowCols">{{cell(r[c])}}</td></tr></tbody></table></div>
           <div v-else class="loading">资金流暂无数据(数据源未返回/本机东财受限)。</div>
         </div>
       </div>
@@ -162,13 +167,13 @@ export default {
         <div v-if="dcf.res.caution" class="sub" style="color:var(--amber,#e0a030)">⚠️ {{dcf.res.caution}}</div>
         <div style="margin-top:10px">
           <div class="sub" style="margin-bottom:4px">敏感性(每股内在价值:折现率 × 永续增速)</div>
-          <table v-if="dcf.res.sensitivity&&dcf.res.sensitivity.length" style="font-size:12px">
+          <div v-if="dcf.res.sensitivity&&dcf.res.sensitivity.length" class="table-wrap" tabindex="0" aria-label="估值敏感性"><table style="font-size:12px">
             <thead><tr><th>折现＼永续</th><th v-for="c in dcf.res.sensitivity[0].cells" :key="c.tg">{{(c.tg*100).toFixed(1)}}%</th></tr></thead>
             <tbody><tr v-for="row in dcf.res.sensitivity" :key="row.wacc">
               <td><b>{{(row.wacc*100).toFixed(1)}}%</b></td>
               <td v-for="c in row.cells" :key="c.tg" :style="{fontWeight: row.wacc===dcf.res.assumptions.discount_rate ? 600:400}">{{c.value}}</td>
             </tr></tbody>
-          </table>
+          </table></div>
         </div>
       </div>
       <p v-else class="sub" style="margin-top:8px">基于 市值/现价/PE 推导股本与基准利润,默认保守假设。点"估值"查看内在价值与安全边际。</p>
@@ -176,6 +181,7 @@ export default {
   </div>`,
   setup(props){
     const s = reactive({ code:props.initialCode||'600519', loadedCode:'', info:null, err:'', loading:false })
+    let stockRevision=0
     const heldCodes=ref(null)
     watch(()=>props.canUseHoldings,async (enabled,_,onCleanup)=>{
       heldCodes.value=null
@@ -189,13 +195,33 @@ export default {
     },{immediate:true})
     const ai = reactive({ res:null, err:'', loading:false })
     const chart = ref()
+    const trend = reactive({ rows:null, err:'', loading:false })
+    async function readForStock(panel, request, show){
+      if(!s.info||panel.loading)return
+      const revision=stockRevision, code=s.loadedCode
+      panel.loading=true;panel.err=''
+      try{
+        const result=await request(code)
+        if(revision===stockRevision) await show(result,revision)
+      }catch(e){
+        if(revision===stockRevision) panel.err=e.message||String(e)
+      }finally{
+        if(revision===stockRevision) panel.loading=false
+      }
+    }
+    function loadTrend(){
+      return readForStock(trend,code=>api('/api/stock/'+code+'/kline'),async (rows,revision)=>{
+        if(!Array.isArray(rows)||!rows.length)throw new Error('暂无股价走势')
+        trend.rows=rows
+        await nextTick()
+        if(revision===stockRevision)stockHistoryChart(chart.value,rows)
+      })
+    }
     // 个股研究
     const ins = reactive({ data:null, err:'', loading:false })
     const icur = ref('chan')
-    async function loadInsights(){
-      ins.loading=true; ins.err=''
-      try{ ins.data = await api('/api/stock/'+s.loadedCode+'/insights') }
-      catch(e){ ins.err=''+e }finally{ ins.loading=false }
+    function loadInsights(){
+      return readForStock(ins,code=>api('/api/stock/'+code+'/insights'),result=>{ins.data=result})
     }
     const chanText = computed(()=>{ const c=ins.data&&ins.data.chan; if(!c) return ''; return c.summary||(c.latest_zhongshu?('最新中枢: '+JSON.stringify(c.latest_zhongshu)):'') })
     const regimeCn = k => REGIME[k]||k||'—'
@@ -210,20 +236,20 @@ export default {
     const flowCols = computed(()=> flowRows.value.length ? Object.keys(flowRows.value[0]).slice(0,8) : [])
     // 回测
     const bt = reactive({ strategy:'enter', hold:10, stop:8, target:15, res:null, period:'', err:'', loading:false })
-    async function runBacktest(){
-      bt.loading=true; bt.err=''; bt.res=null
-      try{ const r = await api('/api/stock/'+s.loadedCode+'/backtest?strategy='+bt.strategy+'&hold_days='+bt.hold+'&stop_pct='+bt.stop+'&target_pct='+bt.target); bt.res=r.summary; bt.period=r.period }
-      catch(e){ bt.err=''+e }finally{ bt.loading=false }
+    function runBacktest(){
+      return readForStock(bt,code=>{
+        bt.res=null
+        return api('/api/stock/'+code+'/backtest?strategy='+bt.strategy+'&hold_days='+bt.hold+'&stop_pct='+bt.stop+'&target_pct='+bt.target)
+      },result=>{bt.res=result.summary;bt.period=result.period})
     }
     // DCF 估值
     const dcf = reactive({ growth:10, years:5, terminal:3, discount:10, res:null, err:'', loading:false })
     const pr = v => v==null?'—':(v*100).toFixed(1)+'%'
-    async function runDcf(){
-      dcf.loading=true; dcf.err=''; dcf.res=null
-      try{
-        const u='/api/stock/'+s.loadedCode+'/dcf?growth='+(dcf.growth/100)+'&years='+dcf.years+'&terminal='+(dcf.terminal/100)+'&discount='+(dcf.discount/100)
-        dcf.res = await api(u)
-      }catch(e){ dcf.err=''+e }finally{ dcf.loading=false }
+    function runDcf(){
+      return readForStock(dcf,code=>{
+        dcf.res=null
+        return api('/api/stock/'+code+'/dcf?growth='+(dcf.growth/100)+'&years='+dcf.years+'&terminal='+(dcf.terminal/100)+'&discount='+(dcf.discount/100))
+      },result=>{dcf.res=result})
     }
     const summary = computed(()=>{
       if(!ai.res) return ''
@@ -235,18 +261,24 @@ export default {
       if(s.loading)return
       const code=s.code.trim()
       if(!/^[0-9]{6}$/.test(code)){s.err='请填写六位股票代码';return}
+      stockRevision++
       s.loadedCode=code
-      s.loading=true; s.err=''; s.info=null; ai.res=null; ins.data=null; ins.err=''; bt.res=null; dcf.res=null; dcf.err=''
+      s.loading=true;s.err='';s.info=null
+      Object.assign(ai,{res:null,err:'',loading:false})
+      Object.assign(ins,{data:null,err:'',loading:false})
+      Object.assign(bt,{res:null,period:'',err:'',loading:false})
+      Object.assign(dcf,{res:null,err:'',loading:false})
+      Object.assign(trend,{rows:null,err:'',loading:false})
       try{
-        s.info = await api('/api/stock/'+s.loadedCode)
-        const k = await api('/api/stock/'+s.loadedCode+'/kline')
-        await nextTick(); stockHistoryChart(chart.value, k)
+        s.info = await api('/api/stock/'+code)
+        void loadTrend()
       }catch(e){ s.err=''+e }finally{ s.loading=false }
     }
-    async function deep(){
-      ai.loading=true; ai.err=''; ai.res=null
-      try{ ai.res = await api('/api/stock/'+s.loadedCode+'/deep-analysis',{method:'POST'}) }
-      catch(e){ ai.err=''+e }finally{ ai.loading=false }
+    function deep(){
+      return readForStock(ai,code=>{
+        ai.res=null
+        return api('/api/stock/'+code+'/deep-analysis',{method:'POST'})
+      },result=>{ai.res=result})
     }
     function exportReport(){
       const r=ai.res||{}, d=r.decision||{}, info=s.info||{}
@@ -265,7 +297,7 @@ export default {
       a.download=(info.name||s.loadedCode)+'_'+s.loadedCode+'_研报_'+today+'.md'; a.click(); URL.revokeObjectURL(a.href)
     }
     onMounted(load)
-    return { s, heldCodes, symbolHref, ai, chart, summary, load, deep, exportReport,
+    return { s, heldCodes, symbolHref, ai, chart, trend, loadTrend, summary, load, deep, exportReport,
              ins, icur, itabs:ITABS, loadInsights, chanText, regimeCn, sigList, flowRows, flowCols,
              bt, btStrats:BT_STRATS, runBacktest,
              dcf, runDcf, pr,

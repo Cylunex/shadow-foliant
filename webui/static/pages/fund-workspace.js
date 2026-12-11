@@ -19,9 +19,9 @@ export default {
     </div>
     <template v-if="mode==='plans'">
       <div class="card"><h3>待确认定投</h3>
-        <table v-if="pending.length"><thead><tr><th>到期日</th><th>基金</th><th>金额</th><th>状态</th><th>操作</th></tr></thead>
+        <div v-if="pending.length" class="table-wrap" tabindex="0" aria-label="待确认定投"><table><thead><tr><th>到期日</th><th>基金</th><th>金额</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="r in pending" :key="r.occurrence_id"><td>{{r.scheduled_date}}</td><td>{{r.code}} {{r.name}}</td><td>{{money(r.amount)}}</td><td>{{stateName(r.status)}}</td>
-          <td><button :disabled="s.busy" @click="openTrade(r)">填写回执</button><button class="ghost" :disabled="s.busy" @click="cancel(r)">撤销待办</button></td></tr></tbody></table>
+          <td><button :disabled="s.busy" @click="openTrade(r)">填写回执</button><button class="ghost" :disabled="s.busy" @click="cancel(r)">撤销待办</button></td></tr></tbody></table></div>
         <p v-else class="sub">暂无待确认事项。到期提醒不会直接增加真实持仓。</p>
       </div>
       <div class="card">
@@ -84,8 +84,8 @@ export default {
     </template>
     <div v-if="mode==='experiments'" class="card"><h3>已保存的定投实验</h3>
       <p class="sub">每次成功回测保存输入净值、权益事件、预算和费用规则。重放使用保存数据。</p>
-      <table v-if="experiments.length"><thead><tr><th>基金</th><th>策略</th><th>区间</th><th>收益</th><th>回撤</th><th></th></tr></thead>
-        <tbody><tr v-for="r in experiments" :key="r.experiment_id"><td>{{r.code}}</td><td>{{r.config.strategy}}</td><td>{{r.config.start||'全部'}}～{{r.config.end||'最新'}}</td><td>{{pct(r.result.profit_pct)}}</td><td>{{pct(r.result.max_drawdown)}}</td><td><button @click="replay(r)">重放</button></td></tr></tbody></table>
+      <div v-if="experiments.length" class="table-wrap" tabindex="0" aria-label="保存的定投实验"><table><thead><tr><th>基金</th><th>策略</th><th>区间</th><th>收益</th><th>回撤</th><th></th></tr></thead>
+        <tbody><tr v-for="r in experiments" :key="r.experiment_id"><td>{{r.code}}</td><td>{{r.config.strategy}}</td><td>{{r.config.start||'全部'}}～{{r.config.end||'最新'}}</td><td>{{pct(r.result.profit_pct)}}</td><td>{{pct(r.result.max_drawdown)}}</td><td><button @click="replay(r)">重放</button></td></tr></tbody></table></div>
       <p v-else class="sub">暂无实验记录。</p>
       <p v-if="s.replay">重放结果：收益 {{money(s.replay.profit)}}，最大回撤 {{pct(s.replay.max_drawdown)}}</p>
     </div>
