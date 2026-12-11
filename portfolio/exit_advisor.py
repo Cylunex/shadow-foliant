@@ -21,10 +21,41 @@ import _bootstrap  # noqa: F401  路径引导
 接口:run_exit_advice(target_positions=15, record_signals=True) -> dict
 """
 
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from core.action_decision import resolve_action
+
+_SNAPSHOT_SYMBOL = '_portfolio_exit_advice'
+
+
+class ExitAdviceInProgress(RuntimeError):
+    """Another web request is already refreshing the shared portfolio analysis."""
+
+
+def load_latest_exit_advice():
+    from jobs_hub import get_indicator_snapshot
+
+    return get_indicator_snapshot(_SNAPSHOT_SYMBOL)
+
+
+def refresh_exit_advice(target_positions: int):
+    from db_compat import connect
+    from jobs_hub import save_indicator_snapshot
+
+    # Use a database lock so multiple Web workers cannot start the same
+    # portfolio analysis concurrently.
+    with closing(connect()) as conn:
+        cursor = conn.execute("SELECT pg_try_advisory_xact_lock(hashtext(?))", (_SNAPSHOT_SYMBOL,))
+        if not cursor.fetchone()[0]:
+            raise ExitAdviceInProgress
+        advice = run_exit_advice(target_positions=target_positions, record_signals=True)
+        if not advice['ok'] and advice.get('status') != 'empty':
+            raise RuntimeError(advice['summary'])
+        snapshot = {**advice, 'analyzed_at': datetime.now(timezone.utc).isoformat()}
+        save_indicator_snapshot(_SNAPSHOT_SYMBOL, snapshot)
+        return snapshot
 
 
 def _holding_days(created_at) -> Optional[int]:
@@ -121,9 +152,9 @@ _ACT_TAG = {'sell': '🟢清仓', 'reduce': '🟢减仓', 'hold': '⚪持有'}
 
 def run_exit_advice(target_positions: int = 15, record_signals: bool = True) -> Dict[str, Any]:
     """对全部持仓打清仓紧迫分并排序 + 过度分散瘦身建议 + AI 整体策略。返回 {ok, items, text, ...}。"""
-    out = {'ok': False, 'items': [], 'text': '', 'summary': ''}
     from application.portfolio_daily import LIMIT, load_account_counts, position_count_line
     target_positions = min(LIMIT, max(1, int(target_positions)))
+    out = {'ok': False, 'items': [], 'text': '', 'summary': '', 'target': target_positions}
     try:
         from portfolio_db import portfolio_db
         # quantity NULL=未填数量(保留),0=清仓(DB 层已滤);同 eod_review(2026-07-17 修)
@@ -134,6 +165,7 @@ def run_exit_advice(target_positions: int = 15, record_signals: bool = True) -> 
         out['summary'] = f'持仓读取失败: {type(e).__name__}: {str(e)[:50]}'
         return out
     if not holdings:
+        out['status'] = 'empty'
         out['summary'] = '当前无持仓'
         return out
     try:
@@ -194,7 +226,7 @@ def run_exit_advice(target_positions: int = 15, record_signals: bool = True) -> 
     out['ok'] = True
     out['items'] = items
     out['n_holdings'] = n
-    out['target'] = target_positions
+    out['ai_strategy'] = ai_summary
     out['over_diversified'] = over
     out['urgent'] = urgent
     out['summary'] = position_count_line(counts, target_positions) + f'，紧迫清仓{len(urgent)}只' + ('·过度分散' if over else '')

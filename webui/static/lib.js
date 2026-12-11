@@ -65,6 +65,13 @@ export async function api(path, opts){
   return j.data
 }
 
+export async function loadHeldStockCodes(){
+  const stocks = await api('/api/portfolio/stocks')
+  const codes = stocks.map(stock => stock.code).filter(Boolean)
+  if(!codes.length) throw new Error('当前没有股票持仓')
+  return codes.join(' ')
+}
+
 export const fmt  = v => (v==null||v==='')?'—':(+v).toFixed(2)
 export const fmt4 = v => (v==null)?'—':(+v).toFixed(4)
 export const pct  = v => (v==null)?'—':((v>=0?'+':'')+(v*100).toFixed(2)+'%')

@@ -30,7 +30,7 @@ export default {
         </div>
       </div>
       <div v-if="r.err" class="err">{{r.err}}</div>
-      <div v-if="r.list.length" style="margin-top:14px">
+      <div v-if="r.list.length" class="table-wrap" tabindex="0" aria-label="历史分析记录" style="margin-top:14px">
         <table style="width:100%">
           <thead><tr>
             <th v-if="r.mode==='all'">代码</th><th>日期</th><th>股票</th><th>评级</th><th>目标价</th><th>止损</th><th>操作建议</th>
@@ -98,24 +98,24 @@ export default {
         <div v-if="u.data.by_model.length" class="row" style="gap:24px;flex-wrap:wrap;margin-top:16px;align-items:flex-start">
           <div style="flex:1;min-width:280px">
             <div class="sub" style="margin-bottom:6px">按模型</div>
-            <table style="width:100%">
+            <div class="table-wrap" tabindex="0" aria-label="按模型统计"><table>
               <thead><tr><th>provider:model</th><th style="text-align:right">调用</th><th style="text-align:right">Token</th><th style="text-align:right" title="输入缓存命中率(DeepSeek 命中约 1/10 计价)">缓存</th></tr></thead>
               <tbody><tr v-for="m in u.data.by_model" :key="m.model">
                 <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{m.model}}</td>
                 <td style="text-align:right">{{m.calls}}</td><td style="text-align:right">{{fmt(m.total_tokens)}}</td>
                 <td style="text-align:right">{{m.cache_hit_ratio!=null?(m.cache_hit_ratio*100).toFixed(0)+'%':'—'}}</td>
               </tr></tbody>
-            </table>
+            </table></div>
           </div>
           <div style="flex:1;min-width:280px">
             <div class="sub" style="margin-bottom:6px">按环节(call_type)</div>
-            <table style="width:100%">
+            <div class="table-wrap" tabindex="0" aria-label="按环节统计"><table>
               <thead><tr><th>环节</th><th style="text-align:right">调用</th><th style="text-align:right">Token</th><th style="text-align:right" title="输入缓存命中率(DeepSeek 命中约 1/10 计价)">缓存</th></tr></thead>
               <tbody><tr v-for="c in u.data.by_call_type" :key="c.call_type">
                 <td>{{c.call_type}}</td><td style="text-align:right">{{c.calls}}</td><td style="text-align:right">{{fmt(c.total_tokens)}}</td>
                 <td style="text-align:right">{{c.cache_hit_ratio!=null?(c.cache_hit_ratio*100).toFixed(0)+'%':'—'}}</td>
               </tr></tbody>
-            </table>
+            </table></div>
           </div>
         </div>
       </div>

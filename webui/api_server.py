@@ -2897,11 +2897,24 @@ def history_eval_by(dim: str = "source", days: int = 90):
 
 # ============================ 清仓决策助手 ============================
 @app.get("/api/portfolio/exit-advice")
-def portfolio_exit_advice(target: int = 10):
-    """清仓决策助手:全持仓清仓紧迫分排序 + 过度分散瘦身建议 + AI 整体策略。回答"买太多何时清"。"""
+def portfolio_exit_advice():
+    """读取最近一次手动分析的快照。"""
     try:
-        from exit_advisor import run_exit_advice
-        return _ok(run_exit_advice(target_positions=target, record_signals=True))
+        from exit_advisor import load_latest_exit_advice
+        return _ok(load_latest_exit_advice())
+    except Exception as e:
+        return _err(e)
+
+
+@app.post("/api/portfolio/exit-advice")
+def portfolio_refresh_exit_advice(target: Annotated[int, Query(ge=1)] = 10):
+    """手动分析当前持仓并记录清仓与减仓信号。"""
+    from exit_advisor import ExitAdviceInProgress, refresh_exit_advice
+
+    try:
+        return _ok(refresh_exit_advice(target))
+    except ExitAdviceInProgress:
+        return JSONResponse(_err("已有持仓分析在运行，请稍后查看结果"), status_code=409)
     except Exception as e:
         return _err(e)
 

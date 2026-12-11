@@ -1,5 +1,5 @@
 import { reactive, computed } from 'vue'
-import { api, cls } from '../lib.js'
+import { api, cls, loadHeldStockCodes } from '../lib.js'
 
 export default {
   template: `
@@ -72,7 +72,8 @@ export default {
       catch(e){ r.err=''+e }finally{ r.loading=false }
     }
     async function useHoldings(){
-      try{ const h = await api('/api/portfolio/overview'); const codes=(h.stocks||h||[]).map(x=>x.code||x.symbol).filter(Boolean); r.codesText=codes.join(' ') }
+      r.err = ''
+      try{ r.codesText = await loadHeldStockCodes() }
       catch(e){ r.err='取持仓失败: '+e }
     }
     async function useHs300(){

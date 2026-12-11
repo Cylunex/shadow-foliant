@@ -190,6 +190,7 @@ _add(
     "/api/fund/plans/import",
     "/api/fund/plan/{plan_id}/toggle",
     "/api/portfolio/snapshot",
+    "/api/portfolio/exit-advice",
     "/api/portfolio/trade-records/preview",
     "/api/portfolio/trade-records",
     "/api/market/north-refresh",

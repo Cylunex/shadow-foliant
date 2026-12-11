@@ -40,21 +40,21 @@ export default {
       </div>
       <div v-if="entry.preview" style="margin-top:12px">
         <div class="sub" style="margin-bottom:6px">批次 {{entry.preview.batch_id}} · 将录入 {{entry.preview.prepared}} 笔；请核对代码、方向、价格、数量和持仓更新选项。</div>
-        <table v-if="entry.preview.rows&&entry.preview.rows.length">
+        <div v-if="entry.preview.rows?.length" class="table-wrap" tabindex="0" aria-label="成交预览"><table>
           <thead><tr><th>时间</th><th>方向</th><th>代码</th><th>名称</th><th>价格</th><th>数量</th><th>金额</th></tr></thead>
           <tbody><tr v-for="(x,i) in entry.preview.rows" :key="i">
             <td>{{x.trade_time||'当前时间'}}</td><td :class="x.trade_type==='买入'?'red':'green'">{{x.trade_type}}</td>
             <td>{{x.code}}</td><td>{{x.name}}</td><td>{{fmt(x.price)}}</td><td>{{x.quantity}}</td><td>{{money(x.amount)}}</td>
           </tr></tbody>
-        </table>
-        <table v-if="entry.preview.effects&&entry.preview.effects.length" style="margin-top:8px">
+        </table></div>
+        <div v-if="entry.preview.effects?.length" class="table-wrap" tabindex="0" aria-label="持仓变动" style="margin-top:8px"><table>
           <thead><tr><th>代码</th><th>持仓前</th><th>持仓后</th><th>费用</th><th>现金净影响</th><th>模式</th></tr></thead>
           <tbody><tr v-for="x in entry.preview.effects" :key="'effect-'+x.row">
             <td>{{x.code}}</td><td>{{x.position_before}}</td><td>{{x.position_after}}</td>
             <td>{{money(x.fees)}}</td><td :class="cls(x.net_cash_effect)">{{money(x.net_cash_effect)}}</td>
             <td>{{x.position_effect==='record_only'?'仅记历史':'更新持仓'}}</td>
           </tr></tbody>
-        </table>
+        </table></div>
         <div v-if="entry.preview.warnings&&entry.preview.warnings.length" class="sub" style="color:var(--amber);margin-top:6px">{{entry.preview.warnings.join('；')}}</div>
         <button style="margin-top:10px" :disabled="entry.busy" @click="confirmEntry">确认录入并{{entry.update_position?'更新持仓':'仅记流水'}}</button>
       </div>
@@ -103,7 +103,7 @@ export default {
       </tbody></table>
     </div>
     <div v-if="err" class="err">{{err}}</div>
-    <table v-if="rows&&rows.length">
+    <div v-if="rows?.length" class="table-wrap" tabindex="0" aria-label="成交记录"><table>
       <thead><tr>
         <th v-for="c in cols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th>
       </tr></thead>
@@ -116,7 +116,7 @@ export default {
         <td :class="cls(x.profit_loss)">{{x.profit_loss!=null?(x.profit_loss>0?'+':'')+fmt(x.profit_loss):'—'}}</td>
         <td>{{x.source||''}}</td>
       </tr></tbody>
-    </table>
+    </table></div>
     <div v-else class="loading">暂无成交记录</div>
   </div>`,
   setup(){

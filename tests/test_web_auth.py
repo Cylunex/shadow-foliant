@@ -375,6 +375,38 @@ class WebAuthTests(unittest.TestCase):
             client.cookies.set(platform_auth.SESSION_COOKIE, admin_session.session_token)
             self.assertEqual(client.get("/api/env").status_code, 200)
 
+    def test_exit_advice_page_reads_snapshot_and_only_admin_post_refreshes_it(self):
+        from webui.api_server import app
+
+        origin = "https://stock.example.com"
+        path = "/api/portfolio/exit-advice"
+        with TestClient(app, base_url=origin) as client, patch(
+            "exit_advisor.load_latest_exit_advice", return_value=None,
+        ) as read, patch("exit_advisor.refresh_exit_advice") as refresh:
+            user = self.service.store.upsert_identity(self._claims())
+            session = self.service.store.create_session(user, ttl_seconds=300)
+            client.cookies.set(platform_auth.SESSION_COOKIE, session.session_token)
+            self.assertEqual(client.get(path).status_code, 403)
+            self.assertEqual(client.post(path, headers={"Origin": origin}).status_code, 403)
+            read.assert_not_called()
+
+            admin = self.service.store.upsert_identity(
+                self._claims(sub="admin-sub", groups=["stock-users", "stock-admins"])
+            )
+            session = self.service.store.create_session(admin, ttl_seconds=300)
+            client.cookies.set(platform_auth.SESSION_COOKIE, session.session_token)
+            self.assertEqual(client.get(f"{path}?target=9").json(), {"ok": True, "data": None})
+            read.assert_called_once_with()
+            self.assertEqual(client.post(path).status_code, 403)
+            self.assertEqual(client.post(f"{path}?target=0", headers={"Origin": origin}).status_code, 422)
+            refresh.assert_not_called()
+
+            snapshot = {"ok": True, "target": 9, "analyzed_at": "2026-12-11T02:00:00+00:00"}
+            refresh.return_value = read.return_value = snapshot
+            self.assertEqual(client.post(f"{path}?target=9", headers={"Origin": origin}).json()["data"], snapshot)
+            self.assertEqual(client.get(path).json()["data"], snapshot)
+            refresh.assert_called_once_with(9)
+
     def test_notification_history_requires_admin_and_escapes_private_content(self):
         from webui.api_server import app
         from types import SimpleNamespace

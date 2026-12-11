@@ -54,7 +54,7 @@ export default {
             <td>{{fmt4(h.cost_nav)}}</td><td>{{fmt4(h.est_nav)}}<span v-if="h.nav_date" style="color:var(--muted);font-size:11px"> {{h.nav_date.slice(5)}}</span></td>
             <td>{{money(h.mv)}}</td><td :class="cls(h.pnl_pct)">{{money(h.pnl)}}</td><td :class="cls(h.pnl_pct)">{{pct(h.pnl_pct)}}</td>
             <td :class="cls(h.daily_return)">{{h.daily_return!=null ? pct(h.daily_return/100) : '—'}}</td><td :class="cls(h.today_pnl)">{{h.today_pnl!=null ? money(h.today_pnl) : '—'}}</td>
-            <td><span class="link-del" @click="del(h.code)">移除</span></td>
+            <td><button type="button" class="ghost" :disabled="m.removing" @click="del(h)">移除</button></td>
           </tr></tbody>
         </table>
         <div v-else class="loading">暂无持有。到“流水与计划”录入实际成交回执。</div>
@@ -121,7 +121,7 @@ export default {
         <h3>定投回测</h3>
         <div class="row" style="flex-wrap:wrap">
           <div><label>每期金额</label><input type="number" v-model.number="d.amount" style="width:100px"/></div>
-          <div><label>周期</label><select v-model="d.period"><option value="monthly">每月</option><option value="biweekly">每两周</option><option value="weekly">每周</option><option value="biweekly">每两周</option><option value="daily">每日</option></select></div>
+          <div><label>周期</label><select v-model="d.period"><option value="monthly">每月</option><option value="weekly">每周</option><option value="biweekly">每两周</option><option value="daily">每日</option></select></div>
           <div v-if="d.period==='monthly'"><label>扣款日</label><input type="number" min="1" max="28" v-model.number="d.day" style="width:70px"/></div>
           <div><label>策略</label><select v-model="d.strategy"><option value="normal">普通定额</option><option value="price_position">价格位置</option><option value="value_avg">价值平均</option></select></div>
           <button :disabled="d.loading" @click="runDca">{{d.loading?'回测中…':'回测'}}</button>
@@ -370,7 +370,7 @@ export default {
   setup(){
     const tab = ref('mine')
     // —— 我的基金 ——
-    const m = reactive({ holdings:null, txns:null, err:'', loading:false, navBusy:false })
+    const m = reactive({ holdings:null, txns:null, err:'', loading:false, navBusy:false, removing:false })
     const { sortBy, arrow, sorted: sortedHoldings } = useSort(()=>m.holdings, 'mv', -1)
     const totalMv = computed(()=> (m.holdings||[]).length && !(m.holdings||[]).some(h=>h.mv!=null)?null:(m.holdings||[]).reduce((s,h)=>s+(h.mv||0),0))
     const totalCost = computed(()=> (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
@@ -398,19 +398,24 @@ export default {
         await loadMine()
       }catch(e){ t.ok=false; t.msg=''+e }finally{ t.busy=false }
     }
-    async function del(code){
-      try{ await api('/api/fund/holdings/'+code,{method:'DELETE'}); await loadMine() }catch(e){ m.err=''+e }
+    async function del(holding){
+      if(m.removing || !confirm(`移除 ${holding.name || holding.code} 的当前持有记录？历史流水会保留。`)) return
+      m.removing = true; m.err = ''
+      try{ await api('/api/fund/holdings/'+holding.code,{method:'DELETE'}); await loadMine() }
+      catch(e){ m.err=''+e }finally{ m.removing=false }
     }
     async function navRefresh(){
       m.navBusy=true; m.err=''
       try{ const r = await api('/api/fund/nav-refresh',{method:'POST'}); await loadMine() }
       catch(e){ m.err=''+e }finally{ m.navBusy=false }
     }
-    function useForTxn(){ t.code=f.code; if(f.info&&f.info.latest) t.nav=f.info.latest.unit_nav; tab.value='plans' }
+    function useForTxn(){ t.code=f.loadedCode; t.nav=f.info?.latest?.unit_nav??null; tab.value='plans' }
 
     // —— 查询 · 回测 ——
-    const f = reactive({ code:'110011', info:null, score:null, err:'', loading:false })
+    const f = reactive({ code:'110011', loadedCode:'', info:null, score:null, err:'', loading:false })
     const d = reactive({ amount:1000, period:'monthly', day:5, strategy:'normal', res:null, loading:false, cmp:null, cmpLoading:false })
+    const ap = reactive({ data:null, err:'', loading:false })
+    let queryRevision = 0
     const navc = ref(), dcac = ref()
     // —— 基金档案(重仓股/评级/基本信息,异步懒加载,不阻塞主查询)——
     const ex = reactive({ data:null, loading:false })
@@ -418,37 +423,56 @@ export default {
     const basicOf = k => (ex.data&&ex.data.basic&&ex.data.basic[k])||null
     const stars = v => { const n=Math.round(Number(v)||0); return n>0?'★'.repeat(n):'—' }
     const feeFmt = v => v==null?'—':((Number(v)<1?Number(v)*100:Number(v)).toFixed(2)+'%')  // 评级表费率为小数(0.0015=0.15%)
-    async function loadExtras(code){
+    async function loadExtras(code, revision){
       ex.loading=true; ex.data=null
-      try{ ex.data = await api('/api/fund/'+code+'/extras') }catch(e){}
-      finally{ ex.loading=false }
+      try{
+        const data = await api('/api/fund/'+code+'/extras')
+        if(revision === queryRevision) ex.data = data
+      }catch(e){}
+      finally{ if(revision === queryRevision) ex.loading=false }
     }
     async function load(){
-      f.loading=true; f.err=''; f.info=null; f.score=null; d.res=null; ex.data=null
+      if(f.loading) return
+      const code = f.code.trim()
+      if(!code){ f.err='请填写基金代码'; return }
+      const revision = ++queryRevision
+      Object.assign(f, {loadedCode:code, loading:true, err:'', info:null, score:null})
+      Object.assign(d, {res:null, loading:false, cmp:null, cmpLoading:false})
+      Object.assign(ap, {data:null, err:'', loading:false})
+      Object.assign(ex, {data:null, loading:false})
       try{
-        f.info = await api('/api/fund/'+f.code)
-        const nv = await api('/api/fund/'+f.code+'/nav')
+        f.info = await api('/api/fund/'+code)
+        const nv = await api('/api/fund/'+code+'/nav')
         await nextTick(); lineChart(navc.value, nv, 'date','nav','#26c281')
-        f.score = await api('/api/fund/'+f.code+'/score?extras=false')
-        loadExtras(f.code)   // 不 await:档案数据慢,后到后填
+        f.score = await api('/api/fund/'+code+'/score?extras=false')
+        loadExtras(code, revision)
       }catch(e){ f.err=''+e }finally{ f.loading=false }
     }
     async function runDca(){
+      const revision = queryRevision
       d.loading=true; d.res=null
       try{
-        d.res = await api('/api/fund/dca-backtest',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({code:f.code, amount:d.amount, period:d.period, strategy:d.strategy, day:d.day})})
-        if(d.res.error){ f.err=d.res.error; return }
-        if(d.res.equity_curve){ await nextTick(); lineChart(dcac.value, d.res.equity_curve,'date','value','#f5a623') }
-      }catch(e){ f.err=''+e }finally{ d.loading=false }
+        const result = await api('/api/fund/dca-backtest',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({code:f.loadedCode, amount:d.amount, period:d.period, strategy:d.strategy, day:d.day})})
+        if(revision !== queryRevision) return
+        d.res = result
+        if(result.error){ f.err=result.error; return }
+        if(result.equity_curve){
+          await nextTick()
+          if(revision === queryRevision) lineChart(dcac.value, result.equity_curve,'date','value','#f5a623')
+        }
+      }catch(e){ if(revision === queryRevision) f.err=''+e }
+      finally{ if(revision === queryRevision) d.loading=false }
     }
     async function runDcaCompare(){
+      const revision = queryRevision
       d.cmpLoading=true; d.cmp=null
       try{
         const r = await api('/api/fund/dca-compare',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({code:f.code, amount:d.amount, period:d.period, day:d.day})})
-        d.cmp = r.results
-      }catch(e){ f.err=''+e }finally{ d.cmpLoading=false }
+          body:JSON.stringify({code:f.loadedCode, amount:d.amount, period:d.period, day:d.day})})
+        if(revision === queryRevision) d.cmp = r.results
+      }catch(e){ if(revision === queryRevision) f.err=''+e }
+      finally{ if(revision === queryRevision) d.cmpLoading=false }
     }
 
     // —— 定投计划 ——
@@ -535,11 +559,14 @@ export default {
     })
 
     // —— AI 研判面板 ——
-    const ap = reactive({ data:null, err:'', loading:false })
     async function loadPanel(){
+      const revision = queryRevision
       ap.loading=true; ap.err=''; ap.data=null
-      try{ ap.data = await api('/api/fund/'+f.code+'/ai-panel',{method:'POST'}) }
-      catch(e){ ap.err=''+e }finally{ ap.loading=false }
+      try{
+        const data = await api('/api/fund/'+f.loadedCode+'/ai-panel',{method:'POST'})
+        if(revision === queryRevision) ap.data = data
+      }catch(e){ if(revision === queryRevision) ap.err=''+e }
+      finally{ if(revision === queryRevision) ap.loading=false }
     }
     // —— 基金筛选 ——
     const FUND_TYPES = ['股票型','混合型','债券型','指数型','QDII','LOF','FOF','全部']

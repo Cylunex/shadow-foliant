@@ -1,5 +1,5 @@
 import { reactive, ref, computed, onMounted } from 'vue'
-import { api, fmt, zh, cls, useSort } from '../lib.js'
+import { api, fmt, zh, cls, useSort, loadHeldStockCodes } from '../lib.js'
 import { referenceGroups } from '../selection-view.js'
 
 const INDEXES = [
@@ -19,6 +19,7 @@ const STRATS = [
 ]
 
 export default {
+  props: {canUseHoldings: Boolean},
   template: `
   <div>
     <div class="h1">🎯 选股</div>
@@ -157,7 +158,7 @@ export default {
         <div class="row">
           <div><label>配方</label><select v-model="rp.recipe"><option v-for="r in recipes" :value="r">{{r}}</option></select></div>
           <button :disabled="rp.loading" @click="runRecipe">{{rp.loading?'筛选中…':'跑配方'}}</button>
-          <button class="ghost" :disabled="rp.loading" @click="rpHoldings">用持仓</button>
+          <button v-if="canUseHoldings" class="ghost" :disabled="rp.loading" @click="rpHoldings">用持仓</button>
           <button class="ghost" :disabled="rp.loading" @click="rpHs300">用沪深300多因子Top</button>
           <span class="pill">{{rpCount}} 只候选</span>
         </div>
@@ -227,7 +228,8 @@ export default {
       catch(e){ rp.err=''+e }finally{ rp.loading=false }
     }
     async function rpHoldings(){
-      try{ const h = await api('/api/portfolio/overview'); rp.codesText=(h.stocks||h||[]).map(x=>x.code||x.symbol).filter(Boolean).join(' ') }
+      rp.err = ''
+      try{ rp.codesText = await loadHeldStockCodes() }
       catch(e){ rp.err='取持仓失败: '+e }
     }
     async function rpHs300(){

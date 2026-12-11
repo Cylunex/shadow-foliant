@@ -172,7 +172,7 @@ createApp({
           ])
         ]),
         h(IndexBar),
-        h('div',{class:'page-content'},[h(cur.value.comp)])
+        h('div',{class:'page-content'},[h(cur.value.comp, cur.value.k === 'screen' ? {canUseHoldings: Boolean(identity.value?.is_admin)} : null)])
       ]),
     ]
   }

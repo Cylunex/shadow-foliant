@@ -36,7 +36,7 @@ export default {
         <div v-if="s.ranMsg" class="sub" style="margin-top:6px">{{s.ranMsg}}</div>
       </div>
       <div v-if="s.err" class="err">{{s.err}}</div>
-      <div v-if="s.list.length" style="margin-top:12px">
+      <div v-if="s.list.length" class="table-wrap" tabindex="0" aria-label="决策信号" style="margin-top:12px">
         <table style="width:100%;font-size:13px">
           <thead><tr style="color:var(--muted)">
             <th align=left>代码/名称</th><th align=center>动作</th><th align=center>信心</th>
@@ -78,7 +78,7 @@ export default {
       </div>
       <div v-if="st.err" class="err">{{st.err}}</div>
       <div v-if="st.data" class="card" style="margin-top:12px">
-        <table v-if="st.data.buckets&&st.data.buckets.length" style="width:100%">
+        <div v-if="st.data.buckets?.length" class="table-wrap" tabindex="0" aria-label="信号胜率"><table>
           <thead><tr style="color:var(--muted)"><th align=left>{{DIMS.find(d=>d.k===st.dim)?.t}}</th><th align=right>样本</th><th align=right>命中</th><th align=right>偏差</th><th align=right>中性</th><th align=right>胜率</th><th align=right>均收益</th></tr></thead>
           <tbody>
             <tr v-for="b in st.data.buckets" :key="b.bucket" style="border-bottom:1px solid var(--bdr)">
@@ -88,7 +88,7 @@ export default {
               <td align=right :class="b.avg_ret_pct>0?'red':(b.avg_ret_pct<0?'green':'')">{{b.avg_ret_pct!=null?(b.avg_ret_pct>0?'+':'')+b.avg_ret_pct+'%':'—'}}</td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
         <div v-else class="sub">暂无已评信号。先在列表页"跑后验校验"(需信号已过持有周期 + 有足够前向K线)。</div>
       </div>
     </div>
