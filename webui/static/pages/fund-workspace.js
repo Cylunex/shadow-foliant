@@ -27,32 +27,45 @@ export default {
       <div class="card">
         <h3>{{s.trade?.occurrence_id?'定投回执':'成交记录'}}</h3>
         <button v-if="!s.trade" type="button" @click="openTrade()">记录实际成交</button>
-        <form v-else aria-label="成交回执" @input="s.preview=null" @submit.prevent="previewTrade">
+        <form v-else aria-label="成交回执" @input="clearPreview" @submit.prevent="previewTrade">
           <p v-if="s.trade.occurrence_id">{{s.trade.code}} · {{s.trade.name}} · {{s.trade.scheduled_date}} 期次 · {{s.trade.account}} / {{s.trade.channel}}</p>
           <p v-if="s.trade.occurrence_id" class="sub">计划金额 {{money(s.trade.planned_amount)}} 元。实际金额、日期、净值和份额以成交回执为准。</p>
-          <div class="row">
-            <label v-if="!s.trade.occurrence_id">基金代码<input v-model.trim="s.trade.code" required pattern="[0-9]{6}" inputmode="numeric"/></label>
-            <label v-if="!s.trade.occurrence_id">类型<select v-model="s.trade.txn_type"><option>申购</option><option>定投</option><option>赎回</option></select></label>
-            <label v-if="s.trade.txn_type!=='赎回'">实际金额（元）<input v-model="s.trade.amount" required type="number" min="0.01" step="0.01"/></label>
-            <label>成交净值<input v-model="s.trade.nav" required type="number" min="0.000001" step="0.000001"/></label>
-            <label>实际份额<input v-model="s.trade.shares" :required="!!s.trade.occurrence_id||s.trade.txn_type==='赎回'" type="number" min="0.0001" step="0.0001"/></label>
-            <label>费用（元）<input v-model="s.trade.fee" type="number" min="0" step="0.01"/></label>
-            <label>确认日<input v-model="s.trade.confirmation_date" required type="date"/></label>
-            <template v-if="s.trade.occurrence_id">
-              <label>申请日<input v-model="s.trade.application_date" required type="date"/></label>
-              <label>净值日<input v-model="s.trade.nav_date" required type="date"/></label>
-              <label>到账日<input v-model="s.trade.settlement_date" required type="date"/></label>
-            </template>
-            <label>回执编号（选填）<input v-model.trim="s.trade.external_id" maxlength="96"/></label>
-          </div>
-          <div class="row">
-            <button type="submit" :disabled="s.busy">预览成交</button>
-            <button type="button" class="ghost" :disabled="s.busy" @click="closeTrade">取消</button>
-          </div>
+          <fieldset class="fund-receipt-fields" :disabled="s.busy">
+            <div class="row">
+              <label v-if="!s.trade.occurrence_id">基金代码<input v-model.trim="s.trade.code" required pattern="[0-9]{6}" inputmode="numeric"/></label>
+              <label v-if="!s.trade.occurrence_id">类型<select v-model="s.trade.txn_type"><option>申购</option><option>定投</option><option>赎回</option></select></label>
+              <label v-if="s.trade.txn_type!=='赎回'">实际金额（元）<input v-model="s.trade.amount" required type="number" min="0.01" step="0.01"/></label>
+              <label>成交净值<input v-model="s.trade.nav" required type="number" min="0.000001" step="0.000001"/></label>
+              <label>实际份额<input v-model="s.trade.shares" :required="!!s.trade.occurrence_id||s.trade.txn_type==='赎回'" type="number" min="0.0001" step="0.0001"/></label>
+              <label>费用（元）<input v-model="s.trade.fee" type="number" min="0" step="0.01"/></label>
+              <label>确认日<input v-model="s.trade.confirmation_date" required type="date"/></label>
+              <template v-if="s.trade.occurrence_id">
+                <label>申请日<input v-model="s.trade.application_date" required type="date"/></label>
+                <label>净值日<input v-model="s.trade.nav_date" required type="date"/></label>
+                <label>到账日<input v-model="s.trade.settlement_date" required type="date"/></label>
+              </template>
+              <label>回执编号（选填）<input v-model.trim="s.trade.external_id" maxlength="96"/></label>
+            </div>
+            <div v-if="s.trade.occurrence_id" class="row">
+              <button v-if="s.trade.scheduled_date" type="button" class="ghost"
+                :disabled="s.trade.application_date===s.trade.scheduled_date"
+                @click="copyReceiptDate('application_date',s.trade.scheduled_date)">申请日同计划日</button>
+              <button type="button" class="ghost"
+                :disabled="!s.trade.application_date||s.trade.nav_date===s.trade.application_date"
+                @click="copyReceiptDate('nav_date',s.trade.application_date)">净值日同申请日</button>
+              <button type="button" class="ghost"
+                :disabled="!s.trade.confirmation_date||s.trade.settlement_date===s.trade.confirmation_date"
+                @click="copyReceiptDate('settlement_date',s.trade.confirmation_date)">到账日同确认日</button>
+            </div>
+            <div class="row">
+              <button type="submit" :disabled="s.busy">预览成交</button>
+              <button type="button" class="ghost" :disabled="s.busy" @click="closeTrade">取消</button>
+            </div>
+          </fieldset>
         </form>
         <details v-if="!s.trade" @toggle="clearPreview">
           <summary>批量导入成交</summary>
-          <textarea v-model="s.rowsText" @input="s.preview=null" rows="8" style="width:100%;box-sizing:border-box" aria-label="成交流水 JSON"></textarea>
+          <textarea v-model="s.rowsText" @input="clearPreview" :disabled="s.busy" rows="8" style="width:100%;box-sizing:border-box" aria-label="成交流水 JSON"></textarea>
           <button type="button" :disabled="s.busy" @click="previewImport">预览导入</button>
         </details>
         <template v-if="s.preview">
@@ -146,6 +159,10 @@ export default {
       })
     }
     function clearPreview(){s.preview=null;s.previewRows=null}
+    function copyReceiptDate(field,date){
+      s.trade[field]=date
+      clearPreview()
+    }
     function openTrade(occurrence,prefill){
       clearPreview()
       s.trade={
@@ -207,6 +224,6 @@ export default {
     },{immediate:true})
     watch(()=>props.tradePrefill,value=>{if(value)openTrade(undefined,value)})
     expose({reload})
-    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}
+    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,copyReceiptDate,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}
   }
 }

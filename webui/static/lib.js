@@ -157,34 +157,46 @@ export function lineChart(el, data, xKey, yKey, color){
 
 export function stockHistoryChart(el, data){
   if(!el || !window.echarts)return
-  const prices=data.map(row=>[row.open,row.close,row.low,row.high])
-  if(!prices.some(values=>values.every(Number.isFinite))){
-    lineChart(el,data,'date','close')
-    return
-  }
-  const dates=data.map(row=>row.date)
+  const rows=data.filter(row=>row&&typeof row.date==='string'&&Number.isFinite(row.close))
+  const candles=rows.map(({open,close,low,high})=>{
+    if(![open,close,low,high].every(Number.isFinite)||low>Math.min(open,close)||high<Math.max(open,close))return null
+    return [open,close,low,high]
+  })
+  const hasCandles=candles.some(Boolean)
+  const dates=rows.map(row=>row.date)
   const muted=_cv('--muted','#8b93ad'), line=_cv('--line','#2a3350')
   const up=_cv('--danger','#e05353'), down=_cv('--success','#26c281')
-  const hasVolume=data.some(row=>Number.isFinite(row.volume))
+  const validVolume=row=>Number.isFinite(row.volume)&&row.volume>=0
+  const hasVolume=rows.some(validVolume)
   const xAxis={type:'category',data:dates,axisLabel:{color:muted},axisLine:{lineStyle:{color:line}}}
   const yAxis={type:'value',scale:true,axisLabel:{color:muted},splitLine:{lineStyle:{color:line}}}
-  const series=[{
-    name:'日 K',type:'candlestick',data:prices.map(values=>values.every(Number.isFinite)?values:'-'),
+  const series=[]
+  if(hasCandles)series.push({
+    name:'日 K',type:'candlestick',data:candles.map(values=>values??'-'),
     itemStyle:{color:up,color0:down,borderColor:up,borderColor0:down},
-  }]
-  for(const [window,color] of [[5,'#e4a839'],[20,'#8a88e5'],[60,'#51a6dd']]){
-    if(data.length<window)continue
+  })
+  if(!hasCandles||candles.some(value=>value===null))series.push({
+    name:hasCandles?'仅有收盘价':'收盘价',
+    type:hasCandles?'scatter':'line',
+    data:rows.map((row,index)=>candles[index]?null:row.close),
+    itemStyle:{color:_cv('--accent','#4f7cff')},
+  })
+  for(const [period,color] of [[5,'#e4a839'],[20,'#8a88e5'],[60,'#51a6dd']]){
+    if(rows.length<period)continue
     series.push({
-      name:'MA'+window,type:'line',showSymbol:false,
-      data:data.map((_,index)=>index+1<window?null:data.slice(index+1-window,index+1)
-        .reduce((sum,row)=>sum+row.close,0)/window),
+      name:'MA'+period,type:'line',showSymbol:false,
+      data:rows.map((_,index)=>index+1<period?null:rows.slice(index+1-period,index+1)
+        .reduce((sum,row)=>sum+row.close,0)/period),
       lineStyle:{color,width:1},
     })
   }
   if(hasVolume)series.push({
     name:'成交量（股）',type:'bar',xAxisIndex:1,yAxisIndex:1,
-    data:data.map(row=>Number.isFinite(row.volume)?{value:row.volume,
-      itemStyle:{color:row.close>=row.open?up:down}}:null),
+    data:rows.map(row=>{
+      if(!validVolume(row))return null
+      const color=!Number.isFinite(row.open)||row.close===row.open?muted:row.close>row.open?up:down
+      return {value:row.volume,itemStyle:{color}}
+    }),
   })
   const chart=_inst(el)
   chart.setOption({

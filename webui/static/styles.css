@@ -141,6 +141,7 @@ table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}th,td{
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
 
 /* Research evidence: original text and times remain readable on narrow screens. */
+.fund-receipt-fields{min-width:0;margin:0;padding:0;border:0}
 .research-evidence,.evidence-editor{min-width:0;overflow-wrap:anywhere}
 .evidence-editor{margin:14px 0;padding:12px;border:1px solid var(--line);border-radius:10px}
 .evidence-editor label{display:block;margin:10px 0;min-width:0}
