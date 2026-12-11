@@ -170,22 +170,37 @@ createApp({
             class:['nav-item',{active:cur.value.k===it.k}],title:collapsed.value?it.t:'',onClick:()=>go(it)
           },[iconNode(it.icon),h('span',{class:'nav-copy'},[h('b',it.t),h('small',it.desc)])]))
         ]))),
-        h('div',{class:'sidebar-footer'},[
-          identity.value?.is_admin ? h('a',{class:'nav-item',href:'notifications'},'通知记录') : null,
-          h('div',{class:'runtime-state'},[
+        h('details',{class:'sidebar-footer',
+          onFocusout:event=>{
+            if(!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open=false
+          },
+          onKeydown:event=>{
+            if(event.key!=='Escape'||!event.currentTarget.open)return
+            event.preventDefault()
+            event.currentTarget.open=false
+            event.currentTarget.querySelector('summary').focus()
+          },
+        },[
+          h('summary',{class:'runtime-state','aria-label':'账户和服务状态',title:'账户和服务状态'},[
             h('span',{class:['status-dot',health.value?.status==='ok'?'ready':'offline']}),
             h('span',{class:'runtime-copy'},[
               h('b',health.value?.status==='ok'?'服务正常':'连接不可用'),
               h('small',identity.value?.display_name || identity.value?.username || '已登录'),
-            ])
+            ]),
+            h('span',{'aria-hidden':'true'},'⋯'),
           ]),
-          h('button',{class:'theme-switch',onClick:toggleTheme,title:'切换明暗主题'},theme.value==='dark'?'☾':'☀'),
-          h('form',{method:'post',action:'/auth/logout'},[
-            h('button',{class:'theme-switch',type:'submit',title:'退出本站'},'退出')
-          ]),
-          h('form',{method:'post',action:'/auth/logout/all'},[
-            h('button',{class:'theme-switch',type:'submit',title:'退出全部 Shadow 应用'},'全退')
-          ]),
+          h('div',{class:'sidebar-footer-panel'},[
+            h('p',[h('b',identity.value?.display_name || identity.value?.username || '已登录'),
+              h('small',health.value?.status==='ok'?'服务正常':'连接不可用')]),
+            identity.value?.is_admin ? h('a',{class:'sidebar-footer-action',href:'notifications'},'通知记录') : null,
+            h('button',{class:'sidebar-footer-action',type:'button',onClick:toggleTheme},theme.value==='dark'?'使用浅色主题':'使用深色主题'),
+            h('form',{method:'post',action:'/auth/logout'},[
+              h('button',{class:'sidebar-footer-action',type:'submit'},'退出本站')
+            ]),
+            h('form',{method:'post',action:'/auth/logout/all'},[
+              h('button',{class:'sidebar-footer-action',type:'submit'},'退出全部 Shadow 应用')
+            ]),
+          ])
         ])
       ]),
       h('main',{class:['main',{expanded:collapsed.value}]},[
