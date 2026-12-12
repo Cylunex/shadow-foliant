@@ -550,7 +550,52 @@ def _save(cur, kind, key, payload):
 def save(kind, key, payload):
     with transaction(True) as cur:
         _save(cur, kind, key, payload)
+        if kind == "experiment":
+            summary = {"code": payload["code"], "created_at": payload["created_at"],
+                       "config": {k: payload["config"].get(k) for k in ("strategy", "start", "end")},
+                       "result": {k: payload["result"].get(k) for k in ("status", "profit", "profit_pct", "max_drawdown")}}
+            _save(cur, "experiment_summary", key, summary)
     return payload
+
+
+def saved_item(kind, key):
+    with transaction() as cur:
+        cur.execute("SELECT payload FROM fund_workspace WHERE kind=? AND item_key=?", (kind, key))
+        row = cur.fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def experiment_page(after="", limit=25):
+    """Use the existing (kind, item_key) index for legacy and new experiments."""
+    if not 1 <= limit <= 100:
+        raise ValueError("每页实验数须在 1 到 100 之间")
+    # Historical rows may predate the compact summary. Project only the requested page in SQL.
+    document = "COALESCE(s.payload, e.payload)"
+    if _db().is_postgres():
+        document = f"CAST({document} AS JSONB)"
+    # Both engines support JSON text extraction. Only this small projection crosses the DB boundary.
+    keys = (("code",), ("created_at",), ("config", "strategy"), ("config", "start"), ("config", "end"),
+            ("result", "status"), ("result", "profit"), ("result", "profit_pct"), ("result", "max_drawdown"))
+    fields = [document + "".join("->'" + key + "'" for key in path[:-1]) + "->>'" + path[-1] + "'"
+              for path in keys]
+    with transaction() as cur:
+        cur.execute(f"SELECT e.item_key, {', '.join(fields)} FROM fund_workspace e "
+                    "LEFT JOIN fund_workspace s ON s.kind='experiment_summary' AND s.item_key=e.item_key "
+                    "WHERE e.kind='experiment' AND e.item_key>? ORDER BY e.item_key LIMIT ?", (after, limit + 1))
+        rows = cur.fetchall()
+    items = []
+    for key, code, created, strategy, start, end, state, profit, pct, drawdown in rows[:limit]:
+        metrics = {name: float(value) if value is not None else None
+                   for name, value in (("profit", profit), ("profit_pct", pct), ("max_drawdown", drawdown))}
+        items.append({"experiment_id": key, "code": code, "created_at": created,
+                      "config": {"strategy": strategy or "normal", "start": start, "end": end},
+                      "result": {"status": state, **metrics}})
+    return {"items": items, "next_cursor": items[-1]["experiment_id"] if len(rows) > limit else None}
+
+
+def valuation_profiles(holdings):
+    profiles = {p["code"]: p for p in list_saved("profile")} if holdings else {}
+    return [{**h, "profile": profiles.get(h["code"], {})} for h in holdings]
 
 
 def list_saved(kind):

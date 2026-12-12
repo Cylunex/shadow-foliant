@@ -93,6 +93,7 @@ def calculate_fund_pnl(holdings: List[Dict], nav_cache: Dict[str, Dict],
                        snap_date: str) -> Dict:
     """按份额×净值差精算；滞后净值只计市值，不冒充当日收益。"""
     from fund.fund_contracts import daily_result
+    from fund.fund_currency import daily_cny, to_cny
     total_count = valued_count = fresh_count = 0
     fund_mv = fund_daily_pnl = fund_prev_mv = 0.
     for h in holdings or []:
@@ -101,9 +102,15 @@ def calculate_fund_pnl(holdings: List[Dict], nav_cache: Dict[str, Dict],
         code=str(h.get('code') or '').zfill(6)
         transactions=h.get('day_transactions',[])
         r=daily_result(h,nav_cache.get(code,{}),snap_date,transactions)
-        if r['mv'] is not None: valued_count+=1; fund_mv+=r['mv']
-        if r['today_pnl'] is not None:
-            fresh_count+=1; fund_daily_pnl+=r['today_pnl']; fund_prev_mv+=r['previous_value'] or 0
+        mv = to_cny(r['mv'], h.get('profile'), r['nav_date'])
+        pnl, opening = daily_cny(r, nav_cache.get(code, {}), h.get('profile'))
+        if mv is not None:
+            valued_count += 1
+            fund_mv += mv
+        if pnl is not None:
+            fresh_count += 1
+            fund_daily_pnl += pnl
+            fund_prev_mv += opening or 0
     return {'fund_count':valued_count,'fund_total_count':total_count,'fund_fresh_count':fresh_count,
             'fund_mv':round(fund_mv,2),'fund_daily_pnl':round(fund_daily_pnl,2),
             'fund_daily_pct':round(fund_daily_pnl/fund_prev_mv*100,4) if fund_prev_mv else 0.}
@@ -308,6 +315,7 @@ def upsert_fund_pnl(snap_date: str, fund_count: int, fund_mv: float,
 def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
     """Refresh recent partial days only when dated books and verified NAVs agree."""
     from datetime import date, timedelta
+    import json
 
     from fund import fund_ledger
     import fund_db
@@ -324,6 +332,10 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
                          AND COALESCE(p.fund_fresh_count,0)<p.fund_total_count
                        ORDER BY p.snap_date DESC""", (lower, before_date))
         dates = cur.fetchall()
+        profiles = {}
+        if dates:
+            cur.execute("SELECT item_key,payload FROM fund_workspace WHERE kind='profile'")
+            profiles = {code: json.loads(payload) for code, payload in cur.fetchall()}
     finally:
         conn.close()
 
@@ -331,7 +343,6 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
     for day, total, captured in dates:
         day = str(day)[:10]
         if captured:
-            import json
             holdings = json.loads(captured)["holdings"]
         else:
             book = fund_ledger.read(as_of=day)
@@ -349,6 +360,8 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
                     item["day_transactions"].append(event)
             holdings = list(by_code.values())
         navs = fund_db.get_nav_pairs([h["code"] for h in holdings], upto_date=day)
+        for h in holdings:
+            h["profile"] = profiles.get(h["code"], {})
         result = calculate_fund_pnl(holdings, navs, day)
         if result["fund_total_count"] == total and upsert_fund_pnl(day, **result, only_improve=True):
             updated[day] = result

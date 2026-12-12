@@ -906,6 +906,28 @@ class PortfolioDBPG:
                 return (new_q, (float(old_c) if old_c else None), new_q - old_q)
             raise ValueError('trade_no_position')
 
+    def daily_trade_cashflows(self, start=None, end=None):
+        """Net stock purchases by Shanghai date over (start, end], before any UI pagination."""
+        from datetime import date, time, timedelta
+
+        conditions = ["trade_type IN ('买入','卖出')"]
+        params = []
+        for boundary, operator in ((start, ">="), (end, "<")):
+            if boundary is not None:
+                midnight = date.fromisoformat(boundary) + timedelta(days=1)
+                params.append(datetime.combine(midnight, time.min, ZoneInfo("Asia/Shanghai")))
+                conditions.append(f"trade_time {operator} %s")
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"""SELECT (trade_time AT TIME ZONE 'Asia/Shanghai')::date,
+                    CASE WHEN bool_and(amount IS NOT NULL AND amount > 0 AND amount < 'Infinity'::float8)
+                         THEN SUM(CASE WHEN trade_type='买入' THEN amount ELSE -amount END) END
+                    FROM trade_records WHERE {' AND '.join(conditions)} GROUP BY 1 ORDER BY 1""", params)
+                return cur.fetchall()
+        finally:
+            conn.close()
+
     def get_trades(self, code: Optional[str] = None, limit: int = 200, *, trade_id: Optional[int] = None,
                    before: Optional[Tuple[datetime, int]] = None, query: str = "",
                    from_time: datetime | None = None, until_time: datetime | None = None,

@@ -24,9 +24,19 @@
 提示，不删除异常区间再拼接漂亮曲线。较短样本仍不计算年化波动或夏普。指数首末日期
 未与持仓快照对齐时不输出超额收益，不能把旧指数收盘与更新的组合市值相比。
 
+成交按上海业务日直接在数据库内按日聚合，统计覆盖两个快照之间的全部买卖。
+
 计算口径参考 [Portfolio Performance 的现金流与收益说明](https://help.portfolio-performance.info/en/concepts/performance/time-weighted/)
 及 [Empyrical 的累计收益回撤计算](https://github.com/quantopian/empyrical/blob/master/empyrical/stats.py)，
 未复制第三方实现或新增依赖。
+
+## 模拟成交与模拟估值
+
+组合回测在开盘按可用现金和仓位买入，买单容量采用上一根已完成日线的成交额估算。
+日内止盈、止损与到期卖出的款项下一次开盘才参与买入。开盘触及涨停时采用保守假设，跳过该笔买入。
+期末可卖持仓按收盘价清算，当天买入或不能成交的持仓保留市值。模拟参考了
+[LEAN 的数据时间边界](https://www.quantconnect.com/docs/v2/writing-algorithms/key-concepts/time-modeling/timeslices)
+和 [Backtrader 的订单撮合规则](https://www.backtrader.com/docu/order-creation-execution/order-creation-execution/)。
 
 ## 运维
 

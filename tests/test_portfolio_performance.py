@@ -73,15 +73,15 @@ def test_xirr_and_summary_use_the_same_opening_and_closing_window():
         assert performance.summary()['xirr_pct'] == 10
 
 
-def test_trade_adjustments_are_not_cash_and_read_failure_is_not_zero_flow():
-    with patch('portfolio_db.portfolio_db.get_trades', return_value=[
-        {'trade_time':'2026-01-01', 'trade_type':'调整', 'amount':'非现金'},
-        {'trade_time':'2026-01-01', 'trade_type':'买入', 'amount':20},
-        {'trade_time':'2026-01-02', 'trade_type':'卖出', 'amount':10},
+def test_daily_cashflows_drive_both_metrics_and_read_failures_are_unknown():
+    from datetime import date
+
+    with patch('portfolio_db.portfolio_db.daily_trade_cashflows', return_value=[
+        (date(2026, 1, 1), 20), (date(2026, 1, 2), -10),
     ]):
         assert performance._flows_from_trades() == (
             {'2026-01-01':20, '2026-01-02':-10}, [('2026-01-01',-20), ('2026-01-02',10)])
-    with patch('portfolio_db.portfolio_db.get_trades', side_effect=RuntimeError('offline')), \
+    with patch('portfolio_db.portfolio_db.daily_trade_cashflows', side_effect=RuntimeError('offline')), \
             patch('portfolio_snapshot.get_snapshots', return_value=[
                 {'snap_date':'2026-01-01', 'total_mv':100}, {'snap_date':'2026-01-02', 'total_mv':110}]), \
             patch.object(performance, 'attribution', return_value={}):
@@ -90,23 +90,16 @@ def test_trade_adjustments_are_not_cash_and_read_failure_is_not_zero_flow():
         assert report['warnings']
 
 
-def test_missing_amount_outside_snapshot_window_does_not_poison_window():
-    rows = [
-        {'trade_time':'2025-12-01', 'trade_type':'卖出', 'amount':None},
-        {'trade_time':'2026-01-01', 'trade_type':'买入', 'amount':None},
-        {'trade_time':'2026-01-02', 'trade_type':'买入', 'amount':10},
-        {'trade_time':'2026-02-01', 'trade_type':'卖出', 'amount':None},
-    ]
-    with patch('portfolio_db.portfolio_db.get_trades', return_value=rows):
-        assert performance._flows_from_trades('2026-01-01', '2026-01-31') == (
-            {'2026-01-02':10}, [('2026-01-02',-10)])
-        assert performance._flows_from_trades('2025-11-01', '2026-01-31') == (None, None)
+def test_benchmark_and_summary_read_the_same_cashflow_window():
+    from datetime import date
+    rows = [(date(2026, 1, 2), 10)]
     snaps = [{'snap_date':'2026-01-01', 'total_mv':100}, {'snap_date':'2026-01-03', 'total_mv':110}]
-    with patch('portfolio_db.portfolio_db.get_trades', return_value=rows), \
+    with patch('portfolio_db.portfolio_db.daily_trade_cashflows', return_value=rows) as read, \
             patch('portfolio_snapshot.get_snapshots', return_value=snaps), \
             patch.object(performance, 'attribution', return_value={}):
         assert performance.summary()['twr']['twr_pct'] == 0
         assert benchmark._portfolio_cum_series() == [('2026-01-01', 0), ('2026-01-03', 0)]
+        assert all(call.args == ('2026-01-01', '2026-01-03') for call in read.call_args_list)
 
 
 def test_stale_or_missing_benchmark_endpoint_cannot_report_excess():

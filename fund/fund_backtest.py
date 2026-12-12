@@ -122,11 +122,15 @@ def simulate(
     )
     shares = cash = contributed = spent = fees = units = 0.0
     previous = 0.0
+    planned_periods = 0
+    previous_position = 0.0
+    previous_publication = None
     neutral = 1.0
     trades, curve, cashflows, receivables, lots = [], [], [], [], []
     events = frame.attrs.get("actions", {}).get("events", [])
     for d, row in f.iterrows():
         key, nav = d.strftime("%Y-%m-%d"), float(row.unit_nav)
+        opening_cash = cash
         # Existing shares receive the event; today's new subscription does not.
         cash_div = shares * float(row.cash_dividend)
         shares *= float(row.split_ratio)
@@ -161,6 +165,7 @@ def simulate(
             cashflows.append((d, -inflow))
         target = amount
         if key in due:
+            planned_periods += len(due[key])
             mult = 1.0
             if strategy in ("valuation", "price_position"):
                 p = None
@@ -182,8 +187,14 @@ def simulate(
                 mult = valuation_multiplier(p) if p is not None else 1.0
                 target = amount * mult
             elif strategy == "value_avg":
-                target = max(0, amount * (len(trades) + 1) - shares * nav)
-            gross = float(decimal(min(target * len(due[key]), max_buy, cash)))
+                if previous_position and previous_publication is not None and (
+                    pd.isna(previous_publication) or instant(previous_publication) > instant(key + "T15:00:00+08:00")
+                ):
+                    return {"status": "partial", "date": key, "error": "前次持仓估值在申购时尚未披露"}
+                target = max(0, amount * planned_periods - previous_position)
+            requested = target if strategy == "value_avg" else target * len(due[key])
+            available = min(cash, opening_cash + inflow) if strategy == "value_avg" else cash
+            gross = float(decimal(min(requested, max_buy, available)))
             fee = float(
                 decimal(
                     gross * fee_rate
@@ -206,6 +217,7 @@ def simulate(
                     "date": key,
                     "nav": nav,
                     "amount": round(actual, 2),
+                    "order_amount": gross,
                     "fee": fee,
                     "shares": sh,
                     "cum_shares": shares,
@@ -215,6 +227,9 @@ def simulate(
                     "scheduled_dates": [x["scheduled_date"] for x in due[key]],
                 }
             )
+        previous_position = shares * nav
+        if "published_at" in row:
+            previous_publication = pd.NaT if pd.isna(row.published_at) else row.published_at
         equity = shares * nav + cash + sum(x["amount"] for x in receivables)
         if previous > 0:
             neutral *= max(0, (equity - inflow) / previous)
@@ -339,6 +354,8 @@ def simulate(
             "pit_status": "用户提供可知时间，未自动认定历史独立验证"
             if strategy == "valuation"
             else "固定日程或前一观察日信号",
+            "value_avg_valuation": "上次观察日收盘持仓市值；无逐日披露时间时假设下一观察日申购前已披露"
+            if strategy == "value_avg" else None,
             "execution": "scheduled_end_of_day_nav",
             "operations_fees": "included_in_nav",
             "unknown_dividend_payment": "receivable_not_spendable",

@@ -83,3 +83,32 @@ def test_read_performance_keeps_unmatured_nominations_and_executes_only_select(t
     assert result['daily'][0]['nomination_count'] == 1
     assert result['daily'][0]['matured_count'] == 0
     assert all(s.lstrip().startswith('SELECT') for s in statements)
+
+
+def test_benchmark_comparison_requires_exact_open_close_from_one_index_snapshot():
+    day = "2026-10-21"
+    rows = [row(), row('b', strategy_id='formal_local_fusion_top5', return_pct=4)]
+    result = report(rows, benchmark_bars=[{day:(100, 103)}])
+    assert result['benchmark_status'] == 'complete'
+    pair = result['top5_vs_top15'][0]
+    assert (pair['top5_excess_pct'], pair['top15_excess_pct'], pair['benchmark_return_pct']) == (1, -1, 3)
+    assert [(c['benchmark_return_pct'], c['excess_return_pct']) for c in result['daily']] == [(3,-1),(3,1)]
+    for bars in [{}, {day:(float('nan'),103)}, {day:(None,103)}]:
+        missing = report(rows, benchmark_bars=[bars])
+        assert missing['benchmark_status'] == 'unavailable'
+        assert all(r['excess_return_pct'] is None for r in missing['daily'])
+    rows = [row(exit_date="2026-10-22")]
+    assert report(rows, benchmark_bars=[{day:(100,103)}, {"2026-10-22":(104,105)}])['benchmark_status'] == 'unavailable'
+
+
+def test_index_reader_uses_only_the_index_cache(tmp_path, monkeypatch):
+    import pandas as pd
+    from data import datahub
+    from scripts.selection_performance import cached_benchmark_bars
+
+    monkeypatch.setattr(datahub, '_KLINE_DIR', str(tmp_path))
+    monkeypatch.setattr(datahub, '_route', lambda *a, **kw: pytest.fail("unexpected network call"))
+    frame = pd.DataFrame({'Open':[100.], 'Close':[103.]}, index=pd.to_datetime(['2026-10-21']))
+    frame.to_pickle(tmp_path/'000300_1y_idx.pkl')
+    pd.concat([frame, frame]).to_pickle(tmp_path/'000300_3y_idx.pkl')
+    assert cached_benchmark_bars() == [{'2026-10-21': (100, 103)}]

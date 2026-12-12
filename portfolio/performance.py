@@ -195,30 +195,15 @@ def risk_metrics(equity: List[Tuple[str, float]], flows: Dict[str, float] = None
 
 def _flows_from_trades(start=None, end=None) -> Tuple[Optional[Dict[str, float]], Optional[List[Tuple[str, float]]]]:
     """读取 (start, end] 内买卖资金流；缺失/异常不能冒充无成交。"""
-    from datetime import date
-    daily: Dict[str, float] = {}
-    xcf: List[Tuple[str, float]] = []
     try:
         from portfolio_db import portfolio_db
-        for t in (portfolio_db.get_trades(limit=10000) or []):
-            kind = t.get("trade_type")
-            if kind not in {"买入", "卖出"}:
-                continue
-            d = _d(t.get("trade_time"))
-            d = date.fromisoformat(d).isoformat()
-            if (start is not None and d <= start) or (end is not None and d > end):
-                continue
-            amt = float(t.get("amount") or 0)
-            if not d or not math.isfinite(amt) or amt <= 0:
-                raise ValueError("invalid_trade_cash_flow")
-            is_sell = kind == "卖出"
-            # TWR 口径:买入=注资(+),卖出=抽资(-)
-            daily[d] = daily.get(d, 0.0) + (-amt if is_sell else amt)
-            # XIRR 口径:买入=出钱(-),卖出=收钱(+)
-            xcf.append((d, amt if is_sell else -amt))
+        daily = {day.isoformat(): float(amount)
+                 for day, amount in portfolio_db.daily_trade_cashflows(start, end)}
+        if any(not math.isfinite(amount) for amount in daily.values()):
+            return None, None
+        return daily, [(day, -amount) for day, amount in daily.items()]
     except Exception:
         return None, None
-    return daily, xcf
 
 
 def attribution() -> dict:

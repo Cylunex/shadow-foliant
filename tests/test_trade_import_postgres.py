@@ -119,3 +119,19 @@ def test_mobile_capture_matches_manual_fill_before_applying_positions(database, 
     assert len(records) == 3
     assert next(row for row in records if row['trade_type'] == '卖出')['source'] == 'skill:manual'
     assert db.get_all_stocks()[0]['quantity'] == 200
+
+
+def test_daily_cashflows_include_all_trades_and_validate_only_the_window(database):
+    from datetime import date
+
+    db, connect = database
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""INSERT INTO trade_records(stock_code,trade_type,amount,trade_time)
+            VALUES ('600001','买入',10,'2025-03-04 00:01:00+08'),('600001','调整',NULL,'2025-03-04 11:00+08'),
+                   ('600001','买入',NULL,'2025-03-03 23:59+08'),('600001','卖出',NULL,'2025-03-06 00:00+08')""")
+        cur.execute("""INSERT INTO trade_records(stock_code,trade_type,amount,trade_time)
+            SELECT '600001',CASE WHEN i%2=0 THEN '买入' ELSE '卖出' END,1,'2025-03-05 10:00+08'::timestamptz
+            FROM generate_series(1,10000) AS i""")
+    assert db.daily_trade_cashflows('2025-03-03', '2025-03-05') == [
+        (date(2025, 3, 4), 10), (date(2025, 3, 5), 0)]
+    assert db.daily_trade_cashflows('2025-03-05', '2025-03-06') == [(date(2025, 3, 6), None)]

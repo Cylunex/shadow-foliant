@@ -33,28 +33,26 @@ class LedgerRequest(BaseModel):
 def workspace():
     from fund import fund_service as service, fund_ledger as ledger
 
-    return call(
-        lambda: {
+    def read():
+        page = ledger.experiment_page()
+        return {
             "overview": service.holdings_snapshot(),
-            "experiments": [
-                {
-                    "code": r["code"],
-                    "config": r["config"],
-                    "created_at": r["created_at"],
-                    "experiment_id": r["result"]["experiment_id"],
-                    "result": {
-                        k: r["result"].get(k)
-                        for k in ("profit", "profit_pct", "max_drawdown", "status")
-                    },
-                }
-                for r in ledger.list_saved("experiment")
-            ],
+            "experiments": page["items"],
+            "experiment_cursor": page["next_cursor"],
             "profiles": ledger.list_saved("profile"),
             "targets": ledger.list_saved("targets"),
             "weekly_reviews": ledger.list_saved("weekly_review")
             + ledger.list_saved("weekly_review_pending"),
         }
-    )
+
+    return call(read)
+
+
+@router.get("/experiments")
+def experiments(after: str = ""):
+    from fund.fund_ledger import experiment_page
+
+    return call(experiment_page, after)
 
 
 @router.post("/ledger/preview")

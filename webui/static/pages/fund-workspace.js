@@ -87,7 +87,9 @@ export default {
       <div v-if="experiments.length" class="table-wrap" tabindex="0" aria-label="保存的定投实验"><table><thead><tr><th>基金</th><th>策略</th><th>区间</th><th>收益</th><th>回撤</th><th></th></tr></thead>
         <tbody><tr v-for="r in experiments" :key="r.experiment_id"><td>{{r.code}}</td><td>{{r.config.strategy}}</td><td>{{r.config.start||'全部'}}～{{r.config.end||'最新'}}</td><td>{{pct(r.result.profit_pct)}}</td><td>{{pct(r.result.max_drawdown)}}</td><td><button @click="replay(r)">重放</button></td></tr></tbody></table></div>
       <p v-else class="sub">暂无实验记录。</p>
-      <p v-if="s.replay">重放结果：收益 {{money(s.replay.profit)}}，最大回撤 {{pct(s.replay.max_drawdown)}}</p>
+      <button v-if="s.workspace?.experiment_cursor" :disabled="s.busy" @click="moreExperiments">加载更多实验</button>
+      <p v-if="s.replay?.error">{{s.replay.error}}</p>
+      <p v-else-if="s.replay">重放结果：收益 {{money(s.replay.profit)}}，最大回撤 {{pct(s.replay.max_drawdown)}}</p>
     </div>
     <div v-if="mode==='research'" class="card"><h3>基金研究档案</h3>
       <div class="row"><input v-model="s.code" placeholder="六位基金代码" aria-label="研究基金代码"/><button :disabled="s.busy" @click="research(false)">查看档案</button><button class="ghost" :disabled="s.busy" @click="research(true)">更新披露资料</button></div>
@@ -199,6 +201,13 @@ export default {
     async function cancel(r){await action(async()=>{await post('occurrences/'+r.occurrence_id+'/status',{status:'cancelled'});s.workspace=await api('/api/fund/workspace')})}
     async function migrationPreview(){await action(async()=>{const rows=JSON.parse(s.openingsText);s.migration=await post('migration/preview',{rows});s.migrationRows=JSON.stringify(rows)})}
     async function migrationCommit(){await action(async()=>{if(JSON.stringify(JSON.parse(s.openingsText))!==s.migrationRows)throw Error('期初余额已修改，请重新预览');await post('migration/commit',{rows:JSON.parse(s.migrationRows),expected_version:s.migration.version});s.migration=null;s.message='期初余额已确认';emit('refresh')})}
+    async function moreExperiments(){
+      await action(async()=>{
+        const page=await api('/api/fund/experiments?after='+encodeURIComponent(s.workspace.experiment_cursor))
+        s.workspace.experiments.push(...page.items)
+        s.workspace.experiment_cursor=page.next_cursor
+      })
+    }
     async function replay(r){await action(async()=>{s.replay=await post('experiments/'+r.experiment_id+'/replay',{})})}
     async function research(refresh){await action(async()=>{s.research=await api('/api/fund/research/'+encodeURIComponent(s.code)+'?refresh='+refresh)})}
     async function saveProfile(){await action(async()=>{await post('profiles/'+s.code,{fields:JSON.parse(s.profileText)},'PUT');s.message='产品字段已保存，来源标记为人工核实'})}
@@ -224,6 +233,6 @@ export default {
     },{immediate:true})
     watch(()=>props.tradePrefill,value=>{if(value)openTrade(undefined,value)})
     expose({reload})
-    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,copyReceiptDate,cancel,migrationPreview,migrationCommit,replay,research,saveProfile,rebalance}
+    return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,copyReceiptDate,cancel,migrationPreview,migrationCommit,moreExperiments,replay,research,saveProfile,rebalance}
   }
 }

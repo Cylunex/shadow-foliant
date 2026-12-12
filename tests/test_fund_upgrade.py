@@ -879,3 +879,79 @@ def test_unsettled_subscription_is_a_liability_not_free_profit():
     result = service.investor_performance(snapshot, books)
     assert result["net_profit"] == 10
     assert result["annualized_irr"] is None
+
+
+def test_value_averaging_order_precedes_execution_nav():
+    dates = ["2025-03-03", "2025-03-04"]
+    observations = []
+    for closing in (1., 1.5):
+        result = fund_dca.dca_backtest(nav([1., closing], dates), 100, period="daily", fee_rate=0, strategy="value_avg")
+        observations.append(result["trades"][-1])
+    assert [t["order_amount"] for t in observations] == [100, 100]
+    assert [t["shares"] for t in observations] == [100, 66.6667]
+    delayed = nav([1., 1.5], dates, published_at=["2025-03-04T17:00:00+08:00", None])
+    assert fund_dca.dca_backtest(delayed, 100, period="daily", strategy="value_avg")["status"] == "partial"
+
+
+def test_mixed_currency_valuations_require_a_matching_dated_rate(db):
+    from fund.fund_portfolio import diagnose, merge_market_values
+
+    date = "2025-03-03"
+    domestic = dict(code="000001", mv=100, nav_date=date, profile={"currency":"CNY"})
+    foreign = dict(code="000002", mv=100, nav_date=date, profile={"currency":"USD"})
+    holdings = [domestic, foreign]
+    assert diagnose(holdings)["currency_subtotals"] == {"CNY":100, "USD":100}
+    assert diagnose(holdings)["concentration"]["top1"] is None
+    assert merge_market_values(holdings, [], date, date)["total"] is None
+    quote = {"currency":"USD","source":"测试回执","rates":{"2025-03-04":7}}
+    foreign["profile"] = service.configure_profile("000002", {"currency":"USD", "cny_fx":quote})
+    assert diagnose(holdings)["total_mv"] is None
+    quote["rates"][date] = 7
+    foreign["profile"] = service.configure_profile("000002", {"currency":"USD", "cny_fx":quote})
+    assert diagnose(holdings)["concentration"]["top1"] == 0.875
+    assert merge_market_values(holdings, [], date, date)["total"] == 800
+    with pytest.raises(ValueError):
+        service.configure_profile("000002", {"cny_fx":{**quote, "rates":{date:float('nan')}}})
+
+
+def test_legacy_experiment_pages_and_single_key_replay(db, monkeypatch):
+    for i in range(3):
+        key = str(i) * 64
+        ledger.save("experiment", key, {"code":"000001", "created_at":"2025-03-01",
+            "config":{"strategy":"normal","valuation_series":[1]*100}, "input":[],
+            "result":{"experiment_id":key,"engine_hash":contracts.engine_hash(),"status":"partial"}})
+    with ledger.transaction(True) as cur:
+        cur.execute("DELETE FROM fund_workspace WHERE kind='experiment_summary' AND item_key=?", ("1"*64,))
+    monkeypatch.setattr(ledger, "list_saved", lambda *_: pytest.fail("unexpected full history read"))
+    first = ledger.experiment_page(limit=2)
+    second = ledger.experiment_page(first["next_cursor"], limit=2)
+    assert [r["experiment_id"] for r in first["items"] + second["items"]] == [str(i)*64 for i in range(3)]
+    assert second["next_cursor"] is None and "valuation_series" not in first["items"][0]["config"]
+    assert service.replay_experiment("0"*64)["replay_status"] == "no_input_recorded"
+
+
+def test_dated_currency_marks_reconcile_snapshot_diagnostics_and_daily_pnl(db):
+    from fund.fund_portfolio import diagnose
+    from portfolio.daily_pnl import calculate_fund_pnl
+    from webui.mobile_assets import combined_overview
+    from unittest.mock import patch
+
+    code, on = "000002", "2025-03-04"
+    profile = service.configure_profile(code, {
+        "currency":"USD", "cny_fx":{"currency":"USD","source":"fixture",
+                                    "rates":{"2025-03-03":7, on:7.1}}})
+    holdings = [{"code":code, "shares":100, "cost_nav":1, "profile":profile}]
+    navs = {code:{"unit_nav":1, "prev_nav":1, "nav_date":on, "prev_nav_date":"2025-03-03"}}
+    snap = service.holdings_snapshot(on, holdings=holdings, navs=navs, transactions=[])
+    assert (snap["total_mv"], snap["confirmed_daily_pnl"], snap["fresh_count"]) == (710,10,1)
+    assert diagnose(snap["holdings"])["total_mv"] == 710
+    assert calculate_fund_pnl(holdings, navs, on)["fund_daily_pnl"] == 10
+    with patch('webui.mobile_assets._cash', return_value={"status":"missing"}):
+        combined = combined_overview(lambda: {"holdings":[]}, lambda: snap)
+    assert combined["total"] == "710.00"
+    assert combined["components"][1]["daily_pnl"] == "10.00"
+    flows = {"history":[], "transactions":[{"code":code, "settlement_date":"2025-03-03",
+                "confirmation_date":on, "cash_paid":100, "cash_received":0}]}
+    assert service.investor_performance(snap, flows, {code:profile})["net_profit"] == 10
+    flows["transactions"][0]["settlement_date"] = "2025-03-05"
+    assert service.investor_performance(snap, flows, {code:profile})["net_profit"] == 0

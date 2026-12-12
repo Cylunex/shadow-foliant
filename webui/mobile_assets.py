@@ -8,6 +8,7 @@ from threading import BoundedSemaphore
 from time import perf_counter
 
 from fund.fund_contracts import TZ
+from fund.fund_currency import fund_currency, market_value_cny
 from fund.fund_portfolio import potential_fund_duplicate
 
 log = logging.getLogger(__name__)
@@ -61,11 +62,14 @@ def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stam
     amount = sum((amount for amount, _ in values), Decimal(0)) if values or not included else None
     changes = []
     for row in included:
+        change_value = row.get("today_pnl")
+        if kind == "funds" and fund_currency(row.get("profile")) != "CNY":
+            change_value = row.get("today_pnl_cny")
         when = asset_business_day(row.get("quote_as_of") if kind == "stocks" else row.get("nav_date"))
-        if not when or _amount(value(row)) is None or row.get("today_pnl") is None:
+        if not when or _amount(value(row)) is None or change_value is None:
             continue
         try:
-            change = Decimal(str(row["today_pnl"]))
+            change = Decimal(str(change_value))
         except InvalidOperation:
             continue
         if change.is_finite():
@@ -139,7 +143,7 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
         ),
         _positions(
             "funds", funds, stamp=lambda row: row.get("nav_date"), error=fund_error,
-            value=lambda row: row.get("mv") if row.get("profile", {}).get("currency") in (None, "CNY") else None,
+            value=market_value_cny,
         ),
         {
             "kind": "cash", "amount": cash_amount, "status": "complete" if cash_amount is not None and cash_date else "unavailable",

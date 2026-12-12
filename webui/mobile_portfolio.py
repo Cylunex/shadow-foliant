@@ -311,7 +311,7 @@ def funds():
     result = fields(snapshot, ("as_of", "total_count", "fresh_count", "valuation_count", "confirmed_daily_pnl"))
     result["currency"] = "CNY"
     result["total_mv"] = snapshot["total_mv"] if snapshot["valuation_count"] else None
-    columns = ("code", "name", "shares", "cost_nav", "cost", "nav", "nav_date", "mv", "today_pnl",
+    columns = ("code", "name", "currency", "mv_cny", "today_pnl_cny", "shares", "cost_nav", "cost", "nav", "nav_date", "mv", "today_pnl",
                "pnl", "pnl_pct", "state", "unknown_cost_history", "unit_nav_kind",
                "reported_unit_nav", "income_per_10000", "yield_7d")
     result["holdings"] = [fields(row, columns) for row in snapshot["holdings"]]

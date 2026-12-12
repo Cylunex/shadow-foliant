@@ -1317,10 +1317,11 @@ def task_fund_nav_refresh(*, backfill_only=False):
         # 落组合净值快照
         snap = fund_db.save_portfolio_snapshot(
             datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d'),
-            nav_lookup=lambda c: (nav_cache.get(c) or {}).get('unit_nav'))
+            nav_lookup=lambda c: nav_cache.get(c))
         # ─── 计算基金单日总收益并写入 daily_pnl_snapshots ───
         # 只纳入当日净值已出的基金，避免混入不同日期的日增长率
-        holdings = fund_db.get_holdings()
+        from fund.fund_ledger import valuation_profiles
+        holdings = valuation_profiles(fund_db.get_holdings())
         from portfolio.daily_pnl import calculate_fund_pnl, upsert_fund_pnl
         from fund.fund_ledger import read as read_fund_ledger
         events=read_fund_ledger()['transactions']

@@ -57,7 +57,8 @@ def _backup(stock_rows, pnl_rows):
 
 
 def _fund_result(target_date: str):
-    holdings = fund_db.get_holdings()
+    from fund.fund_ledger import valuation_profiles
+    holdings = valuation_profiles(fund_db.get_holdings())
     codes = [h['code'] for h in holdings if float(h.get('shares') or 0) > 0]
     conn = fund_db._conn()
     cur = conn.cursor()

@@ -8,6 +8,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import _bootstrap  # noqa: E402,F401
 
 
+def cached_benchmark_bars():
+    """Keep each dated index series separate so both prices come from one snapshot."""
+    from data.datahub import index_kline
+    import pandas as pd
+
+    snapshots = []
+    for period in ("1y", "3y", "1mo"):
+        frame = index_kline("000300", period, cache_only=True)
+        if frame.empty or not {"Open", "Close"}.issubset(frame) or not isinstance(frame.index, pd.DatetimeIndex):
+            continue
+        dates = frame.index.strftime("%Y-%m-%d")
+        if dates.has_duplicates:
+            continue
+        snapshots.append(dict(zip(dates, zip(frame.Open, frame.Close))))
+    return snapshots
+
+
 def read_performance(store, *, start_date, end_date, as_of, horizon_days=1):
     from analysis.selection_performance import summarize_selection_performance
     # Validate before opening a database connection.
@@ -40,7 +57,8 @@ def read_performance(store, *, start_date, end_date, as_of, horizon_days=1):
     finally:
         conn.close()
     result = summarize_selection_performance(rows, start_date=start_date, end_date=end_date,
-                                            as_of=as_of, horizon_days=horizon_days)
+                                            as_of=as_of, horizon_days=horizon_days,
+                                            benchmark_bars=cached_benchmark_bars() if rows else [])
     from analysis.shortlist_attribution import attribute_shortlist
     result['shortlist_attribution'] = attribute_shortlist(
         rows, artifacts, start_date=start_date, end_date=end_date, as_of=as_of, horizon_days=horizon_days)

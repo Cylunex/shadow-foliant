@@ -31,7 +31,7 @@ export default {
     <div v-if="tab==='mine'">
       <div v-if="m.err" class="err">{{m.err}}</div>
       <div class="row stretch">
-        <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">已估值部分市值</div>
+        <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">基金总市值（人民币）</div>
           <div style="font-size:24px;font-weight:700">{{money(totalMv)}}</div></div>
         <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">总成本</div>
           <div style="font-size:24px;font-weight:700">{{money(totalCost)}}</div></div>
@@ -49,7 +49,7 @@ export default {
           <tbody><tr v-for="h in sortedHoldings" :key="h.code">
             <td><a class="link" :href="symbolHref('fund',h.code)">{{h.code}}</a></td><td>{{h.name||'—'}}</td><td>{{fmt(h.shares)}}</td>
             <td>{{fmt4(h.cost_nav)}}</td><td>{{fmt4(h.est_nav)}}<span v-if="h.nav_date" style="color:var(--muted);font-size:11px"> {{h.nav_date.slice(5)}}</span></td>
-            <td>{{money(h.mv)}}</td><td :class="cls(h.pnl_pct)">{{money(h.pnl)}}</td><td :class="cls(h.pnl_pct)">{{pct(h.pnl_pct)}}</td>
+            <td>{{money(h.mv)}} {{h.currency||'CNY'}}</td><td :class="cls(h.pnl_pct)">{{money(h.pnl)}}</td><td :class="cls(h.pnl_pct)">{{pct(h.pnl_pct)}}</td>
             <td :class="cls(h.daily_return)">{{h.daily_return!=null ? pct(h.daily_return/100) : '—'}}</td><td :class="cls(h.today_pnl)">{{h.today_pnl!=null ? money(h.today_pnl) : '—'}}</td>
             <td><button type="button" class="ghost" :disabled="m.removing" @click="del(h)">移除</button></td>
           </tr></tbody>
@@ -249,6 +249,9 @@ export default {
 
       <div v-if="dg.data&&dg.data.error" class="loading">{{dg.data.error}}</div>
       <template v-if="dg.data&&!dg.data.error">
+        <p class="sub" v-if="dg.data.currency_subtotals">原币已估市值
+          <span v-for="(v,c) in dg.data.currency_subtotals" :key="c"> {{c}} {{money(v)}} </span>
+        </p>
         <div class="row stretch">
           <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">基金数</div><div style="font-size:22px;font-weight:700">{{dg.data.n_funds}}</div></div>
           <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">基金总市值</div><div style="font-size:22px;font-weight:700">{{money(dg.data.total_mv)}}</div></div>
@@ -356,11 +359,14 @@ export default {
     // —— 我的基金 ——
     const m = reactive({ holdings:null, txns:null, err:'', loading:false, navBusy:false, removing:false })
     const { sortBy, arrow, sorted: sortedHoldings } = useSort(()=>m.holdings, 'mv', -1)
-    const totalMv = computed(()=> (m.holdings||[]).length && !(m.holdings||[]).some(h=>h.mv!=null)?null:(m.holdings||[]).reduce((s,h)=>s+(h.mv||0),0))
-    const totalCost = computed(()=> (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
-    const totalPnl = computed(()=> (m.holdings||[]).some(h=>h.pnl!=null)?(m.holdings||[]).reduce((s,h)=>s+(h.pnl??0),0):null)
-    const totalPnlPct = computed(()=> {const cost=(m.holdings||[]).filter(h=>h.pnl!=null).reduce((s,h)=>s+(h.cost||0),0);return cost&&totalPnl.value!=null?totalPnl.value/cost:null})
-    const todayPnl = computed(()=> (m.holdings||[]).some(h=>h.today_pnl!=null)?(m.holdings||[]).reduce((s,h)=>s+(h.today_pnl||0),0):null)
+    const hasForeign = computed(()=>m.holdings?.some(h=>h.currency && h.currency!=='CNY'))
+    const totalMv = computed(()=>m.holdings?.every(h=>h.mv_cny!=null)
+      ? m.holdings.reduce((sum,h)=>sum+h.mv_cny,0) : null)
+    const totalCost = computed(()=> hasForeign.value ? null : (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
+    const totalPnl = computed(()=> hasForeign.value ? null : (m.holdings||[]).some(h=>h.pnl!=null)?(m.holdings||[]).reduce((s,h)=>s+(h.pnl??0),0):null)
+    const totalPnlPct = computed(()=> {if(hasForeign.value)return null;const cost=(m.holdings||[]).filter(h=>h.pnl!=null).reduce((s,h)=>s+(h.cost||0),0);return cost&&totalPnl.value!=null?totalPnl.value/cost:null})
+    const todayPnl = computed(()=>m.holdings?.some(h=>h.today_pnl_cny!=null)
+      ? m.holdings.reduce((sum,h)=>sum+(h.today_pnl_cny??0),0) : null)
     async function loadMine(){
       m.loading=true; m.err=''
       try{ m.holdings = await api('/api/fund/holdings') }catch(e){ m.err=''+e }

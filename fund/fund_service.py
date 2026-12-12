@@ -5,6 +5,7 @@ from datetime import date, timedelta
 import json
 from fund.fund_contracts import VERSION, code6, daily_result, fingerprint, now, product
 from fund import fund_ledger as ledger
+from fund.fund_currency import currency_subtotals, daily_cny, fund_currency, to_cny, validate_fx
 
 
 def open_dates_for(plan, start, end):
@@ -137,7 +138,7 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
         books = ledger.read()
         transactions = books["transactions"]
     rows = []
-    profiles = {r["code"]: r for r in ledger.list_saved("profile")} if holdings else {}
+    profiles = {r["code"]: r for r in ledger.list_saved("profile")} if holdings or books else {}
     for h in holdings:
         code = code6(h["code"])
         info = navs.get(code, {})
@@ -161,6 +162,9 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
             {
                 **h,
                 **daily,
+                "currency": fund_currency(profile),
+                "mv_cny": to_cny(mv, profile, daily["nav_date"]),
+                "today_pnl_cny": daily_cny(daily, info, profile)[0],
                 "nav": info.get("unit_nav"),
                 "est_nav": info.get("unit_nav"),
                 **info.get("publication", {}),
@@ -186,7 +190,8 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
                 ],
             }
         )
-    fresh = sum(r["today_pnl"] is not None for r in rows)
+    fresh = sum(r["today_pnl_cny"] is not None for r in rows)
+    valued = [r["mv_cny"] for r in rows if r["mv_cny"] is not None]
     summary = {
         "schema_version": VERSION,
         "as_of": as_of,
@@ -194,18 +199,20 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
         "total_count": len(rows),
         "fresh_count": fresh,
         "coverage": fresh / len(rows) if rows else 1.0,
-        "total_mv": round(sum(r["mv"] for r in rows if r["mv"] is not None), 2),
-        "valuation_count": sum(r["mv"] is not None for r in rows),
+        "currency": "CNY",
+        "currency_subtotals": currency_subtotals(rows),
+        "total_mv": round(sum(valued), 2) if len(valued) == len(rows) else None,
+        "valuation_count": len(valued),
         "confirmed_daily_pnl": round(
-            sum(r["today_pnl"] for r in rows if r["today_pnl"] is not None), 2
+            sum(r["today_pnl_cny"] for r in rows if r["today_pnl_cny"] is not None), 2
         )
         if fresh
         else None,
-        "status": "ready" if fresh == len(rows) else "partial",
+        "status": "ready" if fresh == len(valued) == len(rows) else "partial",
         "pending": pending_plans() if holdings is not None else [],
     }
     if books is not None:
-        summary["investor_performance"] = investor_performance(summary, books)
+        summary["investor_performance"] = investor_performance(summary, books, profiles)
     return summary
 
 
@@ -286,14 +293,7 @@ def replay_experiment(experiment_id):
     import pandas as pd
     import fund_dca
 
-    item = next(
-        (
-            r
-            for r in ledger.list_saved("experiment")
-            if r["result"]["experiment_id"] == experiment_id
-        ),
-        None,
-    )
+    item = ledger.saved_item("experiment", experiment_id)
     if not item:
         raise ValueError("实验不存在")
     from fund.fund_contracts import engine_hash
@@ -432,6 +432,7 @@ def configure_profile(code, fields):
     allowed = {
         "family_id",
         "currency",
+        "cny_fx",
         "region",
         "benchmark",
         "asset",
@@ -459,6 +460,7 @@ def configure_profile(code, fields):
     sources = profile.get("field_sources", {})
     sources.update({k: {"source": "user_confirmed", "known_at": now()} for k in fields})
     profile.update(fields, field_sources=sources)
+    validate_fx(profile)
     ledger.save("profile_revision", fingerprint(profile), profile)
     return ledger.save("profile", code, profile)
 
@@ -508,7 +510,7 @@ def set_occurrence_status(key, status):
         return item
 
 
-def investor_performance(snapshot, books):
+def investor_performance(snapshot, books, profiles=None):
     from fund_dca import xirr
     import pandas as pd
 
@@ -525,7 +527,12 @@ def investor_performance(snapshot, books):
             continue
         dt = pd.Timestamp(event["settlement_date"])
         amount = event["cash_received"] - event["cash_paid"]
-        flows.append((dt, amount))
+        # Unsettled cash is a receivable/liability on the valuation date.
+        fx_day = min(dt.date().isoformat(), snapshot["as_of"])
+        amount_cny = to_cny(amount, (profiles or {}).get(event.get("code")), fx_day)
+        if amount_cny is None:
+            return {"status": "partial", "reason": "结算现金流或期末应收应付的折算汇率缺失"}
+        flows.append((dt, amount_cny))
     if not flows:
         return {"status": "partial", "reason": "缺少已核验现金流"}
     # Money received after valuation remains a receivable, never disappears from final wealth.

@@ -10,6 +10,7 @@ from collections import defaultdict
 from typing import List, Dict, Optional
 
 import fund_data
+from fund.fund_currency import currency_subtotals, fund_currency, market_value_cny, to_cny
 
 # 基金类型 → 大类资产
 _ASSET_CLASS = {
@@ -53,11 +54,22 @@ def diagnose(holdings: List[Dict], with_overlap: bool = False) -> dict:
     for h in holdings:
         code=str(h['code']).zfill(6)
         profile=h.get('profile') or product(code,h.get('name'),h.get('ftype'))
-        mv=h.get('market_value',h.get('mv'))
+        mv=market_value_cny(h)
         rows.append({'code':code,'name':h.get('name'),'ftype':h.get('ftype') or profile.get('ftype'),
                      'asset':profile.get('asset','未知'),'mv':float(mv) if mv is not None else 0.,
                      'valued':mv is not None,'profile':profile,'nav_date':h.get('nav_date')})
 
+    totals = currency_subtotals(holdings)
+    if not all(r['valued'] for r in rows):
+        return {
+            'status': 'partial', 'n_funds': len(rows), 'total_mv': None,
+            'currency_subtotals': totals, 'valuation_coverage': sum(r['valued'] for r in rows)/len(rows),
+            'valuation_dates': {r['code']: r['nav_date'] for r in rows},
+            'concentration': dict(hhi=None, top1=None, top3=None),
+            'asset_allocation': {}, 'type_allocation': {},
+            'holdings': [{k: r[k] for k in ('code', 'name', 'ftype', 'asset')} | {'weight': None} for r in rows],
+            'advice': ['部分持仓缺少市值或净值日汇率，待补齐后计算整体权重。'],
+        }
     total = sum(r['mv'] for r in rows)
     for r in rows:
         r['weight'] = r['mv'] / total if total else 0.
@@ -86,7 +98,7 @@ def diagnose(holdings: List[Dict], with_overlap: bool = False) -> dict:
         advice.append('分散度良好。')
 
     out = {
-        'n_funds': len(rows), 'total_mv': round(total, 2),
+        'n_funds': len(rows), 'total_mv': round(total, 2), 'currency_subtotals': totals,
         'asset_allocation': {k: round(v, 4) for k, v in by_asset.items()},
         'type_allocation': {k: round(v, 4) for k, v in by_type.items()},
         'concentration': {'hhi': round(hhi, 4), 'top1': round(top1, 4), 'top3': round(top3, 4)},
@@ -188,7 +200,12 @@ def combined_asset_view() -> dict:
     try:
         import fund_db
         fund_db.init_db()
+        from fund.fund_ledger import list_saved
+        profiles = {p['code']: p for p in list_saved('profile')}
         for h in fund_db.get_holdings():
+            if fund_currency(profiles.get(h['code'])) != 'CNY':
+                detail.setdefault('missing_cost_fx', []).append(h['code'])
+                continue
             val = float(h.get('shares') or 0) * float(h.get('cost_nav') or 0)
             cls = _class_from_name(h.get('name'))   # ⚡ 名称推断,免逐只联网 fund_type(53只省~7s)
             buckets[f'基金-{cls}'] += val
@@ -197,11 +214,12 @@ def combined_asset_view() -> dict:
     except Exception as e:
         detail['fund_error'] = f'{type(e).__name__}'
 
-    total = sum(buckets.values()) or 1.0
+    total = sum(buckets.values())
+    complete = not any(k in detail for k in ("missing_cost_fx", "stock_error", "fund_error"))
     return {
         'basis': '成本口径(数量×成本)',
-        'total': round(total, 2),
-        'allocation': {k: round(v / total, 4) for k, v in sorted(buckets.items(), key=lambda x: -x[1])},
+        'total': round(total, 2) if complete else None, 'status': 'ready' if complete else 'partial',
+        'allocation': {k: round(v / total, 4) for k, v in buckets.items()} if complete and total else {},
         'amounts': {k: round(v, 2) for k, v in buckets.items()},
         'detail': detail,
     }
@@ -228,9 +246,9 @@ def rebalance_preview(snapshot, targets, available_cash, *, fee_rules=None, allo
     if any(v<0 or v>1 for v in weights.values()) or sum(weights.values())>1.000001:
         raise ValueError('目标权重须介于 0～1，合计不得超过 1')
     if not weights: return {'status':'needs_targets','orders':[],'reason':'请先设置目标配置'}
-    holdings=snapshot['holdings']
+    holdings=[{**h, 'mv':market_value_cny(h)} for h in snapshot['holdings']]
     if any(h.get('mv') is None for h in holdings):
-        return {'status':'partial','orders':[],'reason':'存在缺失估值，不能生成调仓数量'}
+        return {'status':'partial','orders':[],'reason':'缺少估值或净值日汇率，暂缓计算调仓金额'}
     current={h['code']:h for h in holdings}
     total=sum(h['mv'] for h in holdings)+cash
     orders=[]
@@ -259,12 +277,13 @@ def rebalance_preview(snapshot, targets, available_cash, *, fee_rules=None, allo
             if not h.get('nav') or not h.get('lots'):blockers.append('缺少持有批次或净值')
             else:
                 from fund.fund_fees import redemption_charge
-                left=min(float(h['shares']),value/float(h['nav']))
+                nav_cny = to_cny(h['nav'], profile, h.get('nav_date'))
+                left=min(float(h['shares']),value/nav_cny)
                 selling=[]
                 for lot in h['lots']:
                     take=min(left,float(lot['shares']))
                     if take:selling.append({**lot,'shares':take});left-=take
-                try:fee_detail=redemption_charge(selling,h['nav'],snapshot['as_of'],rules['redemption_schedule'])
+                try:fee_detail=redemption_charge(selling,nav_cny,snapshot['as_of'],rules['redemption_schedule'])
                 except ValueError:blockers.append('批次持有期未核验')
         executable=not blockers
         orders.append({'code':code,'action':'subscribe' if diff>0 else 'redeem',
@@ -279,7 +298,7 @@ def rebalance_preview(snapshot, targets, available_cash, *, fee_rules=None, allo
             x['budgeted_amount']=min(remaining,round(x['gross_amount']*scale,2)) if x['executable'] else 0
             remaining=round(remaining-x['budgeted_amount'],2)
             if x['executable'] and x['fee'] is not None: x['budgeted_fee']=round(x['fee']*scale,2)
-    return {'status':'ready' if all(x['executable'] for x in orders) else 'partial',
+    return {'currency':'CNY','status':'ready' if all(x['executable'] for x in orders) else 'partial',
             'basis':'新增现金优先；预计费用需与渠道成交回执核对','available_cash':cash,
             'estimated_cash_used':sum(x.get('budgeted_amount',0) for x in orders),
             'orders':orders,'as_of':snapshot['as_of'],'execution':'preview_only'}
@@ -295,10 +314,11 @@ def merge_market_values(funds,stocks,stock_date,as_of):
     funds_by_code={h['code']:h for h in funds}
     amounts=defaultdict(float); details=[]; excluded=[];missing=[]
     for h in funds:
-        if h.get('mv') is None:missing.append(h['code']);continue
+        mv = market_value_cny(h)
+        if mv is None:missing.append(h['code']);continue
         asset=h.get('profile',{}).get('asset','未知')
-        amounts['基金-'+asset]+=h['mv']
-        details.append({'code':h['code'],'value':h['mv'],'as_of':h.get('nav_date'),'basis':'confirmed_nav'})
+        amounts['基金-'+asset]+=mv
+        details.append({'code':h['code'],'value':mv,'as_of':h.get('nav_date'),'basis':'confirmed_nav'})
     for h in stocks:
         code=str(h['code'])
         if potential_fund_duplicate(h, funds_by_code):
@@ -308,9 +328,10 @@ def merge_market_values(funds,stocks,stock_date,as_of):
         amounts['股票']+=float(h['mv'])
         details.append({'code':code,'value':float(h['mv']),'as_of':stock_date,'basis':'market_snapshot'})
     total=sum(amounts.values())
-    return {'basis':'按各自注明日期的确认净值/市价估值，不使用成本补市值','as_of':as_of,
-            'stock_as_of':stock_date,'total':round(total,2),'amounts':dict(amounts),
-            'allocation':{k:v/total if total else 0 for k,v in amounts.items()},'detail':details,
+    unavailable_fx = any(fund_currency(h.get('profile')) != 'CNY' and market_value_cny(h) is None for h in funds)
+    return {'currency_subtotals':currency_subtotals(funds), 'basis':'按各自注明日期的确认净值/市价估值，不使用成本补市值','as_of':as_of,
+            'stock_as_of':stock_date,'total':None if unavailable_fx else round(total,2),'amounts':dict(amounts),
+            'allocation':{} if unavailable_fx else {k:v/total if total else 0 for k,v in amounts.items()},'detail':details,
             'excluded_duplicates':excluded,'unvalued':missing,
             'status':'partial' if missing or excluded or (stocks and stock_date!=as_of) or any(h.get('nav_date')!=as_of for h in funds) else 'ready'}
 

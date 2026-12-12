@@ -1797,7 +1797,7 @@ def _kline_index_baostock(code: str, period: str) -> pd.DataFrame:
     return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
 
-def index_kline(code: str, period: str = "3y", use_cache: bool = True) -> pd.DataFrame:
+def index_kline(code: str, period: str = "3y", use_cache: bool = True, *, cache_only: bool = False) -> pd.DataFrame:
     """⭐ 指数历史日线(沪深300=000300/中证500=000905/中证A500=000510/创业板指=399006…)。
 
     2026-07-17 新增独立域,**指数取数别再走 kline()**:个股 kline 的 6 源链没有一个按指数
@@ -1808,14 +1808,16 @@ def index_kline(code: str, period: str = "3y", use_cache: bool = True) -> pd.Dat
     ⚠️ 指数代码与个股重码(000001=上证综指vs平安银行),调用方须明确意图:取指数用本函数,
     kline() 对重码代码仍按个股取(行为不变)。"""
     cache_f = _os.path.join(_KLINE_DIR, f"{_norm_code(code)}_{period}_idx.pkl")
-    if use_cache:
+    if use_cache or cache_only:
         try:
-            if _os.path.isfile(cache_f) and (_time.time() - _os.path.getmtime(cache_f)) < _kline_ttl():
+            if _os.path.isfile(cache_f) and (cache_only or _time.time() - _os.path.getmtime(cache_f) < _kline_ttl()):
                 df = pd.read_pickle(cache_f)
                 if isinstance(df, pd.DataFrame) and not df.empty:
                     return df
         except Exception:
             pass
+    if cache_only:
+        return pd.DataFrame()
     df = _route("index_kline",
                 [("baostock_idx", lambda: _kline_index_baostock(code, period)),
                  ("akshare_idx", lambda: _kline_index_akshare(code, period))],

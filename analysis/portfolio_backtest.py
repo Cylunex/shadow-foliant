@@ -4,7 +4,7 @@
   - backtest_engine 是**单股事件统计**：每次触发独立算 N 日收益，无资金约束、
     无并发持仓上限、无组合回撤——多个信号"同时全仓"，系统性高估真实收益。
   - 本引擎按**一个现金账户**逐日撮合：现金有限、最多持 max_positions 只、
-    每根 bar 先卖(止损/止盈/到期)释放现金再买、成本拆佣金+印花税+滑点，
+    开盘按可用现金买入，日内卖出款在下一开盘可用、成本拆佣金+印花税+滑点，
     输出组合级 CAGR/最大回撤/夏普/波动/胜率/净值曲线，并对比沪深300。
     这才是"这套策略当年能赚多少、回撤多大"的可信口径。
 
@@ -273,7 +273,7 @@ def portfolio_backtest(
         allocation: 'equal' 等权(每仓≈总权益/max_positions) | 'signal' 按信号强度加权
         commission_pct / stamp_tax_pct / slippage_pct: 成本拆项。stamp_tax_pct=None
             时按成交日期使用历史税率；传数值时作为显式回测覆盖。
-        max_participation_rate: 单笔买入金额占当日成交额上限，默认10%；成交额
+        max_participation_rate: 单笔买入金额占上一根已完成日线成交额上限，默认10%；成交额
             缺失时不猜测单位、只保留固定滑点。None 关闭容量约束。
         benchmark: 基准指数代码(默认沪深300);None 不比较
         df_fetcher: fn(code, period)->DataFrame;None 用 datahub.kline
@@ -360,7 +360,7 @@ def portfolio_backtest(
         return {'error': 'empty_calendar', 'summary': {'trade_count': 0},
                 'equity_curve': [], 'trades': []}
 
-    # ── 3) 逐日撮合:先卖后买 ──
+    # ── 3) 逐日撮合:开盘买入、盘中及收盘卖出 ──
     cash = float(initial_cash)
     positions: Dict[str, Dict[str, Any]] = {}   # sym -> position
     trades: List[Dict[str, Any]] = []
@@ -368,10 +368,15 @@ def portfolio_backtest(
     equity_vals: List[float] = []
     invested_ratios: List[float] = []
 
-    def _price(sym: str, d: str, field: str) -> Optional[float]:
+    def _opening_mark(sym: str, d: str) -> Optional[float]:
         sd = data[sym]
         i = sd['idx'].get(d)
-        return None if i is None else float(sd[field][i])
+        if i is None:
+            return _last_close(sym, d)
+        opening = float(sd['open'][i])
+        if np.isfinite(opening) and opening > 0:
+            return opening
+        return float(sd['close'][i - 1]) if i else None
 
     def _last_close(sym: str, d: str) -> Optional[float]:
         """d 当日或之前最近一根 close(停牌盯市用)。"""
@@ -387,7 +392,6 @@ def portfolio_backtest(
 
     def _one_price_limit(sym: str, d: str, *, upper: bool) -> bool:
         """Conservative daily-bar executability check for A-share price limits."""
-        from analysis.local_stock_selector import _limit_price, _price_limit_ratio
         sd = data[sym]
         i = sd['idx'].get(d)
         if i is None or i <= 0 or float(sd['volume'][i]) <= 0:
@@ -400,59 +404,16 @@ def portfolio_backtest(
         boundary = _limit_price(previous, ratio if upper else -ratio)
         return high >= boundary - 0.001 if upper else low <= boundary + 0.001
 
-    for d in calendar:
-        # —— (a) 先卖:逐持仓查止损/止盈/到期 ——
-        for sym in list(positions.keys()):
-            pos = positions[sym]
-            sd = data[sym]
-            i = sd['idx'].get(d)
-            if i is None:
-                continue   # 当日停牌,不能交易(盯市在 (c) 用最近 close)
-            bars_held = i - pos['entry_idx']
-            if bars_held <= 0:
-                continue   # 建仓当日不在同日卖(entry=open,卖出最早次根)
-            open_d = float(sd['open'][i])
-            low_d, high_d, close_d = float(sd['low'][i]), float(sd['high'][i]), float(sd['close'][i])
-            stop, target = pos['stop'], pos['target']
-            stop_hit = stop is not None and low_d <= stop
-            tp_hit = target is not None and high_d >= target
-            reason, raw_exit = None, None
-            if stop_hit and tp_hit:
-                reason, raw_exit = 'ambiguous', min(open_d, stop)
-            elif stop_hit:
-                reason, raw_exit = 'stop', min(open_d, stop)
-            elif tp_hit:
-                reason, raw_exit = 'target', target
-            elif bars_held >= hold_days:
-                reason, raw_exit = 'expiry', close_d
-            if reason is None:
-                continue
-            if float(sd['volume'][i]) <= 0 or _one_price_limit(sym, d, upper=False):
-                continue
-            exit_px = raw_exit * (1 - slippage_pct)       # 卖出滑点让利
-            gross = exit_px * pos['shares']
-            fee = _sell_fee(gross, commission_pct, _stamp_tax_rate(d, stamp_tax_pct))
-            cash += gross - fee
-            net_ret = (gross - fee - pos['cost_basis']) / pos['cost_basis'] * 100.0
-            trades.append({
-                'symbol': sym, 'name': names.get(sym, ''),
-                'strategy': pos['strategy'],
-                'entry_date': pos['entry_date'], 'exit_date': d,
-                'entry_price': round(pos['entry_price'], 2),
-                'exit_price': round(exit_px, 2),
-                'shares': pos['shares'], 'hold_bars': bars_held,
-                'ret_pct': round(net_ret, 2), 'exit_reason': reason,
-                'pnl': round(gross - fee - pos['cost_basis'], 2),
-            })
-            del positions[sym]
+    from analysis.local_stock_selector import _limit_price, _price_limit_ratio
 
-        # —— (b) 后买:处理当日到期的建仓信号(次日开盘价) ——
+    for d in calendar:
+        # Opening auction uses only the cash and slots carried into the session.
         slot = pending.get(d)
         if slot:
             free_slots = max_positions - len(positions)
             if free_slots > 0:
-                # 当日盯市权益(用于等权目标仓位)
-                holdings_val = sum((_last_close(s, d) or 0) * p['shares']
+                # 按开盘可见价格计算等权目标仓位
+                holdings_val = sum((_opening_mark(s, d) or 0) * p['shares']
                                    for s, p in positions.items())
                 equity_now = cash + holdings_val
                 # 候选:剔除已持仓,按 strength 降序取 free_slots 个
@@ -469,13 +430,15 @@ def portfolio_backtest(
                     for (sym, td, strength), w in zip(cands, weights):
                         open_d = float(data[sym]['open'][data[sym]['idx'][d]])
                         bar_i = data[sym]['idx'][d]
-                        if (open_d <= 0 or float(data[sym]['volume'][bar_i]) <= 0
-                                or _one_price_limit(sym, d, upper=True)):
+                        previous_close = float(data[sym]['close'][bar_i - 1])
+                        upper = _limit_price(previous_close, _price_limit_ratio(sym, names.get(sym, ''), d))
+                        if (not np.isfinite(open_d) or open_d <= 0 or open_d >= upper - 0.001
+                                or not (data[sym]['volume'][bar_i] > 0)):
                             continue
                         entry_px = open_d * (1 + slippage_pct)       # 买入滑点
                         budget = min(equity_now * w if allocation == 'signal'
                                      else equity_now / max_positions, cash)
-                        daily_amount = float(data[sym]['amount'][bar_i])
+                        daily_amount = float(data[sym]['amount'][bar_i - 1])
                         if (max_participation_rate is not None
                                 and np.isfinite(daily_amount) and daily_amount > 0):
                             budget = min(
@@ -503,6 +466,57 @@ def portfolio_backtest(
                             'strategy': pos_strategy(combos, td),
                         }
 
+        # Intraday and closing proceeds become available at the next opening.
+        for sym in list(positions.keys()):
+            pos = positions[sym]
+            sd = data[sym]
+            i = sd['idx'].get(d)
+            if i is None:
+                continue   # 当日停牌,不能交易(盯市在 (c) 用最近 close)
+            bars_held = i - pos['entry_idx']
+            if bars_held <= 0:
+                continue   # 建仓当日不在同日卖(entry=open,卖出最早次根)
+            open_d = float(sd['open'][i])
+            low_d, high_d, close_d = float(sd['low'][i]), float(sd['high'][i]), float(sd['close'][i])
+            stop, target = pos['stop'], pos['target']
+            stop_hit = stop is not None and low_d <= stop
+            tp_hit = target is not None and high_d >= target
+            reason, raw_exit = None, None
+            if stop is not None and open_d <= stop:
+                reason, raw_exit = 'stop', open_d
+            elif target is not None and open_d >= target:
+                reason, raw_exit = 'target', open_d
+            elif stop_hit and tp_hit:
+                reason, raw_exit = 'ambiguous', stop
+            elif stop_hit:
+                reason, raw_exit = 'stop', stop
+            elif tp_hit:
+                reason, raw_exit = 'target', target
+            elif bars_held >= hold_days:
+                reason, raw_exit = 'expiry', close_d
+            elif d == calendar[-1]:
+                reason, raw_exit = 'final_close', close_d
+            if reason is None:
+                continue
+            if float(sd['volume'][i]) <= 0 or _one_price_limit(sym, d, upper=False):
+                continue
+            exit_px = raw_exit * (1 - slippage_pct)       # 卖出滑点让利
+            gross = exit_px * pos['shares']
+            fee = _sell_fee(gross, commission_pct, _stamp_tax_rate(d, stamp_tax_pct))
+            cash += gross - fee
+            net_ret = (gross - fee - pos['cost_basis']) / pos['cost_basis'] * 100.0
+            trades.append({
+                'symbol': sym, 'name': names.get(sym, ''),
+                'strategy': pos['strategy'],
+                'entry_date': pos['entry_date'], 'exit_date': d,
+                'entry_price': round(pos['entry_price'], 2),
+                'exit_price': round(exit_px, 2),
+                'shares': pos['shares'], 'hold_bars': bars_held,
+                'ret_pct': round(net_ret, 2), 'exit_reason': reason,
+                'pnl': round(gross - fee - pos['cost_basis'], 2),
+            })
+            del positions[sym]
+
         # —— (c) 盯市:记录当日权益 ——
         holdings_val = sum((_last_close(s, d) or 0) * p['shares']
                            for s, p in positions.items())
@@ -513,28 +527,6 @@ def portfolio_backtest(
 
     # ── 4) Close only executable positions; otherwise retain mark-to-market. ──
     last_d = calendar[-1]
-    for sym in list(positions.keys()):
-        pos = positions[sym]
-        px = _last_close(sym, last_d)
-        last_i = data[sym]['idx'].get(last_d)
-        if (px is None or last_i is None or float(data[sym]['volume'][last_i]) <= 0
-                or _one_price_limit(sym, last_d, upper=False)):
-            continue
-        exit_px = px * (1 - slippage_pct)
-        gross = exit_px * pos['shares']
-        fee = _sell_fee(gross, commission_pct, _stamp_tax_rate(last_d, stamp_tax_pct))
-        cash += gross - fee
-        net_ret = (gross - fee - pos['cost_basis']) / pos['cost_basis'] * 100.0
-        bars_held = data[sym]['idx'].get(last_d, pos['entry_idx']) - pos['entry_idx']
-        trades.append({
-            'symbol': sym, 'name': names.get(sym, ''), 'strategy': pos['strategy'],
-            'entry_date': pos['entry_date'], 'exit_date': last_d,
-            'entry_price': round(pos['entry_price'], 2), 'exit_price': round(exit_px, 2),
-            'shares': pos['shares'], 'hold_bars': bars_held,
-            'ret_pct': round(net_ret, 2), 'exit_reason': 'final_close',
-            'pnl': round(gross - fee - pos['cost_basis'], 2),
-        })
-        del positions[sym]
     open_position_value = sum(
         (_last_close(sym, last_d) or 0.0) * pos['shares']
         for sym, pos in positions.items()

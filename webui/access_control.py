@@ -56,7 +56,7 @@ _add(ROUTE_POLICIES, Access.USER, "POST", "/api/auth/session/rotate", "/auth/log
 _add(ROUTE_POLICIES, Access.USER, "GET", "/api/fund/research/{code}")
 _add(ROUTE_POLICIES, Access.USER, "POST", "/api/fund/share-class-costs")
 _add(ROUTE_POLICIES, Access.ADMIN, "GET",
-     "/api/fund/workspace", "/api/fund/ledger/positions")
+     "/api/fund/workspace", "/api/fund/experiments", "/api/fund/ledger/positions")
 _add(ROUTE_POLICIES, Access.ADMIN, "POST",
      "/api/fund/ledger/preview", "/api/fund/ledger/commit",
      "/api/fund/migration/preview", "/api/fund/migration/commit",

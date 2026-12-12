@@ -141,3 +141,17 @@ class PostgresResearchIntegrationTest(unittest.TestCase):
             self.assertEqual(int(cur.fetchone()[0]), 3)
         finally:
             conn.close()
+
+
+def test_portfolio_open_cannot_spend_later_sales_or_liquidate_a_new_final_position():
+    dates = ["2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06"]
+    bars = pd.DataFrame(dict(date=dates, open=10., high=10.5, low=9.6, close=[10, 10, 10.4, 10], volume=10000))
+    signals = {"600001": [(dates[1], dates[0], 1.)], "600002": [(dates[2], dates[1], 1.)],
+               "600003": [(dates[3], dates[2], 1.)]}
+    with patch.object(pbt, "_collect_triggers", side_effect=lambda sym, *args: signals[sym]):
+        result = pbt.portfolio_backtest([(sym, sym) for sym in signals], dates[0], dates[2],
+            hold_days=1, max_positions=1, initial_cash=10000, stop_pct=None, target_pct=None,
+            slippage_pct=0, benchmark=None, df_fetcher=lambda *_: bars)
+    assert [(t["symbol"], t["exit_date"]) for t in result["trades"]] == [("600001", dates[2])]
+    assert result["summary"]["open_position_count"] == 1
+    assert result["summary"]["open_position_value"] > 0

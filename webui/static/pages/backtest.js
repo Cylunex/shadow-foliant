@@ -97,7 +97,7 @@ export default {
     <!-- ════ 组合级回测(实盘口径) ════ -->
     <div class="card" style="margin-top:18px;border-left:3px solid var(--accent,#4a9)">
       <h3 style="margin:0 0 4px">🧮 组合级回测 <span class="pill">实盘口径</span></h3>
-      <p class="sub" style="margin-top:0">一个现金账户·并发持仓上限·先卖后买·含佣金+印花税+滑点·无前视(次日开盘建仓)。单股回测各信号独立全仓→系统性高估;组合回测才是"这套策略实际能赚多少、回撤多大"。</p>
+      <p class="sub" style="margin-top:0">一个现金账户·并发持仓上限·开盘买入、日内卖出·含佣金+印花税+滑点·无前视(次日开盘建仓)。单股回测各信号独立全仓→系统性高估;组合回测才是"这套策略实际能赚多少、回撤多大"。</p>
       <div class="row" style="flex-wrap:wrap;gap:12px;align-items:flex-end">
         <div><label>股票池</label><select v-model="p.universe" style="width:120px">
           <option value="holdings">我的持仓</option><option value="index">沪深300成分</option><option value="custom">自定义</option>

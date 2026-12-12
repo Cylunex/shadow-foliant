@@ -526,16 +526,18 @@ def get_nav_pairs(codes=None, upto_date: str = None) -> Dict[str, Dict]:
         cur.execute(f"""SELECT f.code, f.unit_nav, f.nav_date, f.daily_return,
             (SELECT p.unit_nav FROM fund_nav p
               WHERE p.code=f.code AND p.nav_date<f.nav_date
-              ORDER BY p.nav_date DESC LIMIT 1) AS prev_nav
+              ORDER BY p.nav_date DESC LIMIT 1) AS prev_nav,
+            (SELECT MAX(p.nav_date) FROM fund_nav p WHERE p.code=f.code AND p.nav_date<f.nav_date) AS prev_nav_date
           FROM fund_nav f
           JOIN (SELECT code, MAX(nav_date) md FROM fund_nav {where} GROUP BY code) m
             ON f.code=m.code AND f.nav_date=m.md""", tuple(params))
-        for code, nav, nav_date, daily_return, prev_nav in cur.fetchall():
+        for code, nav, nav_date, daily_return, prev_nav, prev_date in cur.fetchall():
             out[str(code)] = {
                 'unit_nav': _f(nav),
                 'nav_date': str(nav_date)[:10] if nav_date else None,
                 'daily_return': _f(daily_return),
                 'prev_nav': _f(prev_nav),
+                'prev_nav_date': str(prev_date)[:10] if prev_date else None,
             }
         snapshots = _dated_nav_snapshots(cur, out)
     finally:
@@ -639,39 +641,47 @@ def save_portfolio_snapshot(snap_date: str, nav_lookup=None) -> Optional[Dict]:
     """按当前持有 + 最新净值算组合市值,落一行快照(幂等 upsert)。
     nav_lookup(code)->unit_nav 可传入避免重复抓取;缺省用 fund_data.latest_nav。"""
     import json
-    holdings = get_holdings()
+    from fund.fund_ledger import valuation_profiles
+    from fund.fund_currency import fund_currency, to_cny
+
+    holdings = valuation_profiles(get_holdings())
     if not holdings:
         return None
     if nav_lookup is None:
         import fund_data
-        def nav_lookup(c):
-            x = fund_data.latest_nav(c)
-            return x['unit_nav'] if x else None
-    total_mv = total_cost = 0.0
+        nav_lookup = fund_data.latest_nav
     snap_rows = []
+    costs = []
     for h in holdings:
-        nav = nav_lookup(h['code'])
-        mv = (h['shares'] or 0) * nav if nav else None
-        cost = (h['shares'] or 0) * (h['cost_nav'] or 0)
-        total_mv += mv or 0
-        total_cost += cost
-        snap_rows.append({'code':h['code'],'mv':round(mv,2) if mv is not None else None})
-    valued=sum(r['mv'] is not None for r in snap_rows)
-    pnl_pct = (total_mv-total_cost)/total_cost if total_cost and valued==len(snap_rows) else None
+        observation = nav_lookup(h['code'])
+        if isinstance(observation, dict):
+            nav = observation.get('unit_nav')
+            nav_day = observation.get('nav_date') or observation.get('date')
+        else:
+            nav, nav_day = observation, None
+        native_mv = (h['shares'] or 0) * nav if nav else None
+        mv = to_cny(native_mv, h['profile'], nav_day)
+        if fund_currency(h['profile']) == 'CNY':
+            costs.append((h['shares'] or 0) * (h['cost_nav'] or 0))
+        snap_rows.append({'code':h['code'], 'mv':round(mv,2) if mv is not None else None})
+    valued = sum(r['mv'] is not None for r in snap_rows)
+    total_mv = round(sum(r['mv'] for r in snap_rows), 2) if valued == len(snap_rows) else None
+    total_cost = round(sum(costs), 2) if len(costs) == len(holdings) else None
+    pnl_pct = (total_mv-total_cost)/total_cost if total_cost and total_mv is not None else None
     conn = _conn()
     cur = conn.cursor()
     cur.execute("DELETE FROM fund_portfolio_snapshots WHERE snap_date=?", (snap_date,))
     cur.execute("""INSERT INTO fund_portfolio_snapshots
         (snap_date, total_mv, total_cost, pnl_pct, n_funds, holdings_json)
         VALUES (?,?,?,?,?,?)""",
-        (snap_date, round(total_mv, 2), round(total_cost, 2),
+        (snap_date, total_mv, total_cost,
          round(pnl_pct, 4) if pnl_pct is not None else None,
          len(holdings), json.dumps(snap_rows, ensure_ascii=False)))
     conn.commit()
     conn.close()
     from fund.fund_ledger import save
     save('portfolio_snapshot_meta',snap_date,{'snap_date':snap_date,'status':'ready' if valued==len(snap_rows) else 'partial','valued_count':valued,'total_count':len(snap_rows)})
-    return {'snap_date': snap_date, 'total_mv': round(total_mv, 2),
+    return {'snap_date': snap_date, 'total_mv': total_mv,
             'status':'ready' if valued==len(snap_rows) else 'partial',
             'pnl_pct': round(pnl_pct, 4) if pnl_pct is not None else None}
 
