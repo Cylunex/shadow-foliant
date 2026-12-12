@@ -130,6 +130,15 @@ table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}th,td{
 .dashboard-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(290px,.75fr);gap:16px}.dashboard-stack{display:grid;gap:16px;align-content:start}.dashboard-stack>.card{margin:0}
 .pick-grid{display:grid;grid-template-columns:repeat(5,minmax(160px,1fr));gap:10px}.pick-card{position:relative;min-width:0;padding:14px;background:var(--panel2);border:1px solid var(--line-soft);border-radius:13px;overflow:hidden;transition:.16s}.pick-card:hover{border-color:rgba(91,140,255,.4);transform:translateY(-2px);box-shadow:var(--shadow-soft)}.pick-rank{position:absolute;right:10px;top:8px;color:rgba(130,144,168,.17);font-size:34px;font-weight:850}.pick-code{color:var(--muted);font:10px ui-monospace,SFMono-Regular,Menlo,monospace}.pick-name{margin-top:3px;font-size:15px;font-weight:720}.pick-score{margin-top:12px;font-size:23px;font-weight:790;color:var(--accent)}.pick-score small{margin-left:4px;color:var(--muted);font-size:9px;font-weight:550}.pick-reason{display:-webkit-box;margin-top:9px;min-height:34px;color:var(--muted);font-size:10px;line-height:1.65;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical}.pick-tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:9px}
 .flow-map{display:grid;gap:8px}.flow-row{display:grid;grid-template-columns:minmax(130px,.8fr) 34px minmax(170px,1.2fr);align-items:center;gap:4px}.flow-arrow{color:var(--muted2);text-align:center}.flow-node{display:flex;align-items:center;gap:8px;min-width:0;padding:9px 10px;background:var(--panel2);border:1px solid var(--line-soft);border-radius:10px}.flow-node b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}.flow-node small{margin-left:auto;color:var(--muted);font-size:9px;white-space:nowrap}
+.status-dot.pending{background:var(--amber);box-shadow:0 0 0 4px rgba(243,173,61,.12)}
+.task-issue{border-top:1px solid var(--line-soft);overflow-wrap:anywhere}
+.task-issue summary{display:flex;align-items:baseline;gap:10px;cursor:pointer;padding:12px 2px;list-style:none}
+.task-issue summary::-webkit-details-marker{display:none}
+.task-issue summary::after{content:"";width:7px;height:7px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.task-issue[open] summary::after{transform:rotate(225deg)}
+.task-issue .list-meta,.issue-summary{display:block;font-size:11px;line-height:1.6}
+.issue-summary{margin-top:4px;color:var(--txt-soft);font-size:12px}
+.issue-run{margin:0 0 10px 20px;border-left:2px solid var(--line);padding-left:10px}
 .list-item{display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--line-soft)}.list-item:last-child{border-bottom:0}.list-body{min-width:0;flex:1}.list-title{font-size:12px;font-weight:650}.list-meta{margin-top:3px;color:var(--muted);font-size:10px;line-height:1.55;word-break:break-word}
 
 /* Forms and switches */

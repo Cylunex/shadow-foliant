@@ -156,3 +156,92 @@ def summarize_task_health(tasks: list[dict], *, recent_limit: int = 5) -> dict:
             "running_manual": [task["manual_run"] for task in tasks
                                if (task.get("manual_run") or {}).get("status")
                                in {"queued", "running"}]}
+
+
+def _local_time(run):
+    ts = run_timestamp(run)
+    return datetime.fromtimestamp(ts, SHANGHAI).strftime("%Y-%m-%d %H:%M") if ts != float("-inf") else ""
+
+
+def _nav_summary(name, detail, day):
+    """Only combine known partial outcomes for the same valuation day."""
+    if name == "mx_daily_analysis" and detail == "fund_pnl_partial":
+        return day, "基金收益尚未齐全", False
+    if name not in {"daily_pnl_snapshot", "fund_evening", "fund_nav_refresh", "fund_nav_backfill"}:
+        return None
+    if name == "fund_nav_backfill":
+        target = re.search(r"\btarget=(\d{4}-\d{2}-\d{2})\b", detail)
+        if not target:
+            return None
+        day = target[1]
+    key = "fund" if name == "daily_pnl_snapshot" else "fresh"
+    coverage = re.search(rf"\b{key}=(\d+)/(\d+)\b", detail)
+    if not coverage or int(coverage[1]) >= int(coverage[2]):
+        return None
+    facts = [f"收益已计入 {coverage[1]}/{coverage[2]} 只"]
+    for field, label in (("awaiting_disclosure", "来源未披露"), ("source_unavailable", "来源不可用"),
+                         ("actions_pending", "分红拆分待核实"), ("deferred", "本轮未处理")):
+        count = re.search(rf"\b{field}=(\d+)\b", detail)
+        if count and int(count[1]):
+            facts.append(f"{label} {count[1]} 只")
+    if name == "fund_evening":
+        for step, label in (("fund_weekly_review", "周复盘"), ("fund_target_check", "目标检查")):
+            if re.search(rf"\b{step}=(partial|degraded)\b", detail):
+                facts.append(f"{label}未完成")
+    return day, " · ".join(facts), True
+
+
+def task_issues(tasks):
+    """Summarize the full current catalog for the dashboard without exposing raw logs."""
+    groups = {}
+    completed = {}
+    reported = set()
+    ordered = sorted((t for t in tasks if t.get("enabled")),
+                     key=lambda t: run_timestamp(effective_task_run(t)), reverse=True)
+    for task in ordered:
+        run = effective_task_run(task) or {}
+        status = run.get("status")
+        name = task["name"]
+        detail = str(run.get("error") or "").strip()
+        if name == "fund_nav_backfill" and status == "success":
+            match = re.search(r"\btarget=(\d{4}-\d{2}-\d{2}) fresh=(\d+)/(\d+)\b", detail)
+            if match and match[2] == match[3] and int(match[2]):
+                completed[match[1]] = (run_timestamp(run), match[2])
+        if status not in FAILED_STATES:
+            continue
+        at = _local_time(run)
+        day = _local_time({"started_at": run.get("started_at")})[:10] or at[:10]
+        cn = task.get("cn") or name
+        kind, title, summary = "task", cn, "请在系统设置中查看运行记录"
+        nav = _nav_summary(name, detail, day) if status == "partial" else None
+        if nav and nav[0]:
+            day, summary, measured = nav
+            kind, title = "fund_nav", "基金净值待补"
+        elif name == "eod_outcomes" and status == "partial":
+            metrics = eod_model_metrics(detail)
+            waiting = metrics.get("model_waiting_books")
+            if waiting and metrics.get("model_pending_reason") == "original_execution_or_mark_facts_missing":
+                kind, title = "settlement", "模型组合待结算"
+                summary = f"{waiting} 个组合缺少原交易日成交或估值数据"
+                if metrics.get("model_oldest_pending"):
+                    summary += f" · 最早待处理日 {metrics['model_oldest_pending']}"
+        elif name.startswith("iwencai_openapi_shadow") and status in {"partial", "degraded"}:
+            verified = re.search(r"\bverified=(\d+)/(\d+)\b", detail)
+            if verified:
+                kind, summary = "verification", f"问财已核验 {verified[1]}/{verified[2]} 项"
+        key = f"fund_nav:{day}" if kind == "fund_nav" else name
+        issue = groups.setdefault(key, {
+            "key": key, "kind": kind, "day": day, "title": title, "summary": summary,
+            "failure": status not in {"partial", "degraded"}, "runs": [],
+        })
+        # Prefer the newest measured coverage to a downstream report without a count.
+        if kind == "fund_nav":
+            if not issue["runs"] and day in completed and completed[day][0] > run_timestamp(run):
+                issue["title"] = "基金净值已补齐"
+                issue["summary"] = f"已补齐 {completed[day][1]} 只 · 以下为补录前的运行记录"
+                reported.add(day)
+            elif measured and day not in reported:
+                issue["summary"] = summary
+                reported.add(day)
+        issue["runs"].append({"name": name, "cn": cn, "at": at, "status": status, "summary": summary})
+    return sorted(groups.values(), key=lambda issue: not issue["failure"])

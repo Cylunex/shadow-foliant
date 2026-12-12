@@ -134,7 +134,8 @@ def test_reconciles_late_nav_without_replacing_stock_pnl_or_using_future_nav(tmp
         }
 
     monkeypatch.setattr(fund_ledger, "read", ledger)
-    monkeypatch.setattr(fund_db, "get_nav_pairs", nav)
+    monkeypatch.setattr(fund_db, "nav_pairs_by_date", lambda dates: {
+        date: nav(codes, upto_date=date) for date, codes in dates.items()})
     assert daily_pnl.reconcile_fund_pnl("2026-11-20")[day]["fund_fresh_count"] == 1
     row = daily_pnl.get_pnl(day)
     assert row["fund_daily_pnl"] == 7.5 and row["total_daily_pnl"] == 12.5

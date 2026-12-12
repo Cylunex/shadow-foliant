@@ -321,7 +321,7 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
     import fund_db
 
     init_db()
-    lower = (date.fromisoformat(before_date) - timedelta(days=35)).isoformat()
+    lower = (date.fromisoformat(before_date) - timedelta(days=fund_db.NAV_RECONCILIATION_DAYS)).isoformat()
     conn = _conn()
     try:
         cur = conn.cursor()
@@ -339,7 +339,7 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
     finally:
         conn.close()
 
-    updated = {}
+    books = {}
     for day, total, captured in dates:
         day = str(day)[:10]
         if captured:
@@ -359,7 +359,16 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
                     item = by_code.setdefault(code, {"code": code, "shares": 0, "day_transactions": []})
                     item["day_transactions"].append(event)
             holdings = list(by_code.values())
-        navs = fund_db.get_nav_pairs([h["code"] for h in holdings], upto_date=day)
+        if holdings:
+            books[day] = total, holdings
+
+    if not books:
+        return {}
+    codes = {day: [h["code"] for h in holdings] for day, (_, holdings) in books.items()}
+    navs_by_day = fund_db.nav_pairs_by_date(codes)
+    updated = {}
+    for day, (total, holdings) in books.items():
+        navs = navs_by_day[day]
         for h in holdings:
             h["profile"] = profiles.get(h["code"], {})
         result = calculate_fund_pnl(holdings, navs, day)

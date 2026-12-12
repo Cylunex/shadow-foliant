@@ -430,7 +430,7 @@ def _disclosed_number(value, *, percent=False):
         return None
 
 
-def _dated_nav_snapshots(cur, codes):
+def _dated_nav_snapshots(cur, codes, *, required_dates=None):
     if not codes:
         return {}
     placeholders = ','.join('?' for _ in codes)
@@ -446,7 +446,8 @@ def _dated_nav_snapshots(cur, codes):
         records = snapshot.get('records')
         metadata = snapshot.get('metadata')
         snapshots[code] = (
-            {r['date']: r for r in records if isinstance(r, dict) and isinstance(r.get('date'), str)}
+            {r['date']: r for r in records if isinstance(r, dict) and isinstance(r.get('date'), str)
+             and (required_dates is None or r['date'] in required_dates[code])}
             if isinstance(records, list) else {},
             metadata if isinstance(metadata, dict) else {},
         )
@@ -520,6 +521,34 @@ def get_latest_navs(codes=None) -> Dict[str, Dict]:
 
 def get_nav_pairs(codes=None, upto_date: str = None) -> Dict[str, Dict]:
     """取截止日期每只基金的最新/上一期净值，供收益按真实净值差精算。"""
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        out = _nav_pair_values(cur, codes, upto_date)
+        dates = {code: {pair['nav_date']} for code, pair in out.items()}
+        return _attach_nav_evidence(out, _dated_nav_snapshots(cur, out, required_dates=dates))
+    finally:
+        conn.close()
+
+
+def nav_pairs_by_date(codes_by_day):
+    """Reuse one archive read for the whole reconciliation, retaining only relevant dates."""
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        pairs = {day: _nav_pair_values(cur, codes, day) if codes else {}
+                 for day, codes in codes_by_day.items()}
+        required = {}
+        for out in pairs.values():
+            for code, pair in out.items():
+                required.setdefault(code, set()).add(pair['nav_date'])
+        snapshots = _dated_nav_snapshots(cur, required, required_dates=required)
+        return {day: _attach_nav_evidence(out, snapshots) for day, out in pairs.items()}
+    finally:
+        conn.close()
+
+
+def _nav_pair_values(cur, codes, upto_date):
     filters, params = [], []
     if upto_date:
         filters.append('nav_date<=?')
@@ -531,29 +560,27 @@ def get_nav_pairs(codes=None, upto_date: str = None) -> Dict[str, Dict]:
         filters.append('code IN (' + ','.join('?' for _ in requested) + ')')
         params.extend(requested)
     where = 'WHERE ' + ' AND '.join(filters) if filters else ''
-    conn = _conn()
     out = {}
-    try:
-        cur = conn.cursor()
-        cur.execute(f"""SELECT f.code, f.unit_nav, f.nav_date, f.daily_return,
-            (SELECT p.unit_nav FROM fund_nav p
-              WHERE p.code=f.code AND p.nav_date<f.nav_date
-              ORDER BY p.nav_date DESC LIMIT 1) AS prev_nav,
-            (SELECT MAX(p.nav_date) FROM fund_nav p WHERE p.code=f.code AND p.nav_date<f.nav_date) AS prev_nav_date
-          FROM fund_nav f
-          JOIN (SELECT code, MAX(nav_date) md FROM fund_nav {where} GROUP BY code) m
-            ON f.code=m.code AND f.nav_date=m.md""", tuple(params))
-        for code, nav, nav_date, daily_return, prev_nav, prev_date in cur.fetchall():
-            out[str(code)] = {
-                'unit_nav': _f(nav),
-                'nav_date': str(nav_date)[:10] if nav_date else None,
-                'daily_return': _f(daily_return),
-                'prev_nav': _f(prev_nav),
-                'prev_nav_date': str(prev_date)[:10] if prev_date else None,
-            }
-        snapshots = _dated_nav_snapshots(cur, out)
-    finally:
-        conn.close()
+    cur.execute(f"""SELECT f.code, f.unit_nav, f.nav_date, f.daily_return,
+        (SELECT p.unit_nav FROM fund_nav p
+          WHERE p.code=f.code AND p.nav_date<f.nav_date
+          ORDER BY p.nav_date DESC LIMIT 1) AS prev_nav,
+        (SELECT MAX(p.nav_date) FROM fund_nav p WHERE p.code=f.code AND p.nav_date<f.nav_date) AS prev_nav_date
+      FROM fund_nav f
+      JOIN (SELECT code, MAX(nav_date) md FROM fund_nav {where} GROUP BY code) m
+        ON f.code=m.code AND f.nav_date=m.md""", tuple(params))
+    for code, nav, nav_date, daily_return, prev_nav, prev_date in cur.fetchall():
+        out[str(code)] = {
+            'unit_nav': _f(nav),
+            'nav_date': str(nav_date)[:10] if nav_date else None,
+            'daily_return': _f(daily_return),
+            'prev_nav': _f(prev_nav),
+            'prev_nav_date': str(prev_date)[:10] if prev_date else None,
+        }
+    return out
+
+
+def _attach_nav_evidence(out, snapshots):
     for code, info in out.items():
         records, metadata = snapshots.get(code, ({}, {}))
         record = records.get(info['nav_date'], {})
@@ -572,8 +599,23 @@ def get_nav_pairs(codes=None, upto_date: str = None) -> Dict[str, Dict]:
     return out
 
 
-def save_nav(code: str, nav_df):
-    """把净值 DataFrame[date,unit_nav,acc_nav,daily_return] 落库(幂等 upsert)。"""
+NAV_RECONCILIATION_DAYS = 35
+
+
+def _refresh_window(frame, through):
+    """Include one preceding observation for the first return in the repair window."""
+    from datetime import date, timedelta
+    import pandas as pd
+
+    dates = pd.to_datetime(frame["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    lower = (date.fromisoformat(through) - timedelta(days=NAV_RECONCILIATION_DAYS)).isoformat()
+    previous = dates[dates < lower]
+    start = previous.max() if not previous.empty else lower
+    return frame.loc[dates.between(start, through)]
+
+
+def save_nav(code: str, nav_df, *, refresh_through: str = None):
+    """Full history for explicit imports, bounded incremental writes for daily jobs."""
     if nav_df is None or len(nav_df) == 0:
         return 0
     code = str(code).zfill(6)
@@ -583,6 +625,11 @@ def save_nav(code: str, nav_df):
     from fund.fund_contracts import day, nav_records, now, number
     from fund.fund_ledger import _save, transaction
 
+    if refresh_through:
+        nav_df = _refresh_window(nav_df, day(refresh_through))
+        if nav_df.empty:
+            return 0
+    incoming = nav_records(nav_df)
     metadata = nav_df.attrs
     evidence_fields = ('source', 'upstream', 'actions_status', 'unit_nav_kind')
     evidence = {key: metadata.get(key) for key in evidence_fields}
@@ -598,7 +645,13 @@ def save_nav(code: str, nav_df):
             snapshot = json.loads(prior[0])
             legacy = {key: snapshot.get('metadata', {}).get(key) for key in evidence_fields}
             records = {row['date']: {'evidence': legacy, **row} for row in snapshot.get('records', [])}
-        for row in nav_records(nav_df):
+        stored = {}
+        if refresh_through:
+            days = [row['date'] for row in incoming]
+            cur.execute("""SELECT nav_date,unit_nav,acc_nav,daily_return FROM fund_nav
+                           WHERE code=? AND nav_date BETWEEN ? AND ?""", (code, min(days), max(days)))
+            stored = {str(d)[:10]: tuple(map(_f, values)) for d, *values in cur.fetchall()}
+        for row in incoming:
             try:
                 when = day(row['date'])
                 number(row.get('unit_nav'), positive=True)
@@ -608,6 +661,21 @@ def save_nav(code: str, nav_df):
                 continue
 
             values = (code, when, _f(row.get('unit_nav')), _f(row.get('acc_nav')), _f(row.get('daily_return')))
+            old = records.get(when, {})
+            old_evidence = old.get('evidence') or {}
+            same_unit = _f(old.get('unit_nav')) == values[2]
+            if (same_unit and old_evidence.get('actions_status') == 'ready'
+                    and evidence['actions_status'] != 'ready'):
+                # A failed distribution request cannot retract dated evidence.
+                row = {**row, **{k: old[k] for k in ('cash_dividend', 'split_ratio',
+                       'income_per_10000', 'yield_7d') if k in old}}
+                row_evidence = old_evidence
+            else:
+                row_evidence = evidence
+            record = {**row, 'evidence': row_evidence}
+            if (refresh_through and stored.get(when) == values[2:]
+                    and all(old.get(k) == record.get(k) for k in old.keys() | record.keys())):
+                continue
             sql, ordered = upsert_sql('fund_nav', keys, columns, values)
             if is_postgres():
                 cur.execute('SAVEPOINT sp_nav')
@@ -617,16 +685,8 @@ def save_nav(code: str, nav_df):
                 if is_postgres():
                     cur.execute('ROLLBACK TO SAVEPOINT sp_nav')
             else:
-                old = records.get(when, {})
-                if (old.get('evidence', {}).get('actions_status') == 'ready'
-                        and evidence['actions_status'] != 'ready'
-                        and _f(old.get('unit_nav')) == _f(row.get('unit_nav'))):
-                    # A failed distribution request cannot retract dated evidence.
-                    row = {**row, **{k: old[k] for k in ('cash_dividend', 'split_ratio',
-                           'income_per_10000', 'yield_7d') if k in old}}
-                    records[when] = {**row, 'evidence': old['evidence']}
-                else:
-                    records[when] = {**row, 'evidence': evidence}
+                records[when] = record
+                stored[when] = values[2:]
                 n += 1
             finally:
                 if is_postgres():

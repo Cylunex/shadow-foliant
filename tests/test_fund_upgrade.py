@@ -981,3 +981,43 @@ def test_ledger_batches_mixed_openings_without_per_holding_queries(db):
     assert list(openings) == codes
     assert openings[codes[-1]]["history_status"] == "opening_only"
     assert len(events) == 1 and events[0]["code"] == codes[0]
+
+
+def test_incremental_nav_repairs_only_recent_changes_and_previous_anchor(db):
+    code = "000001"
+    target = "2026-10-15"
+    dates = ["2025-01-01", "2026-08-01", "2026-09-11", "2026-10-14", target, "2026-10-16"]
+    series = nav([1., 1.1, 1.2, 1.3, 1.4, 1.5], dates=dates)
+    series.attrs.update(actions_status="ready", unit_nav_kind="confirmed", source="test")
+    assert db.save_nav(code, series, refresh_through=target) == 4
+    assert [r["nav_date"] for r in db.recorded_nav_history(code)] == dates[1:5][::-1]
+    assert db.save_nav(code, series, refresh_through=target) == 0
+    # Late corrections include changes to evidence even if unit NAV is unchanged.
+    series.loc[3, "unit_nav"] = 1.35
+    series["cash_dividend"] = None
+    series.loc[4, "cash_dividend"] = .1
+    assert db.save_nav(code, series, refresh_through=target) == 2
+    assert db.save_nav(code, series, refresh_through=target) == 0
+    degraded = series.drop(columns="cash_dividend")
+    degraded.attrs["actions_status"] = "partial"
+    assert db.save_nav(code, degraded, refresh_through=target) == 0
+    pair = db.get_nav_pairs([code])[code]
+    assert pair["prev_nav"] == 1.35 and pair["cash_dividend"] == .1
+    assert pair["actions_status"] == "ready"
+    # An explicit full import still includes the entire history.
+    assert db.save_nav(code, series) == len(series)
+
+
+def test_multi_date_nav_reads_archive_once_and_keeps_dated_evidence(db, monkeypatch):
+    dates = ["2026-10-12", "2026-10-13", "2026-10-15"]
+    series = nav([1., 1.1, 1.2], dates=dates, cash_dividend=[0., .1, 0.])
+    series.attrs.update(actions_status="ready", unit_nav_kind="confirmed")
+    db.save_nav("000001", series)
+    requests = {"2026-10-14": ["000001"], "2026-10-15": ["000001", "000002"]}
+    expected = {day: db.get_nav_pairs(codes, day) for day, codes in requests.items()}
+    spy = Mock(wraps=db._dated_nav_snapshots)
+    monkeypatch.setattr(db, "_dated_nav_snapshots", spy)
+    assert db.nav_pairs_by_date({**requests, "2026-10-10": []}) == {**expected, "2026-10-10": {}}
+    assert spy.call_count == 1
+    assert spy.call_args.kwargs["required_dates"] == {"000001": set(dates[1:])}
+    assert expected["2026-10-14"]["000001"]["cash_dividend"] == .1

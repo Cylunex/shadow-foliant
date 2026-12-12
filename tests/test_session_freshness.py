@@ -120,7 +120,8 @@ def test_backfill_on_closure_uses_only_disclosed_values(store, monkeypatch):
     monkeypatch.setattr(fund_db, "get_plans", lambda **kw: [])
     monkeypatch.setattr(fund_db, "get_nav_pairs", lambda *a, **kw: {
         "000002": {"nav_date": "2026-09-04", "prev_nav": 1, "actions_status": "ready"}})
-    monkeypatch.setattr(fund_db, "save_nav", lambda *args: 1)
+    persist = Mock(return_value=1)
+    monkeypatch.setattr(fund_db, "save_nav", persist)
     monkeypatch.setattr(fund_db, "save_portfolio_snapshot", Mock(side_effect=AssertionError))
     monkeypatch.setattr(fund_ledger, "list_saved", lambda _: [])
     save = Mock()
@@ -132,6 +133,8 @@ def test_backfill_on_closure_uses_only_disclosed_values(store, monkeypatch):
     result = hub.task_fund_nav_backfill()
     assert result["status"] == "partial"
     fetch.assert_called_once_with("000001", require_date="2026-09-04")
+    persist.assert_called_once_with("000001", fetch.return_value, refresh_through="2026-09-04")
+    assert "awaiting_disclosure=1 source_unavailable=0 actions_pending=0" in result["error"]
     assert save.call_args.args[2]["source_gaps"] == {"000001": "target_date_absent_at_source"}
     progress = fund_routes._nav_progress({"as_of": "2026-09-05",
         "holdings": [{"nav_date": "2026-09-04"}, {"nav_date": "2026-09-03"}]})

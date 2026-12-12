@@ -17,7 +17,7 @@ export default {
       <div>
         <span class="badge info">AGENT CONTROL CENTER</span>
         <h1 style="margin-top:10px">项目总览</h1>
-        <p>运行状态、今日选股、任务依赖和策略部署集集中在一屏；页面只读取现有产物。</p>
+        <p>查看运行状态、最近一次选股、任务依赖和已部署策略。</p>
       </div>
       <div class="hero-status">
         <span class="status-dot" :class="s.res?.status==='success'&&!s.err?'ready':'offline'"></span>
@@ -35,7 +35,7 @@ export default {
       <div class="stat-card"><div class="stat-label">最终优选</div><div class="stat-value">{{d.selection?.data?.final_rows?.length??'—'}}</div><div class="stat-note">{{selectionDate||'尚无快照'}}</div></div>
       <div class="stat-card"><div class="stat-label">活跃推荐</div><div class="stat-value">{{d.active_recommendation_count??'—'}}</div><div class="stat-note">真实盈亏跟踪中</div></div>
       <div class="stat-card"><div class="stat-label">活跃信号</div><div class="stat-value">{{d.active_signal_count??'—'}}</div><div class="stat-note">结构化操作主张</div></div>
-      <div class="stat-card"><div class="stat-label">后台任务</div><div class="stat-value">{{d.tasks?.total??'—'}}</div><div class="stat-note">异常 {{d.tasks?.failed_count??'—'}} · 运行 {{d.tasks?runningJobs.length:'—'}}</div></div>
+      <div class="stat-card"><div class="stat-label">后台任务</div><div class="stat-value">{{d.tasks?.total??'—'}}</div><div class="stat-note">待查 {{d.tasks?.failed_count??'—'}} · 运行 {{d.tasks?runningJobs.length:'—'}}</div></div>
       <div class="stat-card"><div class="stat-label">在线策略</div><div class="stat-value">{{d.strategy_deployment?.base_total??'—'}}</div><div class="stat-note">进化 {{d.strategy_deployment?.evolved_base??0}} · 组合 {{d.strategy_deployment?.composed?.length||0}}</div></div>
     </div>
 
@@ -104,7 +104,7 @@ export default {
 
     <div class="dashboard-grid" style="margin-top:16px">
       <section class="card">
-        <div class="section-head"><div><h2>任务依赖链</h2><p>借鉴参考项目运行流：等待依赖的任务不占 worker，上游失败则下游明确跳过</p></div><button class="ghost" @click="go('settings')">管理任务</button></div>
+        <div class="section-head"><div><h2>任务依赖链</h2><p>等待上游任务时不占用执行资源，上游失败后跳过下游任务</p></div><button class="ghost" @click="go('settings')">管理任务</button></div>
         <div v-if="dependencyRows.length" class="flow-map">
           <div v-for="row in dependencyRows" :key="row.key" class="flow-row">
             <div class="flow-node"><span class="status-dot" :class="runDot(row.parent)"></span><b>{{row.parent.cn||row.parent.name}}</b><small>{{statusText(row.parent.status)}}</small></div>
@@ -121,9 +121,25 @@ export default {
           <div v-if="d.tasks&&!runningJobs.length" class="empty-state" style="min-height:70px">当前没有运行中的任务。</div>
         </section>
         <section class="card">
-          <div class="section-head"><div><h2>最近异常</h2><p>仅显示最近一次异常状态</p></div></div>
-          <div v-for="r in d.tasks?.failed_recent||[]" :key="r.name" class="list-item"><span class="status-dot offline"></span><div class="list-body"><div class="list-title">{{r.name}} · {{statusText(r.status)}}</div><div class="list-meta">{{r.error||'无错误详情'}}</div></div></div>
-          <div v-if="d.tasks&&!d.tasks.failed_recent?.length" class="empty-state" style="min-height:70px">最近任务没有异常。</div>
+          <div class="section-head">
+            <div><h2>待处理任务</h2><p v-if="d.tasks">{{d.tasks.failed_count}} 个任务 · {{issues.length}} 组问题</p></div>
+            <button class="ghost" @click="go('settings')">运行记录</button>
+          </div>
+          <details v-for="issue in issues" :key="issue.key" class="task-issue">
+            <summary>
+              <span class="status-dot" :class="issue.failure?'offline':'pending'"></span>
+              <span class="list-body">
+                <span class="list-title">{{issue.title}}</span>
+                <span class="list-meta">{{issue.day}} · {{issue.runs.length}} 个任务</span>
+                <span class="issue-summary">{{issue.summary}}</span>
+              </span>
+            </summary>
+            <div v-for="r in issue.runs" :key="r.name" class="issue-run">
+              <div class="list-title">{{r.cn||r.name}} · {{statusText(r.status)}}</div>
+              <div class="list-meta">{{r.at}} {{r.summary}}</div>
+            </div>
+          </details>
+          <div v-if="d.tasks&&!issues.length" class="empty-state" style="min-height:70px">最近任务没有异常。</div>
         </section>
       </div>
     </div>
@@ -141,6 +157,10 @@ export default {
     const selectionDate=computed(()=>d.value.selection?.meta?.snapshot_date||'')
     const selectionStatus=computed(()=>d.value.selection?.status||'missing')
     const jobs=computed(()=>d.value.tasks?.catalog||[])
+    const issues=computed(()=>d.value.tasks?.issues??(d.value.tasks?.failed_recent||[]).map(r=>({
+      key:r.name,title:r.name,day:r.at,summary:r.error||statusText(r.status),runs:[r],
+      failure:!['partial','degraded'].includes(r.status),
+    })))
     const warnings=computed(()=>[...new Set(s.res?.meta?.warnings||[])].slice(0,5))
     const policyTitle=computed(()=>d.value.portfolio_policy?.fail_closed?'保守买入门已生效':'组合交易门正常')
     const policyReason=computed(()=>d.value.portfolio_policy?.reason||d.value.portfolio_policy?.message||d.value.portfolio_policy?.mode||'等待今日组合判断')
@@ -179,6 +199,6 @@ export default {
     onMounted(()=>{load();timer=setInterval(()=>{if(!document.hidden)load()},60000)})
     onUnmounted(()=>{if(timer)clearInterval(timer)})
     return {s,d,finalRows,topRows,selectionDate,selectionStatus,warnings,policyTitle,policyReason,
-      dependencyRows,runningJobs,statusText,runDot,debateClass,laneText,actionClass,ratingClass,signed,go,openStock,load,cls,fmt}
+      dependencyRows,runningJobs,issues,statusText,runDot,debateClass,laneText,actionClass,ratingClass,signed,go,openStock,load,cls,fmt}
   }
 }

@@ -1296,7 +1296,7 @@ def task_fund_nav_refresh(*, backfill_only=False):
             if df is None or df.empty:
                 gaps[code] = 'source_unavailable'
             else:
-                saved += fund_db.save_nav(code, df)
+                saved += fund_db.save_nav(code, df, refresh_through=target_day)
                 if not df['date'].astype(str).str[:10].eq(target_day).any():
                     gaps[code] = 'target_date_absent_at_source'
                 elif df.attrs.get('actions_status') != 'ready':
@@ -1315,9 +1315,12 @@ def task_fund_nav_refresh(*, backfill_only=False):
             complete = not codes or (total is not None and fresh == total
                                      and not gaps and attempted == len(pending))
             status = 'success' if complete else 'partial'
+            awaiting = sum(v == 'target_date_absent_at_source' for v in gaps.values())
+            unavailable = sum(v == 'source_unavailable' for v in gaps.values())
             detail = (f"nav_rows={saved} {progress} "
                       f"target={target_day} fresh={fresh}/{total} "
-                      f"awaiting_disclosure={sum(v == 'target_date_absent_at_source' for v in gaps.values())} "
+                      f"awaiting_disclosure={awaiting} source_unavailable={unavailable} "
+                      f"actions_pending={len(gaps) - awaiting - unavailable} "
                       f"corrected_dates={','.join(corrected) or 'none'}")
             save_fund_workspace('nav_backfill_diagnostics', target_day, {
                 'target': target_day, 'observed_at': started, 'source_gaps': gaps,

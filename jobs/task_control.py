@@ -937,6 +937,8 @@ def agent_cockpit(recent_limit: int = 5, compact: bool = True, *, include_jobs: 
         health = summarize_task_health(jobs, recent_limit=recent_limit)
         data['tasks'] = health
         if include_jobs:
+            from jobs.task_health import task_issues
+            health['issues'] = task_issues(jobs)
             health['catalog'] = [
                 {**{key: job.get(key) for key in ('name', 'cn', 'depends_on', 'enabled')},
                  'status': (effective_task_run(job) or {}).get('status')}
