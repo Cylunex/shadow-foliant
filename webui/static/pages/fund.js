@@ -1,4 +1,4 @@
-import { reactive, ref, computed, nextTick, onMounted } from 'vue'
+import { reactive, ref, computed, watch, onMounted } from 'vue'
 import { api, fmt, fmt4, pct, money, cls, lineChart, useSort, symbolHref } from '../lib.js'
 
 import FundWorkspace from './fund-workspace.js'
@@ -25,11 +25,15 @@ export default {
       <div class="tab" :class="{active:tab==='diag'}" @click="tab='diag'; loadDiag()">组合</div>
     </div>
 
-    <FundWorkspace v-show="workspaceMode" ref="fundWorkspace" :mode="workspaceMode" :trade-prefill="tradePrefill" @refresh="loadMine"/>
+    <FundWorkspace v-show="workspaceMode" ref="fundWorkspace" :mode="workspaceMode" :trade-prefill="tradePrefill" @overview="acceptOverview" @refresh="loadTransactions"/>
     <div class="row" v-if="['screen','val','cmp'].includes(tab)"><button class="ghost" @click="tab='screen'">同类筛选</button><button class="ghost" @click="tab='val'">指数估值</button><button class="ghost" @click="tab='cmp'">基金对比</button></div>
     <!-- ============ 我的基金 ============ -->
     <div v-if="tab==='mine'">
       <div v-if="m.err" class="err">{{m.err}}</div>
+      <p v-if="m.overview && m.overview.valuation_count<m.overview.total_count" class="notice">
+        已估值 {{m.overview.valuation_count}} / {{m.overview.total_count}} 只，待补净值或对应日期的汇率。
+        <span v-for="(v,c) in m.overview.currency_subtotals" :key="c">{{c}} {{money(v)}} </span>
+      </p>
       <div class="row stretch">
         <div class="card flex1"><div class="k" style="color:var(--muted);font-size:12px">基金总市值（人民币）</div>
           <div style="font-size:24px;font-weight:700">{{money(totalMv)}}</div></div>
@@ -42,8 +46,8 @@ export default {
       </div>
       <div class="card">
         <h3>持有基金 <span style="color:var(--muted);font-weight:400;font-size:12px">(净值读库,秒开;成交确认后更新账本)</span>
-          <button class="ghost" style="float:right;margin-left:8px" :disabled="m.loading||m.navBusy" @click="loadMine">↻ 刷新</button>
-          <button class="ghost" style="float:right" :disabled="m.navBusy" @click="navRefresh" title="抓最新净值入库(每日收盘后跑一次即可)">{{m.navBusy?'更新净值中…':'⟳ 更新净值'}}</button></h3>
+          <button class="ghost" style="float:right;margin-left:8px" :disabled="fundWorkspace?.busy||m.navBusy" @click="loadMine">↻ 刷新</button>
+          <button class="ghost" style="float:right" :disabled="fundWorkspace?.busy||m.navBusy" @click="navRefresh" title="抓最新净值入库(每日收盘后跑一次即可)">{{m.navBusy?'更新净值中…':'⟳ 更新净值'}}</button></h3>
         <div v-if="m.holdings&&m.holdings.length" class="table-wrap" tabindex="0" aria-label="基金持有明细"><table>
           <thead><tr><th v-for="c in hcols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th><th></th></tr></thead>
           <tbody><tr v-for="h in sortedHoldings" :key="h.code">
@@ -54,7 +58,7 @@ export default {
             <td><button type="button" class="ghost" :disabled="m.removing" @click="del(h)">移除</button></td>
           </tr></tbody>
         </table></div>
-        <div v-else class="loading">暂无持有。到“流水与计划”录入实际成交回执。</div>
+        <div v-else-if="m.holdings" class="loading">暂无持有。到“流水与计划”录入实际成交回执。</div>
       </div>
 
 
@@ -113,7 +117,7 @@ export default {
           </div>
         </div>
       </div>
-      <div v-if="f.info" class="card"><h3>单位净值走势</h3><div ref="navc" class="chart"></div></div>
+      <div v-if="f.info" class="card"><h3>单位净值走势</h3><div ref="navc" v-chart class="chart"></div></div>
       <div v-if="f.info" class="card">
         <h3>定投回测</h3>
         <div class="row" style="flex-wrap:wrap">
@@ -149,7 +153,7 @@ export default {
           <div v-if="d.res.same_cash_baseline" class="sub">相同资金到达计划的普通定投收益 {{pct(d.res.same_cash_baseline.profit_pct)}}</div>
           <div v-if="d.res.lump_sum" class="sub">另列假设情景：{{d.res.lump_sum.assumption}}，收益 {{pct(d.res.lump_sum.profit_pct)}}。</div>
           <div class="sub">闲置现金 {{money(d.res.idle_cash)}} · 费用 {{money(d.res.total_fee)}} · 时间加权收益 {{pct(d.res.time_weighted_return)}}</div>
-          <div ref="dcac" class="chart" style="height:240px;margin-top:8px"></div>
+          <div ref="dcac" v-chart class="chart" style="height:240px;margin-top:8px"></div>
         </div>
       </div>
     </div>
@@ -310,11 +314,12 @@ export default {
 
     <!-- ============ 定投计划 ============ -->
     <div v-if="tab==='plans'">
+      <p v-if="m.txnError" role="alert" class="err">{{m.txnError}} <button class="ghost" @click="loadTransactions">重试</button></p>
       <div class="card" v-if="m.txns&&m.txns.length">
         <h3>申赎流水(最近)</h3>
         <div class="table-wrap" tabindex="0" aria-label="申赎流水"><table>
           <thead><tr><th>日期</th><th>代码</th><th>名称</th><th>类型</th><th>净值</th><th>份额</th><th>金额</th><th>持有后份额</th></tr></thead>
-          <tbody><tr v-for="(x,i) in m.txns.slice(0,30)" :key="i">
+          <tbody><tr v-for="(x,i) in m.txns" :key="i">
             <td>{{(x.trade_date||x.created_at||'').slice(0,10)}}</td><td><a class="link" :href="symbolHref('fund',x.code)">{{x.code}}</a></td><td>{{x.name||'—'}}</td>
             <td>{{x.txn_type}}</td><td>{{fmt4(x.nav)}}</td><td>{{fmt(x.shares)}}</td><td>{{money(x.amount)}}</td><td>{{fmt(x.pos_shares)}}</td>
           </tr></tbody>
@@ -357,26 +362,37 @@ export default {
     const tradePrefill = ref(null)
     const workspaceMode = computed(()=>({mine:'overview',plans:'plans',screen:'research',query:'experiments',diag:'portfolio'})[tab.value]||'')
     // —— 我的基金 ——
-    const m = reactive({ holdings:null, txns:null, err:'', loading:false, navBusy:false, removing:false })
+    const m = reactive({ holdings:null, txns:null, txnError:'', err:'', overview:null, navBusy:false, removing:false })
     const { sortBy, arrow, sorted: sortedHoldings } = useSort(()=>m.holdings, 'mv', -1)
     const hasForeign = computed(()=>m.holdings?.some(h=>h.currency && h.currency!=='CNY'))
-    const totalMv = computed(()=>m.holdings?.every(h=>h.mv_cny!=null)
-      ? m.holdings.reduce((sum,h)=>sum+h.mv_cny,0) : null)
-    const totalCost = computed(()=> hasForeign.value ? null : (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
+    const totalMv = computed(()=>m.overview?.total_mv)
+    const totalCost = computed(()=> !m.holdings || hasForeign.value ? null : (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
     const totalPnl = computed(()=> hasForeign.value ? null : (m.holdings||[]).some(h=>h.pnl!=null)?(m.holdings||[]).reduce((s,h)=>s+(h.pnl??0),0):null)
     const totalPnlPct = computed(()=> {if(hasForeign.value)return null;const cost=(m.holdings||[]).filter(h=>h.pnl!=null).reduce((s,h)=>s+(h.cost||0),0);return cost&&totalPnl.value!=null?totalPnl.value/cost:null})
-    const todayPnl = computed(()=>m.holdings?.some(h=>h.today_pnl_cny!=null)
-      ? m.holdings.reduce((sum,h)=>sum+(h.today_pnl_cny??0),0) : null)
-    async function loadMine(){
-      m.loading=true; m.err=''
-      try{ m.holdings = await api('/api/fund/holdings') }catch(e){ m.err=''+e }
-      try{ m.txns = await api('/api/fund/transactions') }catch(e){}
-      m.loading=false
+    const todayPnl = computed(()=>m.overview?.confirmed_daily_pnl)
+    function acceptOverview(overview){
+      m.overview=overview
+      m.holdings=overview.holdings
+    }
+    const loadMine=()=>fundWorkspace.value?.reload()
+    let transactionVersion=0
+    async function loadTransactions(){
+      const version=++transactionVersion
+      m.txnError=''
+      try{
+        const rows=await api('/api/fund/transactions?recent=30')
+        if(version===transactionVersion)m.txns=rows
+      }catch(error){
+        if(version===transactionVersion){
+          m.txns=null
+          m.txnError='流水读取失败，'+error.message
+        }
+      }
     }
     async function del(holding){
       if(m.removing || !confirm(`移除 ${holding.name || holding.code} 的当前持有记录？历史流水会保留。`)) return
       m.removing = true; m.err = ''
-      try{ await api('/api/fund/holdings/'+holding.code,{method:'DELETE'}); await Promise.all([loadMine(),fundWorkspace.value?.reload()]) }
+      try{ await api('/api/fund/holdings/'+holding.code,{method:'DELETE'}); await loadMine() }
       catch(e){ m.err=''+e }finally{ m.removing=false }
     }
     async function navRefresh(){
@@ -392,6 +408,12 @@ export default {
     const ap = reactive({ data:null, err:'', loading:false })
     let queryRevision = 0
     const navc = ref(), dcac = ref()
+    watch([navc,()=>f.nav],([el,rows])=>{
+      if(el&&rows?.length)lineChart(el,rows,'date','nav','#26c281')
+    },{flush:'post'})
+    watch([dcac,()=>d.res?.equity_curve],([el,rows])=>{
+      if(el&&rows?.length)lineChart(el,rows,'date','value','#f5a623')
+    },{flush:'post'})
     // —— 基金档案(重仓股/评级/基本信息,异步懒加载,不阻塞主查询)——
     const ex = reactive({ data:null, loading:false })
     const thList = computed(()=> (ex.data&&ex.data.top_holdings&&ex.data.top_holdings.holdings)||[])
@@ -411,16 +433,19 @@ export default {
       const code = f.code.trim()
       if(!code){ f.err='请填写基金代码'; return }
       const revision = ++queryRevision
-      Object.assign(f, {loadedCode:code, loading:true, err:'', info:null, score:null})
+      Object.assign(f, {loadedCode:code, loading:true, err:'', info:null, score:null, nav:null})
       Object.assign(d, {res:null, loading:false, cmp:null, cmpLoading:false})
       Object.assign(ap, {data:null, err:'', loading:false})
       Object.assign(ex, {data:null, loading:false})
       try{
         f.info = await api('/api/fund/'+code)
-        const nv = await api('/api/fund/'+code+'/nav')
-        await nextTick(); lineChart(navc.value, nv, 'date','nav','#26c281')
-        f.score = await api('/api/fund/'+code+'/score?extras=false')
-        loadExtras(code, revision)
+        void loadExtras(code, revision)
+        const parts = await Promise.allSettled([
+          api('/api/fund/'+code+'/nav').then(rows=>{f.nav=rows}),
+          api('/api/fund/'+code+'/score?extras=false').then(data=>{f.score=data})
+        ])
+        f.err=parts.flatMap((result,index)=>result.status==='rejected'
+          ? [(['净值','评分'][index])+'读取失败，'+result.reason.message] : []).join('。')
       }catch(e){ f.err=''+e }finally{ f.loading=false }
     }
     async function runDca(){
@@ -433,10 +458,6 @@ export default {
         d.res = result
         if(result.error){ f.err=result.error; return }
         void fundWorkspace.value?.reload()
-        if(result.equity_curve){
-          await nextTick()
-          if(revision === queryRevision) lineChart(dcac.value, result.equity_curve,'date','value','#f5a623')
-        }
       }catch(e){ if(revision === queryRevision) f.err=''+e }
       finally{ if(revision === queryRevision) d.loading=false }
     }
@@ -572,9 +593,15 @@ export default {
     }
     const valCls = lv => /低估/.test(lv||'')?'red':(/高估/.test(lv||'')?'green':'')
 
-    onMounted(()=>{ loadMine(); loadPlans(); if(props.initialCode)void load() })
+    watch(tab,mode=>{
+      if(mode==='plans'){
+        void loadTransactions()
+        if(!pl.plans)void loadPlans()
+      }
+    })
+    onMounted(()=>{ if(props.initialCode)void load() })
     return { tab, symbolHref, m, fundWorkspace, hcols:HCOLS, sortedHoldings, sortBy, arrow, totalMv, totalCost, totalPnl, totalPnlPct, todayPnl,
-             loadMine, navRefresh, tradePrefill, workspaceMode, del, useForTxn,
+             loadMine, acceptOverview, loadTransactions, navRefresh, tradePrefill, workspaceMode, del, useForTxn,
              f, d, navc, dcac, load, runDca, runDcaCompare, pl, np, periodCn, stratCn, loadPlans, addPlan, setAnchor, togglePlan, delPlan,
              ap, loadPanel,
              ex, thList, basicOf, stars, feeFmt,

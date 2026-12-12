@@ -243,6 +243,7 @@ def engine_hash():
         "fund_calendar.py",
         "fund_dca.py",
         "fund_backtest.py",
+        "../core/return_metrics.py",
     )
     return fingerprint(
         {name: sha256((root / name).read_bytes()).hexdigest() for name in files}

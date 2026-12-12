@@ -1154,7 +1154,7 @@ class PortfolioBacktestReq(BaseModel):
 
 @app.post("/api/backtest/portfolio")
 def backtest_portfolio(req: PortfolioBacktestReq):
-    """组合级回测:一个现金账户、并发持仓上限、先卖后买、含交易成本,
+    """组合级回测:一个现金账户、并发持仓上限、开盘买入、日内卖出、含交易成本,
     输出组合 CAGR/最大回撤/夏普/胜率/净值曲线并对比沪深300。无前视(次日开盘建仓)。
     单股回测(/api/stock/.../backtest)系统性高估收益,组合回测才是实盘口径。"""
     try:
@@ -1184,7 +1184,7 @@ def backtest_portfolio(req: PortfolioBacktestReq):
             hold_days=req.hold_days, stop_pct=req.stop_pct, target_pct=req.target_pct,
             max_positions=req.max_positions, initial_cash=req.initial_cash,
             allocation=req.allocation, benchmark=req.benchmark or None,
-            curve_points=150,
+            curve_points=150, attribution=req.attribution,
         )
         if req.use_live:
             r = portfolio_backtest_live(stocks, start, end, **common)
@@ -1192,13 +1192,6 @@ def backtest_portfolio(req: PortfolioBacktestReq):
             r = portfolio_backtest(stocks, start, end, strategy_id=req.strategy, **common)
         if "error" in r:
             return _err(r.get("error"))
-        # 分层归因须在裁剪 trades 前算(用全量成交)
-        if req.attribution:
-            try:
-                from backtest_attribution import attribute
-                r["attribution"] = attribute(r)
-            except Exception as ae:
-                r["attribution"] = {"ok": False, "error": str(ae)[:120]}
         # trades 可能很多,只回最近 60 笔(摘要+曲线为主)
         r["trades"] = r.get("trades", [])[-60:]
         return _ok(r)
@@ -1644,11 +1637,11 @@ def fund_add_transaction(req: FundTxnReq):
 
 
 @app.get("/api/fund/transactions")
-def fund_transactions(code: str = ""):
+def fund_transactions(code: str = "", recent: int = 0):
     try:
         import fund_db
         fund_db.init_db()
-        return _ok(fund_db.get_transactions(code or None))
+        return _ok(fund_db.get_transactions(code or None, recent=recent))
     except Exception as e:
         return _err(e)
 
@@ -3083,7 +3076,11 @@ def agent_cockpit_view(recent_limit: int = 12, compact: bool = False):
     """Web 只读复用 Agent 总览，便于诊断任务/数据状态。"""
     try:
         from jobs.task_control import agent_cockpit
-        return _ok(agent_cockpit(recent_limit=recent_limit, compact=compact))
+        from core.runtime_health import configuration_flags
+        result = agent_cockpit(recent_limit=recent_limit, compact=compact, include_jobs=not compact)
+        if not compact:
+            result['data']['features'] = configuration_flags()
+        return _ok(result)
     except Exception as e:
         return _err(e)
 
@@ -3096,6 +3093,24 @@ def latest_unified_selection():
         return _ok(latest_selection_artifact() or {})
     except Exception as e:
         return _err(e)
+
+
+@app.get("/api/screen/performance")
+def selection_review(days: int = 30, horizon: int = 5):
+    """Read published, matched TOP5 and TOP15 cohorts without refreshing prices."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from analysis.selection_review import published_review
+    from data.research_store import ResearchStore
+
+    if days not in (30, 90, 180) or horizon not in (1, 3, 5, 10, 20):
+        return _err("复盘范围或持有期无效")
+    try:
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        return _ok(published_review(ResearchStore(ensure_schema=False),
+                                    as_of=today, days=days, horizon=horizon))
+    except Exception as exc:
+        return _err(exc)
 
 
 class StockTradePreviewReq(BaseModel):

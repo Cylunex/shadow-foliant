@@ -155,3 +155,60 @@ def test_portfolio_open_cannot_spend_later_sales_or_liquidate_a_new_final_positi
     assert [(t["symbol"], t["exit_date"]) for t in result["trades"]] == [("600001", dates[2])]
     assert result["summary"]["open_position_count"] == 1
     assert result["summary"]["open_position_value"] > 0
+
+
+def test_backtest_keeps_daily_statistics_before_render_sampling_and_stops_idle_tail():
+    import json
+    from analysis.backtest_attribution import attribute
+
+    dates = pd.bdate_range("2024-01-01", periods=400).strftime("%Y-%m-%d").tolist()
+    prices = [10 + (i % 7) * .02 for i in range(len(dates))]
+    bars = pd.DataFrame(dict(date=dates, open=10., high=10.5, low=9.6, close=prices, volume=10000))
+    index = {day: 100 + (i % 5) * .01 for i, day in enumerate(dates)}
+    with patch.object(pbt, "_trigger_dates", return_value=dates[:300:12]), \
+            patch.object(pbt, "_benchmark_series", return_value=index):
+        result = pbt.portfolio_backtest([("600001", "样本")], dates[0], dates[310],
+            df_fetcher=lambda *_: bars, attribution=True, curve_points=60)
+    assert len(result["equity_curve"]) <= 60
+    assert result["equity_curve"][-1]["date"] == dates[310]
+    assert result["config"]["daily_points"] == 311
+    assert all(dates[p["bar_index"]] == p["date"] for p in result["equity_curve"])
+    assert result["attribution"]["beta_regression"]["n_days"] == 310
+    assert result["attribution"]["monte_carlo"]["n_days"] == 310
+    assert result["attribution"]["monte_carlo"]["maxdd_actual_pct"] == result["summary"]["max_dd_pct"]
+    assert attribute(result)["ok"] is False
+    json.dumps(result, allow_nan=False)
+
+
+def test_benchmark_alignment_and_unavailable_attribution():
+    import numpy as np
+    from analysis.backtest_attribution import attribute, _max_drawdown_from_returns, _regime_attribution
+
+    dates = pd.bdate_range("2025-01-01", periods=40).strftime("%Y-%m-%d").tolist()
+    for missing in (dates[0], dates[-1]):
+        with patch.object(pbt, "_benchmark_series", return_value={d: 100 for d in dates if d != missing}):
+            assert pbt._benchmark_compare("000300", dates, 1000) is None
+    with patch.object(pbt, "_benchmark_series", return_value={dates[0]: 100, dates[-1]: 101}):
+        bench = pbt._benchmark_compare("000300", dates, 1000)
+    assert bench["max_dd_pct"] is None and bench["curve"][1] is None
+    assert bench["total_return_pct"] == 1
+    assert round(_max_drawdown_from_returns(np.array([-.1, .2])), 2) == -10
+    assert '✅' not in attribute({"equity_curve": [], "trades": []})["verdict"]
+    curve = [{"nav": .994 ** i * (1 + .001 * (i % 2)), "bench_nav": 1 + .001 * (i % 3),
+              "date": d} for i, d in enumerate(dates)]
+    attr = attribute({"equity_curve": curve, "trades": []}, mc_shuffles=4)
+    assert "显著为负" in attr["monte_carlo"]["sharpe_note"]
+    assert "显著为负" in attr["verdict"]
+    curve[-1]["bench_nav"] = 1.2
+    trades = [{"entry_date": day, "pnl": 1} for day in (dates[1], dates[-1])]
+    regimes = _regime_attribution(curve, trades)
+    assert regimes["unclassified_count"] == 1
+    assert regimes["by_regime"][0]["regime"] == "震荡"
+
+
+def test_flat_or_missing_history_does_not_create_a_sharpe_statistic():
+    from analysis.backtest_attribution import attribute
+    result = attribute({"equity_curve": [{"nav": 1.0}] * 40}, mc_shuffles=3)
+    assert result["monte_carlo"] is None
+    assert "波动过小" in result["verdict"]
+    assert attribute([])["ok"] is False

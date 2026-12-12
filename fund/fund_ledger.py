@@ -191,31 +191,34 @@ def normalize(row, index=0):
 
 def _load(cur, codes):
     openings, events = {}, []
-    for code in sorted(set(codes)):
-        cur.execute("SELECT payload FROM fund_ledger_openings WHERE code=?", (code,))
-        row = cur.fetchone()
-        if row:
-            openings[code] = json.loads(row[0])
-        else:
-            cur.execute(
-                "SELECT name,shares,cost_nav FROM fund_holdings WHERE code=?", (code,)
-            )
-            old = cur.fetchone()
+    codes = sorted(set(codes))
+    # Preserve the code/event order used by preview fingerprints. Batch below
+    # the parameter limit of older SQLite databases.
+    for start in range(0, len(codes), 500):
+        group = codes[start:start + 500]
+        marks = ",".join("?" for _ in group)
+        cur.execute(f"SELECT code,payload FROM fund_ledger_openings WHERE code IN ({marks})", group)
+        frozen = {code: json.loads(payload) for code, payload in cur.fetchall()}
+        legacy = {}
+        missing = [code for code in group if code not in frozen]
+        if missing:
+            placeholders = ",".join("?" for _ in missing)
+            cur.execute(f"SELECT code,name,shares,cost_nav FROM fund_holdings WHERE code IN ({placeholders})", missing)
+            legacy = {code: (name, shares, cost) for code, name, shares, cost in cur.fetchall()}
+        for code in group:
+            if code in frozen:
+                openings[code] = frozen[code]
+                continue
+            name, shares, cost = legacy.get(code, (None, 0, 0))
             openings[code] = {
-                "code": code,
-                "name": old[0] if old else None,
-                "shares": str(old[1] or 0) if old else "0",
-                "cost_nav": str(old[2] or 0) if old else "0",
-                "as_of": now()[:10] if old and old[1] else None,
-                "account": "default",
-                "channel": "default",
-                "history_status": "opening_only"
-                if old and old[1]
-                else "complete_from_zero",
+                "code": code, "name": name, "shares": str(shares or 0), "cost_nav": str(cost or 0),
+                "as_of": now()[:10] if shares else None,
+                "account": "default", "channel": "default",
+                "history_status": "opening_only" if shares else "complete_from_zero",
             }
         cur.execute(
-            "SELECT payload FROM fund_ledger_events WHERE code=? ORDER BY event_date,event_id",
-            (code,),
+            f"SELECT payload FROM fund_ledger_events WHERE code IN ({marks}) ORDER BY code,event_date,event_id",
+            group,
         )
         events.extend(json.loads(r[0]) for r in cur.fetchall())
     return openings, events

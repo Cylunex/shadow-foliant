@@ -690,7 +690,7 @@ class BacktestRunService:
 
     @staticmethod
     def _backtest_preview(run_id: str, request: dict[str, Any]) -> dict[str, Any]:
-        from analysis.portfolio_backtest import portfolio_backtest
+        from analysis.portfolio_backtest import portfolio_backtest, _display_curve
 
         result = portfolio_backtest(
             [(symbol, "") for symbol in request["symbols"]],
@@ -716,7 +716,7 @@ class BacktestRunService:
         prov = provenance(
             run_id=run_id,
             decision_at=now_iso(),
-            market_as_of=request["end"],
+            market_as_of=(result.get("config") or {}).get("valuation_end") or request["end"],
             financial_cutoff_at=now_iso(),
             universe_snapshot_id=payload_hash(request["symbols"]),
             input_manifest_id=manifest,
@@ -737,7 +737,7 @@ class BacktestRunService:
                 "request": request,
                 "summary": summary,
                 "trades": (result.get("trades") or [])[:50],
-                "equity_curve": (result.get("equity_curve") or [])[:120],
+                "equity_curve": _display_curve(result.get("equity_curve") or [], 120),
             },
         )
 

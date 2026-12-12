@@ -25,6 +25,11 @@
 未与持仓快照对齐时不输出超额收益，不能把旧指数收盘与更新的组合市值相比。
 
 成交按上海业务日直接在数据库内按日聚合，统计覆盖两个快照之间的全部买卖。
+股票与基金都按同日净额计算 XIRR，有效现金流跨度不足 30 天时留空。参考
+[PyXIRR 对多重内部收益率的说明](https://github.com/Anexen/pyxirr#multiple-irr-problem)，
+多次变号时基金不输出 XIRR。股票账户允许中途卖出再投入，但仅在能确认唯一解时显示。
+参考 [VectorBT 的回撤记录](https://vectorbt.dev/api/generic/drawdowns/)，页面分别列出
+最深回撤的起点、谷底和恢复日，以及当前净值距近期高点的跌幅。
 
 计算口径参考 [Portfolio Performance 的现金流与收益说明](https://help.portfolio-performance.info/en/concepts/performance/time-weighted/)
 及 [Empyrical 的累计收益回撤计算](https://github.com/quantopian/empyrical/blob/master/empyrical/stats.py)，
@@ -37,6 +42,14 @@
 期末可卖持仓按收盘价清算，当天买入或不能成交的持仓保留市值。模拟参考了
 [LEAN 的数据时间边界](https://www.quantconnect.com/docs/v2/writing-algorithms/key-concepts/time-modeling/timeslices)
 和 [Backtrader 的订单撮合规则](https://www.backtrader.com/docu/order-creation-execution/order-creation-execution/)。
+
+信号截止后，已触发的买单和在途持仓可以延长估值区间。最后一笔退出后的空仓尾段
+不计入额外样本。页面列出实际估值起止日期。参考
+[Backtesting.py 的回测报告](https://kernc.github.io/backtesting.py/doc/examples/Quick%20Start%20User%20Guide.html)
+和 [QuantStats 的收益报告](https://github.com/ranaroussi/quantstats/blob/main/quantstats/reports.py)，
+回归、市况和回撤置换都在抽样展示前计算。开盘入场市况只用前一日及更早的指数收盘价。
+基准首末报价缺失时不计算超额。中间有缺口时保留区间涨幅，省略基准最大回撤，
+回归只用两端都有报价的相邻日收益。
 
 ## 运维
 

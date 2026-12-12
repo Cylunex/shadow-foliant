@@ -109,6 +109,7 @@ _add(
     "/api/research/industry-reports",
     "/api/signals/outcomes/stats",
     "/api/screen/latest",
+    "/api/screen/performance",
     "/api/research/source-contracts",
     "/api/research/data-capabilities",
     "/api/research/artifacts/latest",

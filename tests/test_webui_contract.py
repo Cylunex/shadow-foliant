@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -26,7 +27,11 @@ def test_a_share_market_colors_are_explicit_and_consistent():
 def test_webui_defaults_to_agent_cockpit_with_grouped_navigation():
     app = _read("webui/static/app.js")
 
-    assert "location.hash || '#cockpit'" in app
+    assert re.search(r"location\.hash\s*\|\|\s*'#cockpit'", app)
+    routes = re.findall(r"load:\(\)=>import\('\./(pages/[^']+)'\)", app)
+    assert "pages/cockpit.js" in routes and len(routes) == app.count(" icon:")
+    assert all((STATIC / route).is_file() for route in routes)
+    assert " from './pages/" not in app
     assert "const NAV_GROUPS" in app
     for group in ("工作台", "资产管理", "投研中心", "策略与自动化"):
         assert f"title:'{group}'" in app
@@ -51,10 +56,13 @@ def test_static_assets_are_present_and_versioned():
     manifest = _read("webui/static/manifest.webmanifest")
     service_worker = _read("webui/static/sw.js")
 
-    assert 'styles.css?v=8' in index
-    assert 'app.js?v=8' in index
+    versions = dict(re.findall(r'(styles\.css|app\.js)\?v=([1-9]\d*)', index))
+    assert versions.keys() == {"styles.css", "app.js"}
+    assert versions["styles.css"] == versions["app.js"]
+    assert "echarts.min.js" not in index
+    assert (STATIC / "vendor/echarts/echarts.min.js").is_file()
     assert "A股" in manifest
-    assert "sf-shell-v3" in service_worker
+    assert re.search(r"sf-shell-v[1-9]\d*", service_worker)
     assert "!resp.redirected" in service_worker
     for asset in ("app.js", "styles.css", "manifest.webmanifest", "sw.js"):
         assert (STATIC / asset).is_file()

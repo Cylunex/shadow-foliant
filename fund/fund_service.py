@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from datetime import date, timedelta
+from collections import defaultdict
 import json
 from fund.fund_contracts import VERSION, code6, daily_result, fingerprint, now, product
 from fund import fund_ledger as ledger
@@ -139,14 +140,19 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
         transactions = books["transactions"]
     rows = []
     profiles = {r["code"]: r for r in ledger.list_saved("profile")} if holdings or books else {}
+    todays_events = defaultdict(list)
+    for event in transactions:
+        if event["confirmation_date"] == as_of:
+            todays_events[event["code"]].append(event)
+    incomplete_history = {row["code"] for row in (books or {}).get("history", [])
+                          if row["history_status"] != "complete_from_zero"}
+    lots = defaultdict(list)
+    for position in (books or {}).get("positions", []):
+        lots[position["code"]].extend(position["lots"])
     for h in holdings:
         code = code6(h["code"])
         info = navs.get(code, {})
-        tx = [
-            t
-            for t in transactions
-            if t["code"] == code and t["confirmation_date"] == as_of
-        ]
+        tx = todays_events[code]
         if float(h.get("shares") or 0) <= 0 and not tx:
             continue
         profile = profiles.get(code, product(code, h.get("name")))
@@ -177,17 +183,8 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
                 "profile": profile,
                 "data_basis": info.get("unit_nav_kind") or "confirmed_nav",
                 "source": info.get("source"),
-                "unknown_cost_history": not books
-                or any(
-                    x["code"] == code and x["history_status"] != "complete_from_zero"
-                    for x in books["history"]
-                ),
-                "lots": [
-                    lot
-                    for pos in (books or {}).get("positions", [])
-                    if pos["code"] == code
-                    for lot in pos["lots"]
-                ],
+                "unknown_cost_history": not books or code in incomplete_history,
+                "lots": lots[code],
             }
         )
     fresh = sum(r["today_pnl_cny"] is not None for r in rows)
@@ -540,14 +537,13 @@ def investor_performance(snapshot, books, profiles=None):
     available = [(d, a) for d, a in flows if str(d.date()) <= snapshot["as_of"]]
     terminal += sum(a for d, a in flows if str(d.date()) > snapshot["as_of"])
     available.append((pd.Timestamp(snapshot["as_of"]), terminal))
+    rate = xirr(available)
     return {
         "status": "ready",
         "net_profit": round(sum(a for _, a in available), 2),
-        "annualized_irr": xirr(available),
+        "annualized_irr": rate,
         "basis": "基金投资者现金流；历史从零且费用完整时可计算",
-        "xirr_status": "available"
-        if xirr(available) is not None
-        else "short_history_or_ambiguous_root",
+        "xirr_status": "available" if rate is not None else "short_history_or_ambiguous_root",
     }
 
 

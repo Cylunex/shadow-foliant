@@ -192,25 +192,37 @@ def add_transaction(code: str, txn_type: str, nav: float, amount=None, shares=No
             'event_id':ledger.normalize(row)['event_id'],'skipped':result['skipped']}
 
 
-def get_transactions(code: str = None) -> List[Dict]:
-    conn = _conn()
-    cur = conn.cursor()
+def get_transactions(code: str = None, *, recent: int = 0) -> List[Dict]:
+    """Default to chronological history. A bounded recent view is newest first."""
+    if not 0 <= recent <= 500:
+        raise ValueError("最近流水笔数须在 0 至 500 之间")
+    sql = """SELECT code,name,txn_type,nav,shares,amount,fee,trade_date,
+             pos_shares,pos_cost_nav,delta_shares,source,note FROM fund_transactions"""
+    params = []
     if code:
-        cur.execute("""SELECT code,name,txn_type,nav,shares,amount,fee,trade_date,
-            pos_shares,pos_cost_nav,delta_shares,source,note FROM fund_transactions
-            WHERE code=? ORDER BY trade_date, id""", (str(code).zfill(6),))
+        sql += " WHERE code=?"
+        params.append(str(code).zfill(6))
+    if recent:
+        sql += " ORDER BY trade_date DESC NULLS LAST, id DESC LIMIT ?"
+        params.append(recent)
     else:
-        cur.execute("""SELECT code,name,txn_type,nav,shares,amount,fee,trade_date,
-            pos_shares,pos_cost_nav,delta_shares,source,note FROM fund_transactions
-            ORDER BY trade_date, id""")
+        sql += " ORDER BY trade_date, id"
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    if recent:
+        rows.reverse()
     cols = ['code', 'name', 'txn_type', 'nav', 'shares', 'amount', 'fee', 'trade_date',
             'pos_shares', 'pos_cost_nav', 'delta_shares', 'source', 'note']
-    rows = cur.fetchall()
-    conn.close()
     old = [{**dict(zip(cols,r)), 'history_status':'legacy_unverified'} for r in rows]
     from fund.fund_ledger import read
     new = read([str(code).zfill(6)] if code else None)['transactions']
-    return sorted(old+new,key=lambda r:str(r.get('trade_date') or ''))
+    history = sorted(old + new, key=lambda r: str(r.get('trade_date') or ''))
+    return history[-recent:][::-1] if recent else history
 
 
 # --------------------------------------------------------------------------

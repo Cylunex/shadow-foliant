@@ -1,4 +1,4 @@
-import { reactive, ref, computed, nextTick, watch } from 'vue'
+import { reactive, ref, computed, watch } from 'vue'
 import { api, fmt, pct, cls, lineChart, pieChart, useSort, symbolHref } from '../lib.js'
 
 const STOCK_COLS = [
@@ -18,8 +18,8 @@ export default {
         :aria-pressed="tab===item.key" @click="tab=item.key">{{item.label}}</button>
     </div>
     <div class="row" style="margin-bottom:12px">
-      <button type="button" class="ghost" :disabled="busy[tab]" @click="load(tab)">刷新本页</button>
-      <button v-if="tab==='performance'" type="button" :disabled="snapshotBusy" @click="snapshot">保存净值快照</button>
+      <button type="button" class="ghost" :disabled="busy[tab]||(tab==='performance'&&snapshotBusy)" @click="load(tab)">刷新本页</button>
+      <button v-if="tab==='performance'" type="button" :disabled="snapshotBusy||busy.performance" @click="snapshot">保存净值快照</button>
       <button v-if="tab==='risk'" type="button" :disabled="p.optBusy" @click="optimize">建议配比</button>
       <span v-if="tab==='performance'&&p.snapMsg" class="pill">{{p.snapMsg}}</span>
       <span v-if="busy[tab]" role="status">正在读取…</span>
@@ -62,7 +62,7 @@ export default {
       </template>
       <div style="flex:1;min-width:220px">
         <div class="sub">近30日每日盈亏(收盘口径)</div>
-        <div ref="pnlchart" class="chart" style="height:84px"></div>
+        <div v-if="p.daily?.series?.length" ref="pnlchart" v-chart class="chart" style="height:84px"></div>
       </div>
     </div>
     <div class="card">
@@ -77,7 +77,7 @@ export default {
     </div>
     </section>
     <section v-else-if="tab==='performance'">
-    <div class="card"><h3>组合净值曲线</h3><div ref="curve" class="chart" style="height:240px"></div>
+    <div class="card"><h3>组合净值曲线</h3><div v-if="p.curve?.length" ref="curve" v-chart class="chart" style="height:240px"></div>
       <div v-if="p.curve&&!p.curve.length" class="loading">暂无快照(盘后任务落点)。</div></div>
     <div class="card" v-if="p.perf && p.perf.n_snapshots">
       <h3>📈 股票持仓绩效 <span style="color:var(--muted);font-weight:400;font-size:12px">(TWR时间加权 / 区间XIRR资金加权年化)</span></h3>
@@ -93,6 +93,13 @@ export default {
           <b style="font-size:18px"><span class="green">{{p.perf.risk.max_drawdown_pct}}%</span><span v-if="p.perf.risk.volatility_pct!=null"> / {{p.perf.risk.volatility_pct}}%</span></b>
           <span v-if="p.perf.risk.sharpe!=null" class="sub"> 夏普{{p.perf.risk.sharpe}}</span></div>
       </div>
+      <p class="sub" v-if="p.perf.risk?.dd_trough_date">
+        最大回撤从 {{p.perf.risk.dd_peak_date}} 至 {{p.perf.risk.dd_trough_date}}，
+        {{p.perf.risk.dd_recover_date ? p.perf.risk.dd_recover_date+' 恢复' : '尚未恢复'}}。
+        当前距近期高点 {{p.perf.risk.current_drawdown_pct}}%。
+      </p>
+      <p class="sub" v-if="p.bench?.comparison_status==='unmatched_endpoint_dates'">基准缺少同日首末报价，暂缺超额收益。</p>
+      <p class="sub" v-if="p.bench?.comparison_status==='partial'">基准有 {{p.bench.missing_benchmark_points}} 个交易日缺报价，区间收益只使用首末日价格。</p>
       <div v-if="p.perf.attribution && p.perf.attribution.total!=null" class="sub" style="margin-top:10px">
         盈亏归因:已实现 <b :class="cls(p.perf.attribution.realized)">{{money(p.perf.attribution.realized)}}</b>
         + 浮动 <b :class="cls(p.perf.attribution.unrealized)">{{money(p.perf.attribution.unrealized)}}</b>
@@ -127,7 +134,7 @@ export default {
       <div v-if="p.opt.portfolio_vol_pct" class="sub" style="margin-top:6px">组合年化波动:风险平价 {{p.opt.portfolio_vol_pct.risk_parity}}% · 最小方差 {{p.opt.portfolio_vol_pct.min_variance}}% · 等权 {{p.opt.portfolio_vol_pct.equal}}%</div>
     </div>
     <div class="row stretch">
-      <div class="card flex1"><h3>大类资产配置</h3><div ref="alloc" class="chart" style="height:240px"></div></div>
+      <div class="card flex1"><h3>大类资产配置</h3><div v-if="p.overview?.allocation" ref="alloc" v-chart class="chart" style="height:240px"></div></div>
       <div class="card flex1">
         <h3>情景压力测试(股票+基金)</h3>
         <table v-if="p.stress&&p.stress.length"><thead><tr><th>情景</th><th>组合损益</th></tr></thead>
@@ -313,20 +320,24 @@ export default {
     const loaded=new Set()
     const money=value=>value==null?'—':Number(value).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2})
 
-    function draw(){
-      if(p.daily?.series?.length)lineChart(pnlchart.value,p.daily.series.map(s=>({date:s.snap_date,pnl:s.total_daily_pnl})),'date','pnl','#4f7cff')
-      if(p.overview?.allocation)pieChart(alloc.value,Object.entries(p.overview.allocation))
-      if(p.curve?.length)lineChart(curve.value,p.curve.map(s=>({date:s.snap_date,mv:s.total_mv})),'date','mv','#4f7cff')
-    }
+    watch([pnlchart,()=>p.daily?.series],([el,rows])=>{
+      if(el&&rows?.length)lineChart(el,rows,'snap_date','total_daily_pnl','#4f7cff')
+    },{flush:'post'})
+    watch([alloc,()=>p.overview?.allocation],([el,items])=>{
+      if(el&&items)pieChart(el,Object.entries(items))
+    },{flush:'post'})
+    watch([curve,()=>p.curve],([el,rows])=>{
+      if(el&&rows?.length)lineChart(el,rows,'snap_date','total_mv','#4f7cff')
+    },{flush:'post'})
 
     async function load(target){
       if(busy[target])return
       busy[target]=true
       errors[target]=[]
+      // A newly saved curve must never be compared with the preceding snapshot.
+      if(target==='performance')for(const [key] of sources[target])p[key]=null
       const results=await Promise.allSettled(sources[target].map(async ([key,label,path])=>{
         p[key]=await api(path)
-        await nextTick()
-        if(tab.value===target)draw()
       }))
       errors[target]=results.flatMap((result,index)=>result.status==='rejected'?
         [sources[target][index][1]+'：'+result.reason.message]:[])
@@ -340,11 +351,7 @@ export default {
       try{
         const r=await api('/api/portfolio/snapshot',{method:'POST'})
         p.snapMsg=r.saved?('已落快照 '+r.snap_date+' · 市值 '+money(r.total_mv)):(r.msg||'无持仓')
-        if(r.saved){
-          p.curve=await api('/api/portfolio/curve')
-          await nextTick()
-          draw()
-        }
+        if(r.saved)await load('performance')
       }catch(e){p.snapMsg+= (p.snapMsg?' · ':'')+e.message}
       finally{snapshotBusy.value=false}
     }
@@ -354,10 +361,8 @@ export default {
       catch(e){ p.opt={error:''+e, used:[]} }
       finally{ p.optBusy=false }
     }
-    watch(tab,async target=>{
+    watch(tab,target=>{
       if(!loaded.has(target))void load(target)
-      await nextTick()
-      draw()
     },{immediate:true})
     return { symbolHref, p,tab,tabs,busy,errors,snapshotBusy, closePnl, chinaTime, alloc, curve, pnlchart, todayStock, scols:STOCK_COLS, sortedStocks, sortBy, arrow,
              snapshot, optimize, load, fmt, pct, money, cls,

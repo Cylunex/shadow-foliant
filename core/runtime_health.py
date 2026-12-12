@@ -166,7 +166,7 @@ def _queue_check() -> Dict[str, Any]:
                 pass
 
 
-def _configuration_flags() -> Dict[str, bool]:
+def configuration_flags() -> Dict[str, bool]:
     provider_keys = (
         'DEEPSEEK_API_KEY', 'SILICONFLOW_API_KEY', 'TONGYI_API_KEY',
         'DASHSCOPE_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY',
@@ -206,5 +206,5 @@ def snapshot() -> Dict[str, Any]:
                 None if not expected_revision else _REVISION == expected_revision
             )},
         },
-        'features': _configuration_flags(),
+        'features': configuration_flags(),
     }

@@ -955,3 +955,29 @@ def test_dated_currency_marks_reconcile_snapshot_diagnostics_and_daily_pnl(db):
     assert service.investor_performance(snap, flows, {code:profile})["net_profit"] == 10
     flows["transactions"][0]["settlement_date"] = "2025-03-05"
     assert service.investor_performance(snap, flows, {code:profile})["net_profit"] == 0
+
+
+def test_recent_transactions_are_newest_first_across_both_books(db):
+    with ledger.transaction(True) as cur:
+        for day in ("2024-03-02", "2024-03-03", "2024-03-05"):
+            cur.execute("INSERT INTO fund_transactions(code,trade_date,amount) VALUES (?,?,?)", ("000001", day, 10))
+    ledger.commit([{"code":"000001", "trade_date":"2024-03-04", "txn_type":"申购",
+                    "amount":20, "shares":20, "nav":1}])
+    assert [str(row["trade_date"]) for row in db.get_transactions()] == [
+        "2024-03-02", "2024-03-03", "2024-03-04", "2024-03-05"]
+    assert [str(row["trade_date"]) for row in db.get_transactions("000001", recent=2)] == [
+        "2024-03-05", "2024-03-04"]
+
+
+def test_ledger_batches_mixed_openings_without_per_holding_queries(db):
+    codes = [str(i).zfill(6) for i in range(1, 62)]
+    ledger.commit([{"code":codes[0], "trade_date":"2024-03-04", "txn_type":"申购",
+                    "amount":20, "shares":20, "nav":1}])
+    db.upsert_holding(codes[-1], name="传统持仓", shares=20, cost_nav=1)
+    with ledger.transaction() as cur:
+        traced = Mock(wraps=cur)
+        openings, events = ledger._load(traced, reversed(codes))
+        assert traced.execute.call_count == 3
+    assert list(openings) == codes
+    assert openings[codes[-1]]["history_status"] == "opening_only"
+    assert len(events) == 1 and events[0]["code"] == codes[0]

@@ -7,7 +7,7 @@ const STATUS_CN = {
   error:'失败', failed:'失败', missing:'缺失', running:'运行中', queued:'排队中',
   skipped:'已跳过', interrupted:'已中断', timeout:'超时',
 }
-const FINAL_BAD = new Set(['error','failed','timeout','interrupted'])
+const FINAL_BAD = new Set(['error','failed','timeout','interrupted','degraded','partial'])
 
 export default {
   components: {DecisionLoop},
@@ -20,10 +20,10 @@ export default {
         <p>运行状态、今日选股、任务依赖和策略部署集集中在一屏；页面只读取现有产物。</p>
       </div>
       <div class="hero-status">
-        <span class="status-dot" :class="s.health?.ready?'ready':'offline'"></span>
+        <span class="status-dot" :class="s.res?.status==='success'&&!s.err?'ready':'offline'"></span>
         <div>
-          <strong>{{s.health?.ready?'生产服务就绪':'服务状态未知'}}</strong>
-          <small>{{revision}} · {{s.health?.checks?.database?.backend||'数据库未知'}}</small>
+          <strong>{{s.err?'刷新失败':s.res?statusText(s.res.status):'同步中'}}</strong>
+          <small>{{s.loadedAt?'上次读取 '+s.loadedAt:'正在读取项目状态'}}</small>
         </div>
         <button class="ghost" :disabled="s.loading" @click="load">{{s.loading?'同步中…':'刷新'}}</button>
       </div>
@@ -32,10 +32,10 @@ export default {
     <div v-if="s.err" class="err" style="margin-top:14px">{{s.err}}</div>
     <div class="stat-grid" style="margin:16px 0">
       <div class="stat-card"><div class="stat-label">持仓标的</div><div class="stat-value">{{d.holding_count??'—'}}</div><div class="stat-note">当前组合</div></div>
-      <div class="stat-card"><div class="stat-label">最终优选</div><div class="stat-value">{{finalRows.length}}</div><div class="stat-note">{{selectionDate||'尚无快照'}}</div></div>
+      <div class="stat-card"><div class="stat-label">最终优选</div><div class="stat-value">{{d.selection?.data?.final_rows?.length??'—'}}</div><div class="stat-note">{{selectionDate||'尚无快照'}}</div></div>
       <div class="stat-card"><div class="stat-label">活跃推荐</div><div class="stat-value">{{d.active_recommendation_count??'—'}}</div><div class="stat-note">真实盈亏跟踪中</div></div>
       <div class="stat-card"><div class="stat-label">活跃信号</div><div class="stat-value">{{d.active_signal_count??'—'}}</div><div class="stat-note">结构化操作主张</div></div>
-      <div class="stat-card"><div class="stat-label">后台任务</div><div class="stat-value">{{d.tasks?.total??s.jobs.length}}</div><div class="stat-note">异常 {{d.tasks?.failed_recent?.length||0}} · 运行 {{runningJobs.length}}</div></div>
+      <div class="stat-card"><div class="stat-label">后台任务</div><div class="stat-value">{{d.tasks?.total??'—'}}</div><div class="stat-note">异常 {{d.tasks?.failed_count??'—'}} · 运行 {{d.tasks?runningJobs.length:'—'}}</div></div>
       <div class="stat-card"><div class="stat-label">在线策略</div><div class="stat-value">{{d.strategy_deployment?.base_total??'—'}}</div><div class="stat-note">进化 {{d.strategy_deployment?.evolved_base??0}} · 组合 {{d.strategy_deployment?.composed?.length||0}}</div></div>
     </div>
 
@@ -62,7 +62,7 @@ export default {
           <div class="pick-reason">{{r.final_reason||'等待结构化优选依据'}}</div>
         </article>
       </div>
-      <div v-else class="empty-state"><div><b>暂无最终优选</b><br>下一次综合选股完成后自动生成。</div></div>
+      <div v-else class="empty-state"><div><b>{{d.selection?'暂无最终优选':'选股数据暂缺'}}</b></div></div>
     </section>
 
     <DecisionLoop />
@@ -93,11 +93,11 @@ export default {
           </template>
           <div v-else class="empty-state">尚无组合策略状态。</div>
         </section>
-        <section class="card">
+        <section v-if="d.features" class="card">
           <div class="section-head"><div><h2>能力状态</h2><p>只显示是否配置，不回显任何密钥</p></div></div>
-          <div class="list-item"><span class="status-dot" :class="s.health?.features?.llm_configured?'ready':'offline'"></span><div class="list-body"><div class="list-title">LLM 路由</div><div class="list-meta">{{s.health?.features?.llm_configured?'已配置':'未配置'}}</div></div></div>
-          <div class="list-item"><span class="status-dot" :class="s.health?.features?.notification_configured?'ready':'offline'"></span><div class="list-body"><div class="list-title">通知通道</div><div class="list-meta">{{s.health?.features?.notification_configured?'已配置':'未配置'}}</div></div></div>
-          <div class="list-item"><span class="status-dot" :class="s.health?.features?.rag_enabled?'running':'ready'"></span><div class="list-body"><div class="list-title">RAG</div><div class="list-meta">{{s.health?.features?.rag_enabled?'实验性开启':'按项目策略关闭'}}</div></div></div>
+          <div class="list-item"><span class="status-dot" :class="d.features?.llm_configured?'ready':'offline'"></span><div class="list-body"><div class="list-title">LLM 路由</div><div class="list-meta">{{d.features?.llm_configured?'已配置':'未配置'}}</div></div></div>
+          <div class="list-item"><span class="status-dot" :class="d.features?.notification_configured?'ready':'offline'"></span><div class="list-body"><div class="list-title">通知通道</div><div class="list-meta">{{d.features?.notification_configured?'已配置':'未配置'}}</div></div></div>
+          <div class="list-item"><span class="status-dot" :class="d.features?.rag_enabled?'running':'ready'"></span><div class="list-body"><div class="list-title">RAG</div><div class="list-meta">{{d.features?.rag_enabled?'实验性开启':'按项目策略关闭'}}</div></div></div>
         </section>
       </div>
     </div>
@@ -107,23 +107,23 @@ export default {
         <div class="section-head"><div><h2>任务依赖链</h2><p>借鉴参考项目运行流：等待依赖的任务不占 worker，上游失败则下游明确跳过</p></div><button class="ghost" @click="go('settings')">管理任务</button></div>
         <div v-if="dependencyRows.length" class="flow-map">
           <div v-for="row in dependencyRows" :key="row.key" class="flow-row">
-            <div class="flow-node"><span class="status-dot" :class="runDot(row.parent)"></span><b>{{row.parent.cn||row.parent.name}}</b><small>{{statusText(effectiveRun(row.parent)?.status)}}</small></div>
+            <div class="flow-node"><span class="status-dot" :class="runDot(row.parent)"></span><b>{{row.parent.cn||row.parent.name}}</b><small>{{statusText(row.parent.status)}}</small></div>
             <div class="flow-arrow">→</div>
-            <div class="flow-node"><span class="status-dot" :class="runDot(row.child)"></span><b>{{row.child.cn||row.child.name}}</b><small>{{statusText(effectiveRun(row.child)?.status)}}</small></div>
+            <div class="flow-node"><span class="status-dot" :class="runDot(row.child)"></span><b>{{row.child.cn||row.child.name}}</b><small>{{statusText(row.child.status)}}</small></div>
           </div>
         </div>
-        <div v-else class="empty-state">任务依赖信息加载中。</div>
+        <div v-else class="empty-state">暂无可展示的任务依赖。</div>
       </section>
       <div class="dashboard-stack">
         <section class="card">
           <div class="section-head"><div><h2>当前运行</h2><p>手动队列与定时任务</p></div></div>
-          <div v-for="r in runningJobs" :key="r.run_id||r.name" class="list-item"><span class="status-dot running"></span><div class="list-body"><div class="list-title">{{r.cn||r.task_name||r.name}}</div><div class="list-meta">{{statusText(r.status)}} · {{r.run_id?r.run_id.slice(0,8):'定时任务'}}</div></div></div>
-          <div v-if="!runningJobs.length" class="empty-state" style="min-height:70px">当前没有运行中的任务。</div>
+          <div v-for="r in runningJobs.slice(0,6)" :key="r.run_id||r.name" class="list-item"><span class="status-dot running"></span><div class="list-body"><div class="list-title">{{r.cn||r.task_name||r.name}}</div><div class="list-meta">{{statusText(r.status)}} · {{r.run_id?r.run_id.slice(0,8):'定时任务'}}</div></div></div>
+          <div v-if="d.tasks&&!runningJobs.length" class="empty-state" style="min-height:70px">当前没有运行中的任务。</div>
         </section>
         <section class="card">
           <div class="section-head"><div><h2>最近异常</h2><p>仅显示最近一次异常状态</p></div></div>
           <div v-for="r in d.tasks?.failed_recent||[]" :key="r.name" class="list-item"><span class="status-dot offline"></span><div class="list-body"><div class="list-title">{{r.name}} · {{statusText(r.status)}}</div><div class="list-meta">{{r.error||'无错误详情'}}</div></div></div>
-          <div v-if="!d.tasks?.failed_recent?.length" class="empty-state" style="min-height:70px">最近任务没有异常。</div>
+          <div v-if="d.tasks&&!d.tasks.failed_recent?.length" class="empty-state" style="min-height:70px">最近任务没有异常。</div>
         </section>
       </div>
     </div>
@@ -134,34 +134,32 @@ export default {
     </div>
   </div>`,
   setup(){
-    const s=reactive({res:null,health:null,jobs:[],loading:false,err:'',loadedAt:''})
+    const s=reactive({res:null,loading:false,err:'',loadedAt:''})
     const d=computed(()=>s.res?.data||{})
     const finalRows=computed(()=>d.value.selection?.data?.final_rows||[])
     const topRows=computed(()=>d.value.selection?.data?.rows||[])
     const selectionDate=computed(()=>d.value.selection?.meta?.snapshot_date||'')
     const selectionStatus=computed(()=>d.value.selection?.status||'missing')
-    const revision=computed(()=>s.health?.revision?s.health.revision.slice(0,12):'版本未知')
+    const jobs=computed(()=>d.value.tasks?.catalog||[])
     const warnings=computed(()=>[...new Set(s.res?.meta?.warnings||[])].slice(0,5))
     const policyTitle=computed(()=>d.value.portfolio_policy?.fail_closed?'保守买入门已生效':'组合交易门正常')
     const policyReason=computed(()=>d.value.portfolio_policy?.reason||d.value.portfolio_policy?.message||d.value.portfolio_policy?.mode||'等待今日组合判断')
-    const effectiveRun=j=>{
-      const m=j?.manual_run, r=j?.last_run
-      if(m&&['queued','running'].includes(m.status)) return m
-      const mt=m&&(m.finished_at||m.started_at||m.requested_at), rt=r&&(r.finished_at||r.started_at)
-      return mt&&(!rt||String(mt)>=String(rt))?m:r
-    }
     const dependencyRows=computed(()=>{
-      const map=Object.fromEntries(s.jobs.map(j=>[j.name,j])), rows=[]
-      s.jobs.forEach(child=>(child.depends_on||[]).forEach(name=>rows.push({key:name+'>'+child.name,parent:map[name]||{name,cn:name},child})))
+      const map=Object.fromEntries(jobs.value.map(j=>[j.name,j])), rows=[]
+      jobs.value.forEach(child=>(child.depends_on||[]).forEach(name=>rows.push({key:name+'>'+child.name,parent:map[name]||{name,cn:name},child})))
       return rows.slice(0,8)
     })
     const runningJobs=computed(()=>{
-      const out=[...(d.value.tasks?.running_manual||[])]
-      s.jobs.forEach(j=>{const r=effectiveRun(j);if(r&&['queued','running'].includes(r.status)&&!out.some(x=>x.run_id&&x.run_id===r.run_id))out.push({...r,cn:j.cn,name:j.name})})
-      return out.slice(0,6)
+      const manual=d.value.tasks?.running_manual||[]
+      const active=new Set(manual.map(r=>r.task_name))
+      return manual.concat(jobs.value.filter(j=>!active.has(j.name)&&['queued','running'].includes(j.status)))
     })
     const statusText=v=>STATUS_CN[v]||v||'暂无记录'
-    const runDot=j=>{const x=effectiveRun(j)?.status;return ['queued','running'].includes(x)?'running':FINAL_BAD.has(x)?'offline':'ready'}
+    function runDot(job){
+      if(!job.status||!job.enabled)return ''
+      if(['queued','running'].includes(job.status))return 'running'
+      return FINAL_BAD.has(job.status)?'offline':'ready'
+    }
     const debateClass=v=>String(v||'').includes('否决')?'danger':String(v||'').includes('谨慎')?'warning':'success'
     const laneText=v=>({core:'PIT核心',satellite:'本地策略',timing:'技术基因组'}[v]||v||'本地')
     const actionClass=v=>['buy','add'].includes(String(v||'').toLowerCase())?'market-buy':['sell','reduce','avoid'].includes(String(v||'').toLowerCase())?'market-sell':'info'
@@ -170,16 +168,17 @@ export default {
     function go(hash){location.hash=hash}
     function openStock(code){const href=symbolHref('stock',code);if(href)location.hash=href}
     async function load(){
+      if(s.loading)return
       s.loading=true;s.err=''
       try{
-        const [res,health,jobs]=await Promise.all([api('/api/agent/cockpit?compact=false'),api('/api/health'),api('/api/jobs')])
-        s.res=res;s.health=health;s.jobs=jobs||[];s.loadedAt=new Date().toLocaleTimeString('zh-CN',{hour12:false})
+        s.res=await api('/api/agent/cockpit?compact=false')
+        s.loadedAt=new Date().toLocaleTimeString('zh-CN',{hour12:false})
       }catch(e){s.err='总览加载失败：'+e}finally{s.loading=false}
     }
     let timer=null
     onMounted(()=>{load();timer=setInterval(()=>{if(!document.hidden)load()},60000)})
     onUnmounted(()=>{if(timer)clearInterval(timer)})
-    return {s,d,finalRows,topRows,selectionDate,selectionStatus,revision,warnings,policyTitle,policyReason,
-      effectiveRun,dependencyRows,runningJobs,statusText,runDot,debateClass,laneText,actionClass,ratingClass,signed,go,openStock,load,cls,fmt}
+    return {s,d,finalRows,topRows,selectionDate,selectionStatus,warnings,policyTitle,policyReason,
+      dependencyRows,runningJobs,statusText,runDot,debateClass,laneText,actionClass,ratingClass,signed,go,openStock,load,cls,fmt}
   }
 }

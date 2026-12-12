@@ -31,6 +31,8 @@ from typing import Dict, List, Optional, Any, Tuple, Callable
 import numpy as np
 import pandas as pd
 
+from core.return_metrics import drawdown_details
+from portfolio.benchmark import aligned_index_nav
 from backtest_engine import _trigger_dates
 from instock_strategy_runner import _normalize_df
 
@@ -67,6 +69,8 @@ def _load_stock(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
     norm = _normalize_df(df)
     if norm is None or len(norm) == 0 or 'date' not in norm.columns:
         return None
+    if norm['date'].isna().any() or norm['date'].duplicated().any() or not np.isfinite(norm['close']).all() or (norm['close'] <= 0).any():
+        raise ValueError('无效或重复交易日、无效收盘价')
     norm = norm.sort_values('date').reset_index(drop=True)
     dates = norm['date'].tolist()
     return {
@@ -125,36 +129,26 @@ def _pbt_worker(task):
     return (code, name, sd, None, trigs)
 
 
-def _max_drawdown(equity: np.ndarray) -> float:
-    """最大回撤(%，负值)。"""
-    if len(equity) == 0:
-        return 0.0
-    peak = np.maximum.accumulate(equity)
-    dd = (equity - peak) / peak * 100.0
-    return float(dd.min())
-
-
 def _curve_metrics(dates: List[str], equity: np.ndarray,
                    initial_cash: float) -> Dict[str, Any]:
     """从净值曲线算 CAGR/最大回撤/夏普/年化波动/总收益。"""
-    if len(equity) < 2:
-        return {'total_return_pct': 0.0, 'cagr_pct': 0.0, 'max_dd_pct': 0.0,
-                'sharpe': 0.0, 'volatility_pct': 0.0}
     final = float(equity[-1])
     total_ret = (final / initial_cash - 1.0) * 100.0
-    d0 = datetime.strptime(dates[0], '%Y-%m-%d')
-    d1 = datetime.strptime(dates[-1], '%Y-%m-%d')
-    years = max((d1 - d0).days / 365.25, 1e-6)
-    cagr = ((final / initial_cash) ** (1.0 / years) - 1.0) * 100.0 if final > 0 else -100.0
+    days = (datetime.fromisoformat(dates[-1]) - datetime.fromisoformat(dates[0])).days
+    cagr = None
+    if days >= 30:
+        cagr = ((final / initial_cash) ** (365.25 / days) - 1.0) * 100.0
     rets = np.diff(equity) / equity[:-1]
-    vol = float(np.std(rets, ddof=1)) if len(rets) > 1 else 0.0
-    sharpe = float(np.mean(rets) / vol * np.sqrt(TRADING_DAYS)) if vol > 0 else 0.0
+    vol = float(np.std(rets, ddof=1)) if len(rets) >= 20 else None
+    sharpe = float(np.mean(rets) / vol * np.sqrt(TRADING_DAYS)) if vol and vol > 1e-12 else None
+    drawdown = drawdown_details(zip(dates, equity))
     return {
         'total_return_pct': round(total_ret, 2),
-        'cagr_pct': round(cagr, 2),
-        'max_dd_pct': round(_max_drawdown(equity), 2),
-        'sharpe': round(sharpe, 2),
-        'volatility_pct': round(vol * np.sqrt(TRADING_DAYS) * 100.0, 2),
+        'cagr_pct': round(cagr, 2) if cagr is not None else None,
+        'max_dd_pct': drawdown.pop('max_drawdown_pct'),
+        **drawdown,
+        'sharpe': round(sharpe, 2) if sharpe is not None else None,
+        'volatility_pct': round(vol * np.sqrt(TRADING_DAYS) * 100.0, 2) if vol is not None else None,
     }
 
 
@@ -162,7 +156,7 @@ _BENCH_CACHE: Dict[str, Tuple[float, Dict[str, float]]] = {}   # range key -> (t
 
 
 def _benchmark_series(code: str, start: str, end: str) -> Dict[str, float]:
-    """取基准指数 date->close。优先 akshare 指数日线，失败回退 datahub.kline。空则返回 {}。
+    """取基准指数 date->close。优先指数专用日线，失败回退 akshare。空则返回 {}。
     进程内 1h 缓存:同一基准被多次回测复用,免每次重抓(单次抓取约 0.9s)。"""
     import time as _t
     cache_key = f"{code}:{start}:{end}"
@@ -186,7 +180,7 @@ def _benchmark_series_fetch(code: str, start: str, end: str) -> Dict[str, float]
         period = f"{max(2, int(np.ceil(span_days / 365.25)))}y"
         df = datahub.index_kline(code, period)
         norm = _normalize_df(df)
-        if norm is not None and len(norm):
+        if norm is not None and len(norm) and not norm['date'].duplicated().any():
             return dict(zip(norm['date'], norm['close'].astype('float64')))
     except Exception:
         pass
@@ -198,7 +192,8 @@ def _benchmark_series_fetch(code: str, start: str, end: str) -> Dict[str, float]
         df = ak.stock_zh_index_daily(symbol=sym)
         if df is not None and not df.empty:
             d = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-            return dict(zip(d, df['close'].astype('float64')))
+            if not d.duplicated().any():
+                return dict(zip(d, df['close'].astype('float64')))
     except Exception:
         pass
     return {}
@@ -206,34 +201,34 @@ def _benchmark_series_fetch(code: str, start: str, end: str) -> Dict[str, float]
 
 def _benchmark_compare(bench_code: str, dates: List[str],
                        initial_cash: float) -> Optional[Dict[str, Any]]:
-    """把基准对齐到回测日历(前向填充缺口)，归一到 initial_cash 算同口径指标。"""
-    if not dates:
+    """Use observed closes on the strategy calendar. Never fill a missing endpoint."""
+    if len(dates) < 2:
         return None
     series = _benchmark_series(bench_code, dates[0], dates[-1])
-    if not series:
+    curve = aligned_index_nav(dates, series)
+    if curve[-1] is None:
         return None
-    aligned, last = [], None
-    for d in dates:
-        v = series.get(d)
-        if v is not None:
-            last = v
-        if last is not None:
-            aligned.append(last)
-        else:
-            aligned.append(np.nan)
-    arr = np.array(aligned, dtype='float64')
-    mask = ~np.isnan(arr)
-    if mask.sum() < 2:
-        return None
-    base = arr[mask][0]
-    equity = arr / base * initial_cash
-    # 用对齐后有效段算指标
-    valid_dates = [d for d, m in zip(dates, mask) if m]
-    m = _curve_metrics(valid_dates, equity[mask], initial_cash)
-    m['name'] = bench_code
-    m['curve'] = [round(float(x), 2) if not np.isnan(x) else None
-                  for x in (arr / base)]   # 净值(归一到 1.0)
-    return m
+    valid = [(day, nav) for day, nav in zip(dates, curve) if nav is not None]
+    days, navs = zip(*valid)
+    metrics = _curve_metrics(days, np.array(navs) * initial_cash, initial_cash)
+    if len(valid) != len(dates):
+        metrics['max_dd_pct'] = None
+    return {**metrics, 'name': bench_code, 'curve': curve}
+
+
+def _display_curve(curve, limit):
+    """Preserve endpoints and extrema when reducing the number of display points."""
+    if limit <= 0 or len(curve) <= limit:
+        return curve
+    if limit < 4:
+        return [curve[0], curve[-1]]
+    indices = [0]
+    for block in np.array_split(np.arange(1, len(curve) - 1), (limit - 2) // 2):
+        low = min(block, key=lambda i: curve[i]['nav'])
+        high = max(reversed(block), key=lambda i: curve[i]['nav'])
+        indices.extend(sorted({low, high}))
+    indices.append(len(curve) - 1)
+    return [dict(curve[i], bar_index=int(i)) for i in indices]
 
 
 def portfolio_backtest(
@@ -257,6 +252,7 @@ def portfolio_backtest(
     period: str = '3y',
     curve_points: int = 0,
     max_workers: int = 8,
+    attribution: bool = False,
 ) -> Dict[str, Any]:
     """组合级事件驱动回测。
 
@@ -278,12 +274,17 @@ def portfolio_backtest(
         benchmark: 基准指数代码(默认沪深300);None 不比较
         df_fetcher: fn(code, period)->DataFrame;None 用 datahub.kline
         curve_points: >0 时把净值曲线降采样到约该点数(API 传输用),0=返回全量
+        attribution: 在曲线降采样前按完整日线进行分层归因。
         max_workers: 信号计算阶段的进程池并发数(默认数据源+任务量≥24 时启用,实测~3x);
                      =1 强制串行;自定义 df_fetcher 始终串行(闭包不可跨进程)
 
     Returns:
         {summary, equity_curve, trades, per_stock_triggers, config}
     """
+    if start > end or not np.isfinite(initial_cash) or initial_cash <= 0:
+        raise ValueError("请核对回测区间和初始资金")
+    if hold_days < 1 or max_positions < 1:
+        raise ValueError("持有天数和持仓上限须为正整数")
     default_fetcher = df_fetcher is None
     if default_fetcher:
         import datahub
@@ -356,7 +357,7 @@ def portfolio_backtest(
             if d >= start:
                 all_dates.add(d)
     calendar = sorted(all_dates)
-    if not calendar:
+    if not calendar or calendar[0] > end:
         return {'error': 'empty_calendar', 'summary': {'trade_count': 0},
                 'equity_curve': [], 'trades': []}
 
@@ -394,7 +395,7 @@ def portfolio_backtest(
         """Conservative daily-bar executability check for A-share price limits."""
         sd = data[sym]
         i = sd['idx'].get(d)
-        if i is None or i <= 0 or float(sd['volume'][i]) <= 0:
+        if i is None or i <= 0 or not (float(sd['volume'][i]) > 0):
             return True
         high, low = float(sd['high'][i]), float(sd['low'][i])
         if abs(high - low) > 0.001:
@@ -406,7 +407,12 @@ def portfolio_backtest(
 
     from analysis.local_stock_selector import _limit_price, _price_limit_ratio
 
+    # End bounds the signal window. Only pending entries and held positions
+    # may extend it; idle cash after the final exit is not another sample.
+    last_entry = max(pending, default=end)
     for d in calendar:
+        if d > end and d > last_entry and not positions:
+            break
         # Opening auction uses only the cash and slots carried into the session.
         slot = pending.get(d)
         if slot:
@@ -498,7 +504,7 @@ def portfolio_backtest(
                 reason, raw_exit = 'final_close', close_d
             if reason is None:
                 continue
-            if float(sd['volume'][i]) <= 0 or _one_price_limit(sym, d, upper=False):
+            if not np.isfinite(raw_exit) or raw_exit <= 0 or _one_price_limit(sym, d, upper=False):
                 continue
             exit_px = raw_exit * (1 - slippage_pct)       # 卖出滑点让利
             gross = exit_px * pos['shares']
@@ -526,7 +532,7 @@ def portfolio_backtest(
         invested_ratios.append(holdings_val / equity if equity > 0 else 0.0)
 
     # ── 4) Close only executable positions; otherwise retain mark-to-market. ──
-    last_d = calendar[-1]
+    last_d = equity_dates[-1]
     open_position_value = sum(
         (_last_close(sym, last_d) or 0.0) * pos['shares']
         for sym, pos in positions.items()
@@ -564,32 +570,31 @@ def portfolio_backtest(
 
     # ── 6) 基准对比 ──
     bench = _benchmark_compare(benchmark, equity_dates, initial_cash) if benchmark else None
+    summary['benchmark_status'] = 'disabled' if not benchmark else 'unmatched_endpoint_dates'
     if bench:
+        holes = bench['curve'].count(None)
+        summary['benchmark_status'] = 'partial' if holes else 'complete'
+        summary['missing_benchmark_points'] = holes
         summary['benchmark_name'] = bench['name']
         summary['benchmark_return_pct'] = bench['total_return_pct']
         summary['benchmark_cagr_pct'] = bench['cagr_pct']
         summary['benchmark_max_dd_pct'] = bench['max_dd_pct']
         summary['excess_return_pct'] = round(summary['total_return_pct'] - bench['total_return_pct'], 2)
 
-    # ── 7) 净值曲线(可降采样) ──
-    nav = (equity_arr / initial_cash)
-    curve = list(zip(equity_dates, [round(float(x), 4) for x in nav]))
-    if curve_points and len(curve) > curve_points:
-        step = len(curve) / curve_points
-        idxs = sorted(set([int(i * step) for i in range(curve_points)] + [len(curve) - 1]))
-        curve = [curve[i] for i in idxs]
-    equity_curve = [{'date': dd, 'nav': nv} for dd, nv in curve]
-    if bench and bench.get('curve'):
-        bench_nav = bench['curve']
-        bmap = dict(zip(equity_dates, bench_nav))
-        for pt in equity_curve:
-            pt['bench_nav'] = bmap.get(pt['date'])
-
-    return {
+    # Keep full precision for daily attribution. Only the response is sampled.
+    curve = []
+    for i, day in enumerate(equity_dates):
+        point = {'date': day, 'nav': float(equity_arr[i] / initial_cash)}
+        if bench:
+            point['bench_nav'] = bench['curve'][i]
+        curve.append(point)
+    result = {
         'summary': summary,
-        'equity_curve': equity_curve,
+        'equity_curve': curve,
         'trades': sorted(trades, key=lambda t: t['exit_date']),
         'config': {
+            'valuation_start': equity_dates[0], 'valuation_end': equity_dates[-1],
+            'daily_points': len(curve),
             'strategy': [c[0] for c in combos], 'period': f'{start} ~ {end}',
             'hold_days': hold_days, 'stop_pct': stop_pct, 'target_pct': target_pct,
             'max_positions': max_positions, 'initial_cash': initial_cash,
@@ -599,6 +604,14 @@ def portfolio_backtest(
             'trigger_count': trig_count, 'skipped': skipped[:10],
         },
     }
+    if attribution:
+        from analysis.backtest_attribution import attribute
+        try:
+            result['attribution'] = attribute(result)
+        except Exception as exc:
+            result['attribution'] = {'ok': False, 'error': str(exc)[:120]}
+    result['equity_curve'] = _display_curve(curve, curve_points)
+    return result
 
 
 def pos_strategy(combos: List[Tuple[str, Optional[Dict[str, Any]]]], td: str) -> str:

@@ -841,6 +841,9 @@ CREATE TABLE IF NOT EXISTS selection_candidate_outcomes (
     outcome_status TEXT NOT NULL, evaluated_at TEXT NOT NULL,
     PRIMARY KEY(nomination_id,horizon_days)
 );
+-- Read-only review endpoints can be used before the first research worker starts.
+ALTER TABLE selection_candidate_outcomes ADD COLUMN IF NOT EXISTS mae_pct REAL;
+ALTER TABLE selection_candidate_outcomes ADD COLUMN IF NOT EXISTS metric_version TEXT NOT NULL DEFAULT 'legacy-price-v1';
 CREATE TABLE IF NOT EXISTS strategy_policy_versions (
     policy_version TEXT NOT NULL, policy_hash TEXT NOT NULL,
     state TEXT NOT NULL, effective_from TEXT NOT NULL,

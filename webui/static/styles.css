@@ -96,6 +96,17 @@ button{padding:9px 16px;border:1px solid transparent;border-radius:10px;backgrou
 button.ghost{background:var(--panel2);border-color:var(--line);color:var(--txt);box-shadow:none}button.ghost:hover{background:var(--panel-hover);border-color:var(--accent)}button.danger{background:var(--market-down)}
 .tabs{display:flex;gap:6px;margin-bottom:16px;padding:4px;background:var(--panel);border:1px solid var(--line-soft);border-radius:12px;flex-wrap:wrap;width:max-content;max-width:100%}.tab{padding:7px 13px;border-radius:8px;color:var(--muted);cursor:pointer;font-size:12px;font-weight:600;border:1px solid transparent;transition:.15s}.tab:hover{color:var(--txt);background:var(--panel2)}.tab.active{background:var(--accent-soft);border-color:rgba(91,140,255,.22);color:var(--accent)}
 
+button.tab{background:transparent;box-shadow:none;transform:none}
+.selection-review .section-head{flex-wrap:wrap}
+.selection-review .stat-grid{margin-bottom:14px}
+@media(max-width:640px){
+  .selection-review .section-head .row{width:100%;gap:6px}
+  .selection-review select{flex:1;min-width:0;padding-inline:6px;font-size:14px}
+  .selection-review .stat-card:first-child{grid-column:1/-1}
+  .selection-review .stat-label{min-height:2.8em}
+  .selection-review .stat-card:first-child .stat-label{min-height:0}
+}
+
 /* Market semantics: A-share red up / green down */
 .red,.market-up{color:var(--market-up)!important}.green,.market-down{color:var(--market-down)!important}.amber{color:var(--amber)!important}
 .up-bg{background:var(--market-up-soft)!important}.down-bg{background:var(--market-down-soft)!important}

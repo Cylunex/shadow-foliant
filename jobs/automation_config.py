@@ -455,25 +455,31 @@ def _init_table():
 _init_table()
 
 
-def _read_db(name: str) -> Optional[bool]:
+def _switches(name=None):
+    conn = None
     try:
         conn = db_connect(_DB_PATH)
         cur = conn.cursor()
-        cur.execute('SELECT enabled FROM automation_switches WHERE name = ?', (name,))
-        row = cur.fetchone()
-        conn.close()
-        if row is None:
-            return None
-        return bool(row[0])
+        if name is None:
+            cur.execute('SELECT name,enabled FROM automation_switches')
+        else:
+            cur.execute('SELECT name,enabled FROM automation_switches WHERE name=?', (name,))
+        return {key: bool(enabled) for key, enabled in cur.fetchall()}
     except Exception:
-        return None
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def is_enabled(name: str) -> bool:
-    """三层 fallback：DB > env > default"""
-    db_val = _read_db(name)
-    if db_val is not None:
-        return db_val
+    """DB overrides the environment and registry defaults."""
+    return _enabled(name, _switches(name))
+
+
+def _enabled(name, switches):
+    if name in switches:
+        return switches[name]
     env_val = os.getenv(f'AUTOMATION_{name.upper()}', '').strip().lower()
     if env_val in ('1', 'true', 'yes', 'on'):
         return True
@@ -513,6 +519,7 @@ def set_enabled(name: str, on: bool, note: str = '') -> bool:
 def list_all() -> List[Dict[str, Any]]:
     """返回所有自动化任务清单 + 当前状态"""
     out = []
+    switches = _switches()
     for name, meta in REGISTRY.items():
         out.append({
             'name': name,
@@ -524,7 +531,7 @@ def list_all() -> List[Dict[str, Any]]:
             'core': meta.get('core', False),
             'depends_on': list(meta.get('depends_on') or []),
             'dependency_wait_sec': meta.get('dependency_wait_sec'),
-            'enabled': is_enabled(name),
+            'enabled': _enabled(name, switches),
         })
     return out
 

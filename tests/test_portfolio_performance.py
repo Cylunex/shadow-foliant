@@ -114,3 +114,43 @@ def test_stale_or_missing_benchmark_endpoint_cannot_report_excess():
                 assert result['comparison_status'] == 'unmatched_endpoint_dates'
         with patch.object(benchmark, '_index_close_map', return_value={'2026-01-01':100, '2026-01-03':105}):
             assert benchmark.compare()['excess_pct'] == 5
+
+
+def test_irr_guards_short_ambiguous_and_small_flows_and_keeps_reinvestments():
+    import fund_dca
+
+    assert performance.xirr([('2026-01-01', -100), ('2026-01-02', 101)]) is None
+    # Annual flows have three roots: 10%, 20%, 30%.
+    flows = list(zip(['2021-01-01', '2022-01-01', '2023-01-01', '2024-01-01'],
+                     [-1000, 3600, -4310, 1716]))
+    assert performance.xirr(flows) is None
+    assert fund_dca.xirr(flows) is None
+    reinvest = [(d, a) for (d, _), a in zip(flows, [-100, 10, -10, 100])]
+    assert performance.xirr(reinvest) == 0
+    assert fund_dca.xirr(reinvest) is None
+    for multiplier in (1, 1e-10, 1e12):
+        flows = [('2025-01-01', -100 * multiplier), ('2026-01-01', 110 * multiplier)]
+        assert performance.xirr(flows) == 10
+        assert fund_dca.xirr(flows) == pytest.approx(.1)
+    assert performance.xirr([('2025-01-01', -100), ('2025-12-31T16:00:00Z', 110)]) == 10
+
+
+def test_drawdown_after_a_recovery_tracks_both_episodes():
+    equity = list(zip(['2026-01-01', '2026-01-02', '2026-01-03', '2026-01-04'], [100, 80, 100, 95]))
+    risk = performance.risk_metrics(equity, {})
+    assert risk['max_drawdown_pct'] == -20
+    assert risk['dd_recover_date'] == '2026-01-03'
+    assert risk['current_drawdown_pct'] == -5
+    assert risk['current_peak_date'] == '2026-01-03'
+    assert performance.risk_metrics(equity[:2])['max_drawdown_pct'] == -20
+
+
+def test_sparse_benchmark_never_forward_fills_interior_points_or_endpoints():
+    days = ['2026-01-01', '2026-01-02', '2026-01-03']
+    with patch.object(benchmark, '_portfolio_cum_series', return_value=list(zip(days, [0, 1, 2]))), \
+            patch.object(benchmark, '_index_close_map', return_value={days[0]: 100, days[2]: 101}):
+        result = benchmark.compare()
+    assert result['benchmark'] == [0, None, 1]
+    assert result['excess_pct'] == 1
+    assert result['missing_benchmark_points'] == 1
+    assert result['comparison_status'] == 'partial'

@@ -725,23 +725,66 @@ def recent_scheduled_runs(limit: int = 200) -> List[Dict[str, Any]]:
         return []
 
 
-def enrich_task_catalog(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """给任务清单附上最近调度/手动运行状态，供 MCP 和 Web 共用。"""
-    scheduled_latest: Dict[str, Dict[str, Any]] = {}
-    for run in recent_scheduled_runs(max(200, len(tasks) * 4)):
-        scheduled_latest.setdefault(run['job_name'], run)
-    manual_latest: Dict[str, Dict[str, Any]] = {}
-    try:
-        for run in list_task_runs(limit=max(100, len(tasks) * 3)):
-            manual_latest.setdefault(run['task_name'], run)
-    except Exception:
-        pass
+def _catalog_runs():
+    """One scheduled and manual result per task, independent of other jobs' frequency."""
+    from jobs.task_health import scheduled_outcome
 
+    _init_db()
+    conn = db_connect(_DB_PATH)
+    try:
+        cur = conn.cursor()
+        # Scheduled timestamps are native TIMESTAMPTZ in PostgreSQL. Manual
+        # timestamps are ISO text; legacy timestamps are Shanghai wall time.
+        if USE_POSTGRES:
+            cur.execute("SET LOCAL TIME ZONE 'Asia/Shanghai'")
+            manual_time = "CAST(requested_at AS TIMESTAMPTZ)"
+            scheduled_time = "started_at"
+        else:
+            # Only the isolated SQLite fixtures use this branch.
+            from jobs.task_health import run_timestamp
+            conn.create_function("task_time", 1, lambda t: run_timestamp({"started_at": t}))
+            manual_time = "task_time(requested_at)"
+            scheduled_time = "task_time(started_at)"
+        cur.execute(f"""
+            SELECT job_name, started_at, finished_at, status, error FROM (
+                SELECT job_name, started_at, finished_at, status, error,
+                       ROW_NUMBER() OVER (PARTITION BY job_name ORDER BY {scheduled_time} DESC, id DESC) AS rn
+                FROM job_runs
+            ) ranked WHERE rn=1""")
+        scheduled = {
+            row[0]: scheduled_outcome({
+                'job_name': row[0], 'started_at': row[1], 'finished_at': row[2],
+                'status': row[3], 'error': row[4], 'kind': 'scheduled',
+            }) for row in cur.fetchall()
+        }
+        cur.execute(f"""
+            SELECT run_id, task_name, requested_by, idempotency_key, status,
+                   requested_at, started_at, finished_at, result_json, error,
+                   attempts, max_attempts, worker_id, heartbeat_at
+            FROM manual_task_runs WHERE run_id IN (
+                SELECT run_id FROM (
+                    SELECT run_id, ROW_NUMBER() OVER (PARTITION BY task_name
+                        ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END,
+                                 {manual_time} DESC, run_id DESC) AS rn
+                    FROM manual_task_runs
+                ) ranked WHERE rn=1
+            )""")
+        manual = {row[1]: _row_to_dict(row) for row in cur.fetchall()}
+        return scheduled, manual
+    finally:
+        conn.close()
+
+
+def enrich_task_catalog(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Attach the latest observations and identify the effective run for browser consumers."""
+    scheduled_latest, manual_latest = _catalog_runs()
     out = []
     for task in tasks:
         item = dict(task)
         item['last_run'] = scheduled_latest.get(item.get('name'))
         item['manual_run'] = manual_latest.get(item.get('name'))
+        current = effective_task_run(item)
+        item['effective_source'] = 'manual_run' if current and current is item['manual_run'] else 'last_run'
         try:
             _resolve_task(item.get('name', ''))
             item['triggerable'] = True
@@ -873,7 +916,7 @@ def latest_selection_artifact() -> Dict[str, Any]:
     )
 
 
-def agent_cockpit(recent_limit: int = 5, compact: bool = True) -> Dict[str, Any]:
+def agent_cockpit(recent_limit: int = 5, compact: bool = True, *, include_jobs: bool = False) -> Dict[str, Any]:
     """Agent 的只读总览：任务健康、选股产物、持仓/推荐/信号数量和数据源状态。"""
     from agent_contract import envelope
     warnings: List[str] = []
@@ -891,6 +934,12 @@ def agent_cockpit(recent_limit: int = 5, compact: bool = True) -> Dict[str, Any]
         from jobs.task_health import summarize_task_health
         health = summarize_task_health(jobs, recent_limit=recent_limit)
         data['tasks'] = health
+        if include_jobs:
+            health['catalog'] = [
+                {**{key: job.get(key) for key in ('name', 'cn', 'depends_on', 'enabled')},
+                 'status': (effective_task_run(job) or {}).get('status')}
+                for job in jobs
+            ]
         if health['failed_count']:
             warn(f"{health['failed_count']} 个启用任务最近一次运行失败", 'recent_task_failures')
         if health['disabled_core']:

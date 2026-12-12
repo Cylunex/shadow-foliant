@@ -59,19 +59,30 @@ def _index_close_map(code: str, start: str) -> Dict[str, float]:
     源:stock_zh_index_daily(新浪) → index_zh_a_hist(东财) 兜底。"""
     sym = _index_prefix(code) + code
 
+    def quotes(frame, day_col, price_col):
+        values = {}
+        for day, price in zip(frame[day_col], frame[price_col]):
+            day = _d(day)
+            if day < start:
+                continue
+            if day in values:
+                return {}
+            values[day] = float(price)
+        return values
+
     def _sina():
         import akshare as ak
         df = ak.stock_zh_index_daily(symbol=sym)
         if df is None or df.empty:
             return {}
-        return {_d(r.get("date")): float(r.get("close")) for _, r in df.iterrows() if _d(r.get("date")) >= start}
+        return quotes(df, "date", "close")
 
     def _em():
         import akshare as ak
         df = ak.index_zh_a_hist(symbol=code, period="daily", start_date=start.replace("-", ""))
         if df is None or df.empty:
             return {}
-        return {_d(r.get("日期")): float(r.get("收盘")) for _, r in df.iterrows()}
+        return quotes(df, "日期", "收盘")
 
     for fn in (_sina, _em):
         try:
@@ -83,6 +94,20 @@ def _index_close_map(code: str, start: str) -> Dict[str, float]:
     return {}
 
 
+def aligned_index_nav(dates, quotes):
+    """Normalize observed closes to the exact first day. Missing quotes remain gaps."""
+    prices = []
+    for day in dates:
+        try:
+            price = float(quotes.get(day))
+            prices.append(price if math.isfinite(price) and price > 0 else None)
+        except (TypeError, ValueError, OverflowError):
+            prices.append(None)
+    if not prices or prices[0] is None:
+        return [None] * len(dates)
+    return [v / prices[0] if v is not None else None for v in prices]
+
+
 def compare(benchmark_code: str = "000300") -> dict:
     """组合 vs 基准。返回 {dates, portfolio:[cum%], benchmark:[cum%], benchmark_name,
     portfolio_return_pct, benchmark_return_pct, excess_pct} 或 {error}。"""
@@ -91,40 +116,21 @@ def compare(benchmark_code: str = "000300") -> dict:
         return {"error": "净值快照或成交现金流不足、异常，暂不计算对比", "dates": []}
     start = port[0][0]
     idx_map = _index_close_map(benchmark_code, start)
-    idx_map = {d: float(v) for d, v in idx_map.items()
-               if isinstance(v, (int, float)) and math.isfinite(v) and v > 0}
     name = BENCHMARKS.get(benchmark_code, benchmark_code)
     dates = [d for d, _ in port]
     port_cum = [v for _, v in port]
-
-    bench_cum = []
-    base_close = None
-    if idx_map:
-        # 用首个快照日(或之后最近交易日)的指数收盘为基准
-        sorted_idx_dates = sorted(idx_map)
-        base_close = next((idx_map[d] for d in sorted_idx_dates if d >= start), None)
-    for d in dates:
-        if base_close and idx_map:
-            # 取 ≤d 的最近指数收盘
-            close = None
-            for id_ in sorted(idx_map):
-                if id_ <= d:
-                    close = idx_map[id_]
-                else:
-                    break
-            bench_cum.append(round((close / base_close - 1) * 100, 2) if close else None)
-        else:
-            bench_cum.append(None)
-
+    index_nav = aligned_index_nav(dates, idx_map)
+    bench_cum = [round((v - 1) * 100, 2) if v is not None else None for v in index_nav]
     pr = port_cum[-1]
-    # A stale index close cannot be compared with a newer portfolio valuation.
-    aligned = bool(idx_map.get(dates[0]) and idx_map.get(dates[-1]))
+    aligned = bench_cum[-1] is not None
     br = bench_cum[-1] if aligned else None
     excess = round(pr - br, 2) if br is not None else None
+    status = "complete" if None not in bench_cum else "partial" if aligned else "unmatched_endpoint_dates"
     return {"dates": dates, "portfolio": port_cum, "benchmark": bench_cum,
             "benchmark_code": benchmark_code, "benchmark_name": name,
             "portfolio_return_pct": pr, "benchmark_return_pct": br, "excess_pct": excess,
-            "comparison_status": "complete" if aligned else "unmatched_endpoint_dates"}
+            "missing_benchmark_points": bench_cum.count(None),
+            "comparison_status": status}
 
 
 def format_text(c: dict) -> str:

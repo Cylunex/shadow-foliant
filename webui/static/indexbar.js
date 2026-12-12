@@ -14,11 +14,24 @@ export default {
   setup(){
     const items = ref([])
     let timer = null
-    async function load(){ try{ items.value = await api('/api/market/indices') || [] }catch(e){} }
+    let loading=false
+    async function load(){
+      if(document.hidden||loading)return
+      loading=true
+      try{ items.value = await api('/api/market/indices') || [] }
+      catch{ items.value=[] }
+      finally{ loading=false }
+    }
     // 标签页隐藏时不轮询(省请求);切回前台立即刷新
-    onMounted(()=>{ load(); timer = setInterval(()=>{ if(!document.hidden) load() }, 30000)
-      document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) load() }) })
-    onUnmounted(()=>{ if(timer) clearInterval(timer) })
+    onMounted(()=>{
+      load()
+      timer=setInterval(load,30000)
+      document.addEventListener('visibilitychange',load)
+    })
+    onUnmounted(()=>{
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange',load)
+    })
     return { items, cls }
   }
 }

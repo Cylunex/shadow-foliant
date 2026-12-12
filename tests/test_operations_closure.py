@@ -284,3 +284,37 @@ def test_release_gate_requires_exact_revision_and_real_health():
     assert result.returncode == 1
     assert "private-invalid-response" not in result.stderr
     assert "private-invalid-response" not in result.stdout
+
+
+def test_task_catalog_retains_sparse_runs_and_orders_by_actual_instant(report_store, monkeypatch):
+    from jobs import task_control
+
+    monkeypatch.setattr(task_control, "db_connect", lambda _: report_store.connect())
+    monkeypatch.setattr(task_control, "USE_POSTGRES", report_store._is_postgres)
+    monkeypatch.setattr(task_control, "_INITIALIZED", False)
+    task_control._init_db()
+    conn = report_store.connect()
+    try:
+        cur = conn.cursor()
+        if report_store._is_postgres:
+            cur.execute("""CREATE TABLE job_runs (
+                id BIGSERIAL PRIMARY KEY, job_name TEXT, started_at TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ, status TEXT, error TEXT)""")
+        cur.executemany("INSERT INTO job_runs (job_name,started_at,status) VALUES (?,?,?)", [
+            ("sparse", "2026-10-21T01:30:00Z", "partial"),
+            *[("frequent", "2026-10-22T03:00:00Z", "success")] * 250,
+        ])
+        cur.executemany("""INSERT INTO manual_task_runs
+            (run_id,task_name,requested_by,status,requested_at) VALUES (?,?,'fixture',?,?)""", [
+            ("older", "sparse", "success", "2026-10-21T09:00:00"),
+            ("newer", "sparse", "timeout", "2026-10-21T02:00:00Z"),
+            ("active", "frequent", "running", "2026-10-21T01:00:00Z"),
+            ("done", "frequent", "success", "2026-10-21T02:00:00Z"),
+        ])
+        conn.commit()
+    finally:
+        conn.close()
+    sparse, frequent = task_control.enrich_task_catalog([{"name": "sparse"}, {"name": "frequent"}])
+    assert sparse["last_run"]["status"] == "partial"
+    assert sparse[sparse["effective_source"]]["status"] == "timeout"
+    assert frequent[frequent["effective_source"]]["run_id"] == "active"

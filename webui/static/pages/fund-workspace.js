@@ -5,9 +5,11 @@ const post = (path, body, method='POST') => api('/api/fund/'+path, {method,heade
 const stateNames = {ready:'已确认',partial:'部分数据',pending_disclosure:'待披露',stale:'已超期',error:'数据异常',pending:'待确认',confirmed:'已确认',cancelled:'已撤销',failed:'失败'}
 export default {
   props: {mode:{type:String,default:'overview'}, tradePrefill:Object},
-  emits:['refresh'],
+  emits:['refresh','overview'],
   template:`<section>
-    <div v-if="s.error" class="err">{{s.error}}</div>
+    <div v-if="s.error" class="err" role="alert">{{s.error}}
+      <button v-if="!s.workspace" type="button" class="ghost" @click="reload">重新读取</button>
+    </div>
     <div v-if="s.message" class="ok-msg">{{s.message}}</div>
     <div v-if="mode==='overview'" class="card">
       <h3>收益确认进度 <button class="ghost" @click="reload">刷新</button></h3>
@@ -123,6 +125,7 @@ export default {
       cash:0,allocations:[{code:'',weight:null,purchase_fee:null,redemption_fee:null,status_verified:false,holding_verified:false}],redemptions:false,rebalance:null,replay:null})
     const pending=computed(()=>s.workspace?.overview.pending||[])
     const experiments=computed(()=>s.workspace?.experiments||[])
+    watch(()=>s.workspace?.overview,overview=>{if(overview)emit('overview',overview)})
     let reloadRequested=false
     async function action(fn){
       if(s.busy)return
@@ -200,7 +203,7 @@ export default {
     }
     async function cancel(r){await action(async()=>{await post('occurrences/'+r.occurrence_id+'/status',{status:'cancelled'});s.workspace=await api('/api/fund/workspace')})}
     async function migrationPreview(){await action(async()=>{const rows=JSON.parse(s.openingsText);s.migration=await post('migration/preview',{rows});s.migrationRows=JSON.stringify(rows)})}
-    async function migrationCommit(){await action(async()=>{if(JSON.stringify(JSON.parse(s.openingsText))!==s.migrationRows)throw Error('期初余额已修改，请重新预览');await post('migration/commit',{rows:JSON.parse(s.migrationRows),expected_version:s.migration.version});s.migration=null;s.message='期初余额已确认';emit('refresh')})}
+    async function migrationCommit(){await action(async()=>{if(JSON.stringify(JSON.parse(s.openingsText))!==s.migrationRows)throw Error('期初余额已修改，请重新预览');await post('migration/commit',{rows:JSON.parse(s.migrationRows),expected_version:s.migration.version});s.migration=null;s.message='期初余额已确认';emit('refresh');reloadRequested=true})}
     async function moreExperiments(){
       await action(async()=>{
         const page=await api('/api/fund/experiments?after='+encodeURIComponent(s.workspace.experiment_cursor))
@@ -210,7 +213,7 @@ export default {
     }
     async function replay(r){await action(async()=>{s.replay=await post('experiments/'+r.experiment_id+'/replay',{})})}
     async function research(refresh){await action(async()=>{s.research=await api('/api/fund/research/'+encodeURIComponent(s.code)+'?refresh='+refresh)})}
-    async function saveProfile(){await action(async()=>{await post('profiles/'+s.code,{fields:JSON.parse(s.profileText)},'PUT');s.message='产品字段已保存，来源标记为人工核实'})}
+    async function saveProfile(){await action(async()=>{await post('profiles/'+s.code,{fields:JSON.parse(s.profileText)},'PUT');s.message='产品字段已保存，来源标记为人工核实';reloadRequested=true})}
     async function rebalance(save){await action(async()=>{
       const targets={},fee_rules={}
       for(const r of s.allocations){
@@ -232,7 +235,7 @@ export default {
       if(mode&&!s.workspace)void reload()
     },{immediate:true})
     watch(()=>props.tradePrefill,value=>{if(value)openTrade(undefined,value)})
-    expose({reload})
+    expose({reload, busy:computed(()=>s.busy)})
     return {s,pending,experiments,money,pct,fmt4,JSON,stateName:v=>stateNames[v]||v,reload,previewTrade,previewImport,commit,openTrade,closeTrade,clearPreview,copyReceiptDate,cancel,migrationPreview,migrationCommit,moreExperiments,replay,research,saveProfile,rebalance}
   }
 }

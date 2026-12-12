@@ -45,38 +45,9 @@ def _invest_dates(dates: pd.DatetimeIndex, period: str, day: int = 1) -> List[pd
 # ----- 资金加权年化(XIRR,二分法,稳健无依赖) -------------------------
 def xirr(cashflows: List[tuple], guess: float = 0.1) -> Optional[float]:
     """cashflows: [(date, amount)],投入为负、回收为正。返回年化内部收益率或 None。"""
-    # Aggregate same-day flows and reject ambiguous multiple-sign-change roots.
-    grouped={}
-    for dt,value in cashflows: grouped[dt]=grouped.get(dt,0)+value
-    cashflows=sorted((dt,value) for dt,value in grouped.items() if abs(value)>1e-10)
-    signs=[1 if value>0 else -1 for _,value in cashflows]
-    if sum(a!=b for a,b in zip(signs,signs[1:]))>1: return None
-    if len(cashflows) < 2 or (cashflows[-1][0]-cashflows[0][0]).days<30:
-        return None
-    cfs = sorted(cashflows, key=lambda x: x[0])
-    t0 = cfs[0][0]
-    years = [((d - t0).days) / 365.0 for d, _ in cfs]
-    amts = [a for _, a in cfs]
-    if not (any(a < 0 for a in amts) and any(a > 0 for a in amts)):
-        return None
+    from core.return_metrics import annual_irr
 
-    def npv(r):
-        return sum(a / ((1 + r) ** t) for a, t in zip(amts, years))
-
-    lo, hi = -0.9999, 10.0
-    f_lo, f_hi = npv(lo), npv(hi)
-    if f_lo * f_hi > 0:
-        return None  # 区间内无符号变化,二分不适用
-    for _ in range(200):
-        mid = (lo + hi) / 2
-        f_mid = npv(mid)
-        if abs(f_mid) < 1e-7:
-            return float(mid)
-        if f_lo * f_mid < 0:
-            hi, f_hi = mid, f_mid
-        else:
-            lo, f_lo = mid, f_mid
-    return float((lo + hi) / 2)
+    return annual_irr(cashflows)[0]
 
 
 def _equity_max_drawdown(equity: pd.Series) -> Optional[float]:

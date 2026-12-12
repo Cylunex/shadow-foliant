@@ -9,27 +9,38 @@ TOP5 = "formal_local_fusion_top5"
 TOP15 = "formal_local_fusion_top15"
 
 
-def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon_days=1):
+def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon_days=1, daily=None):
     """Join immutable membership to complete labels before explaining any gap.
 
     Allocation and within-lane selection are an arithmetic decomposition, not
     causal estimates. Each date/run gets equal weight; overlapping stocks and
     horizons do not supply independent statistical observations.
     """
-    summary = summarize_selection_performance(
-        rows, start_date=start_date, end_date=end_date, as_of=as_of, horizon_days=horizon_days)
+    if daily is None:
+        daily = summarize_selection_performance(
+            rows, start_date=start_date, end_date=end_date, as_of=as_of, horizon_days=horizon_days)["daily"]
     by_run = defaultdict(dict)
-    for cohort in summary["daily"]:
+    cohorts = {}
+    ambiguous = set()
+    for cohort in daily:
+        key = (cohort["selection_run_id"], cohort["strategy_version"], cohort["strategy_id"])
+        if key in cohorts:
+            ambiguous.add(key)
+        cohorts[key] = cohort
         if cohort["strategy_id"] in {TOP5, TOP15}:
-            by_run[(cohort["selection_run_id"], cohort["strategy_version"])][cohort["strategy_id"]] = cohort
-    labels = {(r["selection_run_id"], r["strategy_version"], r["strategy_id"], r["symbol"]): r
-              for r in rows}
+            by_run[key[:2]][key[2]] = cohort
+    groups = defaultdict(dict)
+    for row in rows:
+        key = (row["selection_run_id"], row["strategy_version"], row["strategy_id"])
+        groups[key][row["symbol"]] = row
     complete, excluded = [], []
     for (run_id, version), pair in sorted(by_run.items()):
         five, fifteen = pair.get(TOP5), pair.get(TOP15)
         reason = None
         if not five or not fifteen or five["status"] != "complete" or fifteen["status"] != "complete":
             reason = "incomplete_labels"
+        elif any((run_id, version, sid) in ambiguous for sid in (TOP5, TOP15)):
+            reason = "ambiguous_cohort"
         elif (five["nomination_count"], fifteen["nomination_count"]) != (5, 15):
             reason = "unexpected_cohort_size"
         elif (five["intervals"] != fifteen["intervals"] or five["metric_versions"] != fifteen["metric_versions"]
@@ -57,13 +68,13 @@ def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon
                 reason = "top5_not_subset_of_top15"
         if not reason:
             for kind, sid in (("formal_top5", TOP5), ("formal_top15", TOP15)):
-                observed = {r["symbol"] for r in rows if (r["selection_run_id"], r["strategy_version"], r["strategy_id"])
-                            == (run_id, version, sid)}
+                observed = groups[(run_id, version, sid)].keys()
                 if observed != maps[kind].keys():
                     reason = "labels_membership_mismatch"
-            for symbol in maps["formal_top5"]:
-                a, b = labels.get((run_id, version, TOP5, symbol)), labels.get((run_id, version, TOP15, symbol))
-                if a and b and abs(a["return_pct"] - b["return_pct"]) > 1e-6:
+            for symbol in maps["formal_top5"] if not reason else ():
+                a = groups[(run_id, version, TOP5)][symbol]
+                b = groups[(run_id, version, TOP15)][symbol]
+                if abs(a["return_pct"] - b["return_pct"]) > 1e-6:
                     reason = "same_stock_label_mismatch"
         if reason:
             excluded.append({"selection_run_id": run_id, "reason": reason})
@@ -71,7 +82,7 @@ def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon
         selected = set(maps["formal_top5"])
         stocks = []
         for symbol, membership in maps["formal_top15"].items():
-            label = labels[(run_id, version, TOP15, symbol)]
+            label = groups[(run_id, version, TOP15)][symbol]
             chosen = symbol in selected
             stocks.append({"symbol": symbol, "selected": chosen,
                            "lane": membership.get("assigned_lane") or "unknown",
@@ -110,11 +121,10 @@ def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon
         if challenger:
             shadow = {"status": "incomplete_or_unmatched", "delta_vs_top5_pp": None}
             sid, sv = challenger.get("strategy_id"), challenger.get("strategy_version")
-            match = next((c for c in summary["daily"] if c["selection_run_id"] == run_id
-                          and c["strategy_id"] == sid and c["strategy_version"] == sv), None)
+            key = (run_id, sv, sid)
+            match = cohorts.get(key) if key not in ambiguous else None
             expected_symbols = {r.get("symbol") for r in challenger.get("rows", [])}
-            observed = {r["symbol"]: r for r in rows if (r["selection_run_id"], r["strategy_id"], r["strategy_version"])
-                        == (run_id, sid, sv)}
+            observed = groups[key]
             if (challenger.get("status") == "complete" and challenger.get("affects_formal_selection") is False
                     and match and match["status"] == "complete" and match["nomination_count"] == 5
                     and match["selection_date"] == five["selection_date"]
@@ -122,11 +132,13 @@ def attribute_shortlist(rows, artifacts, *, start_date, end_date, as_of, horizon
                     and len(challenger.get("rows", [])) == len(expected_symbols) == 5
                     and observed.keys() == expected_symbols
                     and expected_symbols <= maps["formal_top15"].keys()
-                    and all(abs(r["return_pct"] - labels[(run_id, version, TOP15, symbol)]["return_pct"]) <= 1e-6
+                    and all(abs(r["return_pct"] - groups[(run_id, version, TOP15)][symbol]["return_pct"]) <= 1e-6
                             for symbol, r in observed.items())):
                 shadow = {"status": "complete", "delta_vs_top5_pp": mean(r["return_pct"] for r in observed.values()) - top5_mean,
                           "strategy_id": sid, "strategy_version": sv, "promotion_evidence": False}
         complete.append({"selection_run_id": run_id, "selection_date": five["selection_date"],
+                         "metric_version": five["metric_versions"][0],
+                         "benchmark_return_pct": five["benchmark_return_pct"],
                          "strategy_version": version, "interval": five["intervals"][0],
                          "top5_return_pct": top5_mean, "top15_return_pct": top15_mean,
                          "other10_return_pct": mean(r["return_pct"] for r in stocks if not r["selected"]),

@@ -1,4 +1,4 @@
-import { reactive, ref, computed, onMounted, onUnmounted } from 'vue'
+import { reactive, ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { api } from '../lib.js'
 
 export default {
@@ -112,21 +112,15 @@ export default {
     const byCat = c => st.jobs.filter(j=>j.category===c)
     const finalOk = new Set(['success','skipped'])
     const finalBad = new Set(['error','failed','timeout','degraded','partial','interrupted'])
-    const effectiveRun = j => {
-      const m=j.manual_run, s=j.last_run
-      if(m && ['queued','running'].includes(m.status)) return m
-      const mt=m && (m.finished_at || m.started_at || m.requested_at)
-      const st=s && (s.finished_at || s.started_at)
-      return mt && (!st || String(mt)>=String(st)) ? m : s
-    }
+    const effectiveRun = job => job[job.effective_source]
     const summary = computed(()=>{
       let success=0, runningN=0, failed=0, disabledCore=0
       st.jobs.forEach(j=>{
+        if(!j.enabled){if(j.core)disabledCore++;return}
         const status=effectiveRun(j)?.status
         if(finalOk.has(status)) success++
         else if(['queued','running'].includes(status)) runningN++
         else if(finalBad.has(status)) failed++
-        if(j.core && !j.enabled) disabledCore++
       })
       return {success,running:runningN,failed,disabledCore}
     })
@@ -137,7 +131,13 @@ export default {
     }[s] || '暂无记录')
     const statusColor = s => finalOk.has(s)?'var(--green)':
       ['queued','running'].includes(s)?'var(--amber)':finalBad.has(s)?'var(--red)':'var(--muted)'
-    const fmtTime = v => v ? String(v).slice(0,19).replace('T',' ') : '—'
+    const clock=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium'})
+    function fmtTime(value){
+      if(!value)return '—'
+      const iso=String(value).replace(' ','T')
+      const time=Date.parse(/(Z|[+-]\d{2}:?\d{2})$/.test(iso)?iso:iso+'+08:00')
+      return Number.isFinite(time)?clock.format(time):'—'
+    }
     const modelProgress = run => {
       const m = run?.metrics || run?.result?.metrics
       if (!m?.decision_loop_status) return ''
@@ -181,6 +181,7 @@ export default {
       try{
         const r=await api('/api/jobs/'+j.name+'/run',{method:'POST'})
         running[j.name]=r.run_id
+        j.effective_source='manual_run'
         j.manual_run={...r,requested_at:new Date().toISOString()}
         later(()=>pollRun(j,r.run_id), Math.max(1,r.poll_after_seconds||2)*1000)
       }catch(e){ st.err=''+e; delete running[j.name] }
@@ -213,7 +214,8 @@ export default {
         await loadEnv()
       }catch(err){ e.err=''+err }finally{ e.saving=false }
     }
-    onMounted(()=>{ loadJobs(); loadEnv() })
+    watch(tab,value=>{if(value==='env'&&!e.items.length&&!e.loading)void loadEnv()})
+    onMounted(loadJobs)
     onUnmounted(()=>{ timers.forEach(clearTimeout); timers.clear() })
     return { tab, st, cats, byCat, summary, effectiveRun, statusText, statusColor, fmtTime, modelProgress,
       toggle, running, isRunning, runNow, loadJobs, e, form, groups, byGroup, save }

@@ -1,27 +1,6 @@
 import { createApp, shallowRef, ref, computed, h, onMounted, onUnmounted, nextTick, KeepAlive } from 'vue'
-import { api } from './lib.js'
-import Stock from './pages/stock.js'
-import Fund from './pages/fund.js'
-import Portfolio from './pages/portfolio.js'
-import Screen from './pages/screen.js'
-import Market from './pages/market.js'
-import Settings from './pages/settings.js'
-import Monitor from './pages/monitor.js'
-import Macro from './pages/macro.js'
-import History from './pages/history.js'
-import Miaoxiang from './pages/miaoxiang.js'
+import { api, disposeChart } from './lib.js'
 import IndexBar from './indexbar.js'
-import Reco from './pages/reco.js'
-import Sector from './pages/sector.js'
-import Workflow from './pages/workflow.js'
-import Briefing from './pages/briefing.js'
-import Trade from './pages/trade.js'
-import Backtest from './pages/backtest.js'
-import Genome from './pages/genome.js'
-import Convertible from './pages/convertible.js'
-import Signals from './pages/signals.js'
-import Exit from './pages/exit.js'
-import Cockpit from './pages/cockpit.js'
 
 const ICONS = {
   overview:'<path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"/>',
@@ -47,33 +26,33 @@ const ICONS = {
 
 const NAV_GROUPS = [
   { title:'工作台', items:[
-    { k:'cockpit', icon:'overview', t:'项目总览', desc:'Agent 与运行状态', comp:Cockpit, admin:true },
-    { k:'briefing', icon:'sun', t:'晨间策略', desc:'盘前重点与持仓', comp:Briefing, admin:true },
+    { k:'cockpit', icon:'overview', t:'项目总览', desc:'Agent 与运行状态', load:()=>import('./pages/cockpit.js'), admin:true },
+    { k:'briefing', icon:'sun', t:'晨间策略', desc:'盘前重点与持仓', load:()=>import('./pages/briefing.js'), admin:true },
   ]},
   { title:'资产管理', items:[
-    { k:'port', icon:'portfolio', t:'持仓总览', desc:'盈亏、风险与绩效', comp:Portfolio, admin:true },
-    { k:'trade', icon:'trade', t:'成交记录', desc:'交易与归因', comp:Trade, admin:true },
-    { k:'exit', icon:'broom', t:'清仓助手', desc:'退出优先级', comp:Exit, admin:true },
-    { k:'fund', icon:'fund', t:'基金定投', desc:'净值与计划', comp:Fund, admin:true },
+    { k:'port', icon:'portfolio', t:'持仓总览', desc:'盈亏、风险与绩效', load:()=>import('./pages/portfolio.js'), admin:true },
+    { k:'trade', icon:'trade', t:'成交记录', desc:'交易与归因', load:()=>import('./pages/trade.js'), admin:true },
+    { k:'exit', icon:'broom', t:'清仓助手', desc:'退出优先级', load:()=>import('./pages/exit.js'), admin:true },
+    { k:'fund', icon:'fund', t:'基金定投', desc:'净值与计划', load:()=>import('./pages/fund.js'), admin:true },
   ]},
   { title:'投研中心', items:[
-    { k:'stock', icon:'stock', t:'股票研究', desc:'行情与深度分析', comp:Stock },
-    { k:'screen', icon:'target', t:'综合选股', desc:'TOP15 与最终 TOP5', comp:Screen },
-    { k:'market', icon:'market', t:'市场全景', desc:'指数、资金与新闻', comp:Market },
-    { k:'sector', icon:'stock', t:'板块轮动', desc:'行业与题材', comp:Sector },
-    { k:'macro', icon:'globe', t:'宏观周期', desc:'周期与外部变量', comp:Macro },
-    { k:'convertible', icon:'diamond', t:'可转债', desc:'双低筛选', comp:Convertible },
-    { k:'mx', icon:'brain', t:'妙想 AI', desc:'外部第二意见', comp:Miaoxiang },
+    { k:'stock', icon:'stock', t:'股票研究', desc:'行情与深度分析', load:()=>import('./pages/stock.js') },
+    { k:'screen', icon:'target', t:'综合选股', desc:'TOP15 与最终 TOP5', load:()=>import('./pages/screen.js') },
+    { k:'market', icon:'market', t:'市场全景', desc:'指数、资金与新闻', load:()=>import('./pages/market.js') },
+    { k:'sector', icon:'stock', t:'板块轮动', desc:'行业与题材', load:()=>import('./pages/sector.js') },
+    { k:'macro', icon:'globe', t:'宏观周期', desc:'周期与外部变量', load:()=>import('./pages/macro.js') },
+    { k:'convertible', icon:'diamond', t:'可转债', desc:'双低筛选', load:()=>import('./pages/convertible.js') },
+    { k:'mx', icon:'brain', t:'妙想 AI', desc:'外部第二意见', load:()=>import('./pages/miaoxiang.js') },
   ]},
   { title:'策略与自动化', items:[
-    { k:'monitor', icon:'eye', t:'监测盯盘', desc:'条件与提醒', comp:Monitor, admin:true },
-    { k:'reco', icon:'stock', t:'推荐跟踪', desc:'真实盈亏闭环', comp:Reco, admin:true },
-    { k:'signals', icon:'signal', t:'决策信号', desc:'动作与后验', comp:Signals, admin:true },
-    { k:'backtest', icon:'test', t:'策略回测', desc:'组合与归因', comp:Backtest },
-    { k:'genome', icon:'genome', t:'策略进化', desc:'上线集与 A/B', comp:Genome },
-    { k:'workflow', icon:'workflow', t:'AI 工作流', desc:'多智能体编排', comp:Workflow, admin:true },
-    { k:'history', icon:'history', t:'分析历史', desc:'结果与评估', comp:History },
-    { k:'settings', icon:'settings', t:'系统设置', desc:'任务与配置', comp:Settings, admin:true },
+    { k:'monitor', icon:'eye', t:'监测盯盘', desc:'条件与提醒', load:()=>import('./pages/monitor.js'), admin:true },
+    { k:'reco', icon:'stock', t:'推荐跟踪', desc:'真实盈亏闭环', load:()=>import('./pages/reco.js'), admin:true },
+    { k:'signals', icon:'signal', t:'决策信号', desc:'动作与后验', load:()=>import('./pages/signals.js'), admin:true },
+    { k:'backtest', icon:'test', t:'策略回测', desc:'组合与归因', load:()=>import('./pages/backtest.js') },
+    { k:'genome', icon:'genome', t:'策略进化', desc:'上线集与 A/B', load:()=>import('./pages/genome.js') },
+    { k:'workflow', icon:'workflow', t:'AI 工作流', desc:'多智能体编排', load:()=>import('./pages/workflow.js'), admin:true },
+    { k:'history', icon:'history', t:'分析历史', desc:'结果与评估', load:()=>import('./pages/history.js') },
+    { k:'settings', icon:'settings', t:'系统设置', desc:'任务与配置', load:()=>import('./pages/settings.js'), admin:true },
   ]},
 ]
 const NAV = NAV_GROUPS.flatMap(group => group.items)
@@ -93,6 +72,9 @@ createApp({
     }
     const initial=readRoute()
     const cur=shallowRef(initial.item), code=ref(initial.code)
+    const page=shallowRef(null)
+    const pageError=ref('')
+    let routeVersion=0
     const scrollPositions=new Map()
     const cachePages=new Set(['stock','screen','port','trade','reco','exit','fund','briefing','history'])
     const pageKey=computed(()=>cur.value.k+(code.value?'/'+code.value:''))
@@ -132,6 +114,7 @@ createApp({
     }
     async function onHash(event){
       if(identityStatus.value!=='ready')return
+      const version=++routeVersion
       const next=readRoute()
       if(next.item.admin&&!identity.value?.is_admin){
         next.item=cur.value.admin?PUBLIC_HOME:cur.value
@@ -140,9 +123,21 @@ createApp({
       const hash='#'+next.item.k+(next.code?'?code='+next.code:'')
       if(location.hash!==hash)history.replaceState(history.state,'',hash)
       if(event!==false)scrollPositions.set(pageKey.value,window.scrollY)
+      const changed=cur.value!==next.item || code.value!==next.code
       cur.value=next.item
       code.value=next.code
+      pageError.value=''
+      if(changed)page.value=null
+      try {
+        const module=await next.item.load()
+        if(version!==routeVersion)return
+        page.value=module.default
+      } catch {
+        if(version===routeVersion)pageError.value='页面加载失败，请检查网络后重试。'
+        return
+      }
       await nextTick()
+      if(version!==routeVersion)return
       window.scrollTo(0,scrollPositions.get(pageKey.value)||0)
       window.dispatchEvent(new Event('resize'))
     }
@@ -151,7 +146,7 @@ createApp({
       const props={key:pageKey.value}
       if(['stock','fund','trade','monitor'].includes(name))props.initialCode=code.value
       if(name==='stock'||name==='screen')props.canUseHoldings=Boolean(identity.value?.is_admin)
-      return h(cur.value.comp,props)
+      return h(page.value,props)
     }
     onMounted(()=>{
       window.addEventListener('hashchange', onHash)
@@ -178,7 +173,7 @@ createApp({
         h('nav',{class:'nav-scroll'},visibleGroups.value.map(group=>h('section',{class:'nav-section'},[
           h('div',{class:'nav-section-title'},group.title),
           ...group.items.map(it=>h('button',{
-            class:['nav-item',{active:cur.value.k===it.k}],title:collapsed.value?it.t:'',onClick:()=>go(it)
+            class:['nav-item',{active:cur.value.k===it.k}],'aria-current':cur.value.k===it.k?'page':undefined,'aria-label':it.t,title:collapsed.value?it.t:'',onClick:()=>go(it)
           },[iconNode(it.icon),h('span',{class:'nav-copy'},[h('b',it.t),h('small',it.desc)])]))
         ]))),
         h('details',{class:'sidebar-footer',
@@ -228,10 +223,14 @@ createApp({
             h('p','暂时无法读取账户状态。'),
             h('button',{type:'button',onClick:loadIdentity},'重试'),
           ]):identityStatus.value==='loading'?h('p',{role:'status'},'正在读取账户状态…'):null,
-          h(KeepAlive,{max:12},()=>identityStatus.value==='ready'&&cachePages.has(cur.value.k)?renderPage():null),
-          identityStatus.value==='ready'&&!cachePages.has(cur.value.k)?renderPage():null,
+          identityStatus.value==='ready'&&!page.value
+            ? pageError.value ? h('div',{class:'card',role:'alert'},[
+                h('p',pageError.value),h('button',{onClick:()=>onHash(false)},'重试')])
+              : h('p',{role:'status'},'正在加载'+cur.value.t+'…') : null,
+          h(KeepAlive,{max:12},()=>identityStatus.value==='ready'&&page.value&&cachePages.has(cur.value.k)?renderPage():null),
+          identityStatus.value==='ready'&&page.value&&!cachePages.has(cur.value.k)?renderPage():null,
         ])
       ]),
     ]
   }
-}).mount('#app')
+}).directive('chart',{unmounted:disposeChart}).mount('#app')

@@ -44,7 +44,7 @@ export default {
       <h3>近一年股价走势</h3>
       <p v-if="trend.loading" role="status">正在读取行情…</p>
       <div v-if="trend.err" class="err" role="alert">{{trend.err}} <button type="button" class="ghost" @click="loadTrend">重试行情</button></div>
-      <div v-if="trend.rows" ref="chart" class="chart"></div>
+      <div v-if="trend.rows" ref="chart" v-chart class="chart"></div>
     </div>
     <div v-if="s.info" class="card">
       <h3>🤖 多智能体 AI 深度分析

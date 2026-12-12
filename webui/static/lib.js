@@ -130,18 +130,71 @@ export function cell(v) {
   return '' + v
 }
 
-const _charts = new WeakMap()
+const charts = new WeakMap()
+const pendingCharts = new WeakMap()
+let chartLibrary
+
+function loadCharts(){
+  if(!chartLibrary){
+    chartLibrary=new Promise((resolve,reject)=>{
+      const script=document.createElement('script')
+      script.src='./vendor/echarts/echarts.min.js'
+      script.onload=()=>window.echarts ? resolve() : reject()
+      script.onerror=reject
+      document.head.appendChild(script)
+    }).catch(error=>{
+      chartLibrary=null
+      throw error
+    })
+  }
+  return chartLibrary
+}
+
+// Keep only the newest request per element while the vendor script is loading.
+function deferChart(el, draw){
+  pendingCharts.set(el,draw)
+  loadCharts().then(()=>{
+    if(pendingCharts.get(el)!==draw)return
+    pendingCharts.delete(el)
+    draw()
+  },()=>{
+    if(pendingCharts.get(el)!==draw)return
+    const button=document.createElement('button')
+    button.textContent='图表加载失败，重试'
+    button.onclick=()=>{button.remove();draw()}
+    el.replaceChildren(button)
+  })
+}
+
+const chartObserver=typeof ResizeObserver==='undefined'?null:new ResizeObserver(entries=>{
+  for(const {target,contentRect} of entries){
+    if(contentRect.width && contentRect.height)charts.get(target)?.resize()
+  }
+})
 function _inst(el){
-  let c = _charts.get(el)
-  if(!c){ c = window.echarts.init(el); _charts.set(el, c) }
-  return c
+  let chart=charts.get(el)
+  if(!chart){
+    el.replaceChildren()
+    chart=window.echarts.init(el)
+    charts.set(el,chart)
+    chartObserver?.observe(el)
+  }
+  return chart
+}
+
+export function disposeChart(el){
+  chartObserver?.unobserve(el)
+  pendingCharts.delete(el)
+  charts.get(el)?.dispose()
+  charts.delete(el)
 }
 
 // 读 CSS 主题变量(亮/暗主题切换时图表配色自适应,缺省回退暗色值)
 function _cv(name, fb){ const v=getComputedStyle(document.documentElement).getPropertyValue(name).trim(); return v||fb }
 
 export function lineChart(el, data, xKey, yKey, color){
-  if(!el || !window.echarts) return
+  if(!el)return
+  if(!window.echarts)return deferChart(el,()=>lineChart(el,data,xKey,yKey,color))
   const c = _inst(el)
   const muted=_cv('--muted','#8b93ad'), line=_cv('--line','#2a3350'), accent=color||_cv('--accent','#4f7cff')
   c.setOption({
@@ -156,7 +209,8 @@ export function lineChart(el, data, xKey, yKey, color){
 }
 
 export function stockHistoryChart(el, data){
-  if(!el || !window.echarts)return
+  if(!el)return
+  if(!window.echarts)return deferChart(el,()=>stockHistoryChart(el,data))
   const rows=data.filter(row=>row&&typeof row.date==='string'&&Number.isFinite(row.close))
   const candles=rows.map(({open,close,low,high})=>{
     if(![open,close,low,high].every(Number.isFinite)||low>Math.min(open,close)||high<Math.max(open,close))return null
@@ -212,7 +266,8 @@ export function stockHistoryChart(el, data){
 }
 
 export function pieChart(el, entries){
-  if(!el || !window.echarts) return
+  if(!el)return
+  if(!window.echarts)return deferChart(el,()=>pieChart(el,entries))
   const c = _inst(el)
   c.setOption({
     backgroundColor:'transparent',
@@ -224,6 +279,6 @@ export function pieChart(el, entries){
   c.resize()
 }
 
-window.addEventListener('resize', ()=>{
-  document.querySelectorAll('.chart').forEach(el=>{ const c=_charts.get(el); if(c) c.resize() })
+if(!chartObserver)window.addEventListener('resize', ()=>{
+  document.querySelectorAll('.chart').forEach(el=>{ const c=charts.get(el); if(c) c.resize() })
 })

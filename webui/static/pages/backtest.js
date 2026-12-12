@@ -94,10 +94,9 @@ export default {
       </div>
     </div>
 
-    <!-- ════ 组合级回测(实盘口径) ════ -->
     <div class="card" style="margin-top:18px;border-left:3px solid var(--accent,#4a9)">
-      <h3 style="margin:0 0 4px">🧮 组合级回测 <span class="pill">实盘口径</span></h3>
-      <p class="sub" style="margin-top:0">一个现金账户·并发持仓上限·开盘买入、日内卖出·含佣金+印花税+滑点·无前视(次日开盘建仓)。单股回测各信号独立全仓→系统性高估;组合回测才是"这套策略实际能赚多少、回撤多大"。</p>
+      <h3 style="margin:0 0 4px">组合回测</h3>
+      <p class="sub">开盘按可用现金建仓，考虑仓位上限、佣金、印花税和滑点。当日买入的持仓最早下一交易日卖出。</p>
       <div class="row" style="flex-wrap:wrap;gap:12px;align-items:flex-end">
         <div><label>股票池</label><select v-model="p.universe" style="width:120px">
           <option value="holdings">我的持仓</option><option value="index">沪深300成分</option><option value="custom">自定义</option>
@@ -132,6 +131,12 @@ export default {
           <div :class="m.cls" style="font-size:18px;font-weight:700">{{m.v}}</div>
         </div>
       </div>
+      <p class="sub" v-if="p.res.config?.valuation_start">估值区间 {{p.res.config.valuation_start}} 至 {{p.res.config.valuation_end}}，共 {{p.res.config.daily_points}} 个交易日。
+        <span v-if="p.res.summary.open_position_count">期末持仓 {{p.res.summary.open_position_count}} 只，市值 {{fmtPct0(p.res.summary.open_position_value)}} 元。</span>
+        <span v-if="p.res.summary.dd_trough_date">最大回撤从 {{p.res.summary.dd_peak_date}} 至 {{p.res.summary.dd_trough_date}}，{{p.res.summary.dd_recover_date ? p.res.summary.dd_recover_date+' 恢复' : '期末尚未恢复'}}。</span>
+      </p>
+      <p class="notice" v-if="p.res.summary.benchmark_status==='unmatched_endpoint_dates'">沪深 300 首末报价不完整，暂停比较超额收益。</p>
+      <p class="notice" v-if="p.res.summary.benchmark_status==='partial'">沪深 300 缺 {{p.res.summary.missing_benchmark_points}} 个中间报价，不绘制基准线，回归只采用成对的日收益。</p>
       <!-- 净值曲线: 策略 vs 沪深300 -->
       <svg v-if="curve.pts" :viewBox="'0 0 '+curve.W+' '+curve.H" style="width:100%;height:200px;background:var(--bg2,#111);border-radius:6px">
         <polyline :points="curve.base" fill="none" stroke="var(--bdr,#555)" stroke-width="1" stroke-dasharray="4 3"/>
@@ -144,7 +149,8 @@ export default {
         <span style="color:var(--bdr,#888);margin-left:14px">┄ 本金</span>
       </div>
       <!-- 最近成交 -->
-      <table v-if="p.res.trades?.length" style="width:100%;margin-top:12px;font-size:12px">
+      <div v-if="p.res.trades?.length" class="table-wrap" tabindex="0" aria-label="最近成交">
+      <table style="width:100%;margin-top:12px;font-size:12px">
         <tr style="color:var(--muted)"><th align=left>买入</th><th align=left>卖出</th><th align=left>代码</th><th align=right>入场</th><th align=right>出场</th><th align=right>收益</th><th align=center>了结</th></tr>
         <tr v-for="(t,i) in p.res.trades.slice().reverse().slice(0,20)" :key="i" style="border-bottom:1px solid var(--bdr)">
           <td>{{t.entry_date}}</td><td>{{t.exit_date}}</td><td>{{t.symbol}} {{t.name||''}}</td>
@@ -153,26 +159,28 @@ export default {
           <td align=center>{{REASON[t.exit_reason]||t.exit_reason}}</td>
         </tr>
       </table>
+      </div>
 
       <!-- 分层归因 -->
+      <p v-if="attr && !attr.ok" role="alert" class="err">分层归因暂不可用，{{attr.error}}</p>
       <div v-if="attr && attr.ok" style="margin-top:16px;border-top:1px solid var(--bdr);padding-top:12px">
         <h4 style="margin:0 0 6px">🔬 分层归因</h4>
-        <div :class="attr.verdict && attr.verdict.indexOf('✅')>=0 ? 'green':'red'" style="font-weight:600;margin-bottom:10px">{{attr.verdict}}</div>
+        <div :class="attr.verdict?.startsWith('✅')?'':'sub'" style="font-weight:600;margin-bottom:10px">{{attr.verdict}}</div>
         <div class="row" style="gap:24px;flex-wrap:wrap;align-items:flex-start">
           <div v-if="attr.beta_regression" style="min-width:240px">
-            <div class="sub" style="margin-bottom:4px">β回归 vs 沪深300</div>
+            <div class="sub" style="margin-bottom:4px">β 回归 · 沪深 300 · {{attr.beta_regression.n_days}} 个配对区间</div>
             <div style="font-size:13px;line-height:1.7">
               年化α <b :class="cls(attr.beta_regression.alpha_annual_pct)">{{fmtPct(attr.beta_regression.alpha_annual_pct)}}</b> ·
               β {{attr.beta_regression.beta}} · R² {{attr.beta_regression.r_squared}} · t(α) {{attr.beta_regression.t_alpha}}
-              <div :class="attr.beta_regression.alpha_significant?'green':'red'" style="font-size:12px">{{attr.beta_regression.note}}</div>
+              <div :class="cls(attr.beta_regression.t_alpha)" style="font-size:12px">{{attr.beta_regression.note}}</div>
             </div>
           </div>
           <div v-if="attr.monte_carlo" style="min-width:240px">
-            <div class="sub" style="margin-bottom:4px">蒙特卡洛({{attr.monte_carlo.n_shuffles}}次置换)</div>
+            <div class="sub" style="margin-bottom:4px">蒙特卡洛（{{attr.monte_carlo.n_days}} 个日收益，{{attr.monte_carlo.n_shuffles}} 次置换）</div>
             <div style="font-size:13px;line-height:1.7">
               MaxDD {{fmtPct(attr.monte_carlo.maxdd_actual_pct)}} (p={{attr.monte_carlo.maxdd_permutation_p}}) ·
               Sharpe {{attr.monte_carlo.sharpe_annual}} (t={{attr.monte_carlo.sharpe_t_stat}})
-              <div :class="attr.monte_carlo.sharpe_significant?'green':'red'" style="font-size:12px">{{attr.monte_carlo.sharpe_note}}</div>
+              <div :class="cls(attr.monte_carlo.sharpe_t_stat)" style="font-size:12px">{{attr.monte_carlo.sharpe_note}}</div>
             </div>
           </div>
         </div>
@@ -185,10 +193,9 @@ export default {
         </div>
         <div v-if="attr.trade_attribution && attr.trade_attribution.robustness" class="sub" style="font-size:12px;margin-top:8px">
           鲁棒性:Top5盈利单占总盈利 {{attr.trade_attribution.robustness.top5_pnl_share_pct ?? '--'}}%,
-          剔除后<span :class="attr.trade_attribution.robustness.profitable_ex_top5?'green':'red'">{{attr.trade_attribution.robustness.profitable_ex_top5?'仍盈利':'转亏'}}</span>
+          剔除后<span :class="cls(attr.trade_attribution.robustness.pnl_ex_top5_winners)">{{attr.trade_attribution.robustness.profitable_ex_top5?'仍盈利':'未盈利'}}</span>
         </div>
       </div>
-      <div v-else-if="p.res.attribution && !p.res.attribution.ok" class="sub" style="margin-top:12px;color:var(--muted)">归因不可用:{{p.res.attribution.error}}</div>
     </div>
   </div>`,
 
@@ -304,10 +311,10 @@ export default {
       const c = p.res?.equity_curve; if(!c||c.length<2) return {pts:null}
       const W=600, H=180, pad=6
       const navs = c.map(x=>x.nav)
-      const benchVals = c.map(x=>x.bench_nav).filter(v=>v!=null)
+      const benchVals = p.res.summary.benchmark_status==='partial'?[]:c.map(x=>x.bench_nav).filter(v=>v!=null)
       const all = navs.concat(benchVals, [1.0])
       let lo=Math.min(...all), hi=Math.max(...all); if(hi===lo) hi=lo+1
-      const X=i=> pad + i*(W-2*pad)/(c.length-1)
+      const X=i=> pad + (c[i].bar_index??i)*(W-2*pad)/(c[c.length-1].bar_index??(c.length-1))
       const Y=v=> H-pad - (v-lo)*(H-2*pad)/(hi-lo)
       const toLine = arr => arr.map((v,i)=> v==null?null:(X(i)+','+Y(v))).filter(Boolean).join(' ')
       const baseY = Y(1.0)

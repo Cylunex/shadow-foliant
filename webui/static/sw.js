@@ -1,6 +1,6 @@
 /* shadow-foliant Service Worker —— 只缓存静态外壳,API 永不缓存(行情/净值/持仓必须实时)。
    策略:静态资源 network-first(在线永远拿最新,顺带写缓存;离线回退缓存) → 既不卡 stale JS,又能离线开 UI。*/
-const CACHE = 'sf-shell-v4';
+const CACHE = 'sf-shell-v5';
 const scope = new URL(self.registration.scope);
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -26,8 +26,8 @@ self.addEventListener('fetch', (e) => {
     try {
       const resp = await fetch(req);
       if (resp && resp.status === 200 && !resp.redirected) {
-        const c = await caches.open(CACHE);
-        c.put(req, resp.clone());
+        const copy = resp.clone();
+        e.waitUntil(caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {}));
       }
       return resp;
     } catch (err) {

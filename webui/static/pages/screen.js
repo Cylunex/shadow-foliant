@@ -25,10 +25,11 @@ export default {
     <div class="h1">🎯 选股</div>
     <p class="sub">先看每日综合 TOP15 与最终 TOP5；需要专项研究时再运行多因子、问财或配方选股。</p>
     <div class="tabs">
-      <div class="tab" :class="{active:tab==='latest'}" @click="tab='latest';loadLatest()">今日综合优选</div>
-      <div class="tab" :class="{active:tab==='mf'}" @click="tab='mf'">多因子选股</div>
-      <div class="tab" :class="{active:tab==='wc'}" @click="tab='wc'">问财策略</div>
-      <div class="tab" :class="{active:tab==='rp'}" @click="tab='rp'">配方选股</div>
+      <button class="tab" :class="{active:tab==='latest'}" @click="tab='latest';loadLatest()">今日综合优选</button>
+      <button class="tab" :class="{active:tab==='review'}" @click="tab='review';loadReview()">选股复盘</button>
+      <button class="tab" :class="{active:tab==='mf'}" @click="tab='mf'">多因子选股</button>
+      <button class="tab" :class="{active:tab==='wc'}" @click="tab='wc'">问财策略</button>
+      <button class="tab" :class="{active:tab==='rp'}" @click="tab='rp'">配方选股</button>
     </div>
 
     <!-- 每日综合选股产物 -->
@@ -104,6 +105,45 @@ export default {
         <div v-else class="empty-state">外部参考尚未完成或当前不可用，不影响本地正式结果。</div>
       </section>
     </div>
+
+    <section v-if="tab==='review'" class="card selection-review">
+      <div class="section-head">
+        <div><h2>TOP5 与 TOP15 同批复盘</h2><p>每天只看最近发布的批次。收益从下一交易日开盘算到窗口末日收盘，未扣交易成本。</p></div>
+        <div class="row">
+          <select v-model.number="review.days" aria-label="提名范围" @change="loadReview">
+            <option v-for="days in [30,90,180]" :key="days" :value="days">近 {{days}} 天</option>
+          </select>
+          <select v-model.number="review.horizon" aria-label="观察窗口" @change="loadReview">
+            <option v-for="n in [1,3,5,10,20]" :key="n" :value="n">{{n}} 个交易日</option>
+          </select>
+          <button class="ghost" @click="loadReview" :disabled="review.loading">刷新</button>
+        </div>
+      </div>
+      <p v-if="review.loading" role="status">正在读取历史批次…</p>
+      <p v-else-if="review.error" class="err" role="alert">{{review.error}}</p>
+      <template v-else-if="review.data">
+        <div class="stat-grid">
+          <div class="stat-card"><div class="stat-label">完整配对</div><div class="stat-value">{{review.data.rows.length}} 批</div>
+            <div class="stat-note">{{review.data.excluded_count}} 批未计入，其中 {{review.data.pending_count}} 批标签不完整</div></div>
+          <div class="stat-card"><div class="stat-label">TOP5 − TOP15 平均差值</div>
+            <div class="stat-value" :class="cls(review.data.mean_gap_pp)">{{points(review.data.mean_gap_pp)}}</div>
+            <div class="stat-note">各完整批次等权，单位为百分点</div></div>
+          <div class="stat-card"><div class="stat-label">TOP5 相对沪深 300 平均超额</div>
+            <div class="stat-value" :class="cls(review.data.mean_excess_pp)">{{points(review.data.mean_excess_pp)}}</div>
+            <div class="stat-note">{{review.data.matched_count}} 批匹配到同区间指数，单位为百分点</div></div>
+        </div>
+        <p class="sub">{{review.data.start}} 至 {{review.data.end}} 提名。指数缺报价时显示 —。不同批次可能持有相同股票或覆盖相同日期。</p>
+        <div v-if="review.data.rows.length" class="table-wrap" tabindex="0" aria-label="选股表现">
+          <table><thead><tr><th>提名日</th><th>观察区间</th><th>TOP5</th><th>TOP15</th><th>差值（百分点）</th><th>沪深 300</th><th>TOP5 超额（百分点）</th></tr></thead>
+          <tbody><tr v-for="r in review.data.rows" :key="r.date"><td>{{r.date}}</td><td>{{r.entry}} 至 {{r.exit}}</td>
+            <td :class="cls(r.top5)">{{signed(r.top5)}}</td><td :class="cls(r.top15)">{{signed(r.top15)}}</td>
+            <td :class="cls(r.gap)">{{points(r.gap)}}</td><td>{{signed(r.benchmark)}}</td>
+            <td :class="cls(r.excess)">{{points(r.excess)}}</td>
+          </tr></tbody></table>
+        </div>
+        <p v-else class="empty-state">所选范围内还没有名单、版本和收益标签均已核对的完整批次。</p>
+      </template>
+    </section>
 
     <!-- 多因子 -->
     <div v-if="tab==='mf'">
@@ -191,6 +231,21 @@ export default {
     const genomeRows = computed(()=>latest.data?.genome_nominations?.rows||[])
     const genomeStatus = computed(()=>({ready:'可用',empty:'无命中',unavailable:'不可用'}[latest.data?.genome_nominations?.status]||'未知'))
     const externalReferences = computed(()=>referenceGroups(latest.data))
+    const review=reactive({days:30,horizon:5,loading:false,error:'',data:null})
+    let reviewVersion=0
+    const points=value=>value==null?'—':(value>0?'+':'')+value.toFixed(2)
+    async function loadReview(){
+      const version=++reviewVersion
+      Object.assign(review,{loading:true,data:null,error:''})
+      try{
+        const report=await api('/api/screen/performance?days='+review.days+'&horizon='+review.horizon)
+        if(version===reviewVersion)review.data=report
+      }catch(error){
+        if(version===reviewVersion)review.error=error.message
+      }finally{
+        if(version===reviewVersion)review.loading=false
+      }
+    }
     async function loadLatest(){
       latest.loading=true;latest.err=''
       try{const r=await api('/api/screen/latest');latest.status=r.status;latest.data=r.data||{};latest.meta=r.meta||{};latest.warnings=r.warnings||r.meta?.warnings||[]}
@@ -242,7 +297,7 @@ export default {
       catch(e){ w.err=''+e }finally{ w.loading=false }
     }
     onMounted(loadLatest)
-    return { tab, latest, policy, latestFinal, latestRows, laneCounts, localStrategies, genomeRows,
+    return { tab, review, loadReview, points, latest, policy, latestFinal, latestRows, laneCounts, localStrategies, genomeRows,
              genomeStatus, externalReferences, loadLatest, statusCn, debateClass,
              strategyStatusText, strategyStatusClass, signed, laneText, openStock, symbolHref,
              s, mcols, w, wcols, sortedTop, sortMf, arrowMf, sortedWc, sortWc, arrowWc,

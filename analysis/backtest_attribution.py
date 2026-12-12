@@ -42,7 +42,7 @@ def _max_drawdown_from_returns(rets: np.ndarray) -> float:
     if len(rets) == 0:
         return 0.0
     equity = np.cumprod(1.0 + rets)
-    peak = np.maximum.accumulate(equity)
+    peak = np.maximum.accumulate(np.maximum(1.0, equity))
     return float(((equity - peak) / peak).min() * 100.0)
 
 
@@ -137,10 +137,10 @@ def _aligned_returns(equity_curve: List[Dict[str, Any]]):
 def _beta_regression(s_ret: np.ndarray, b_ret: np.ndarray) -> Optional[Dict[str, Any]]:
     if len(s_ret) < 30 or len(b_ret) != len(s_ret):
         return None
-    mask = ~np.isnan(b_ret) & ~np.isnan(s_ret)
+    mask = np.isfinite(b_ret) & np.isfinite(s_ret)
     x, y = b_ret[mask], s_ret[mask]
     n = len(x)
-    if n < 30 or np.std(x) == 0:
+    if n < 30 or np.std(x) < 1e-12:
         return None
     vb = np.var(x, ddof=1)
     beta = float(np.cov(y, x, ddof=1)[0, 1] / vb)
@@ -148,8 +148,10 @@ def _beta_regression(s_ret: np.ndarray, b_ret: np.ndarray) -> Optional[Dict[str,
     resid = y - (alpha + beta * x)
     s_resid = float(np.std(resid, ddof=2)) if n > 2 else 0.0
     mean_x = float(np.mean(x))
-    se_alpha = s_resid * math.sqrt(1.0 / n + mean_x ** 2 / (n * vb)) if s_resid > 0 else 0.0
-    t_alpha = alpha / se_alpha if se_alpha > 0 else 0.0
+    se_alpha = s_resid * math.sqrt(1.0 / n + mean_x ** 2 / ((n - 1) * vb)) if s_resid > 0 else 0.0
+    if se_alpha < 1e-12:
+        return None
+    t_alpha = alpha / se_alpha
     # R²
     ss_tot = float(np.sum((y - np.mean(y)) ** 2))
     ss_res = float(np.sum(resid ** 2))
@@ -162,7 +164,7 @@ def _beta_regression(s_ret: np.ndarray, b_ret: np.ndarray) -> Optional[Dict[str,
         't_alpha': round(t_alpha, 2),
         'p_alpha': _two_sided_p(t_alpha),
         'alpha_significant': abs(t_alpha) >= 2.0,
-        'note': ('超额收益统计显著(|t|≥2),不像运气' if abs(t_alpha) >= 2.0
+        'note': (('α 显著为正' if t_alpha > 0 else 'α 显著为负') if abs(t_alpha) >= 2.0
                  else '⚠️ 超额收益与基准无统计差异(|t|<2),α 可能只是噪声'),
     }
 
@@ -170,26 +172,25 @@ def _beta_regression(s_ret: np.ndarray, b_ret: np.ndarray) -> Optional[Dict[str,
 # ── Layer 3:市况(regime)归因 ─────────────────────────────────────
 def _regime_attribution(equity_curve: List[Dict[str, Any]],
                         trades: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    # 用基准 20 日滚动累计涨跌给每个交易日定市况:>+3% 牛 / <-3% 熊 / 其余 震荡
-    dates, bnav = [], []
-    for pt in equity_curve:
-        if pt.get('bench_nav') is not None:
-            dates.append(pt['date'])
-            bnav.append(float(pt['bench_nav']))
-    if len(bnav) < 25 or not trades:
+    # At an opening fill only the preceding 21 closes are observable.
+    if not trades or not any(pt.get("bench_nav") is not None for pt in equity_curve):
         return None
-    bnav = np.array(bnav)
-    regime_by_date: Dict[str, str] = {}
-    W = 20
-    for i, d in enumerate(dates):
-        if i < W:
-            regime_by_date[d] = '震荡'
+    regime_by_date = {}
+    prices = [pt.get("bench_nav") for pt in equity_curve]
+    for i in range(21, len(prices)):
+        prior = prices[i - 21:i]
+        if any(v is None or not math.isfinite(v) or v <= 0 for v in prior):
             continue
-        chg = bnav[i] / bnav[i - W] - 1.0
-        regime_by_date[d] = '牛市' if chg > 0.03 else ('熊市' if chg < -0.03 else '震荡')
-    agg: Dict[str, Dict[str, Any]] = {}
+        change = prior[-1] / prior[0] - 1.0
+        regime_by_date[equity_curve[i]['date']] = (
+            '牛市' if change > 0.03 else '熊市' if change < -0.03 else '震荡')
+    agg = {}
+    unmatched = 0
     for t in trades:
-        reg = regime_by_date.get(t.get('entry_date'), '震荡')
+        reg = regime_by_date.get(t.get('entry_date'))
+        if reg is None:
+            unmatched += 1
+            continue
         b = agg.setdefault(reg, {'count': 0, 'pnl': 0.0, 'wins': 0})
         b['count'] += 1
         b['pnl'] += float(t.get('pnl') or 0)
@@ -207,9 +208,10 @@ def _regime_attribution(equity_curve: List[Dict[str, Any]],
                      'win_rate_pct': round(v['wins'] / v['count'] * 100, 1),
                      'total_pnl': round(v['pnl'], 2),
                      'pos_pnl_share_pct': round(share, 1)})
-    return {'by_regime': rows, 'concentration_flag': flag,
-            'note': ('⚠️ 超 60% 盈利集中在单一市况,策略可能只在特定行情有效'
-                     if flag else '盈利在不同市况间较分散')}
+    note = '超过 60% 的正盈利集中在单一市况' if flag else '按入场前 20 个区间的指数涨跌划分'
+    if unmatched:
+        note += f'，{unmatched} 笔缺少连续基准报价，未分类'
+    return {'by_regime': rows, 'concentration_flag': flag, 'unclassified_count': unmatched, 'note': note}
 
 
 # ── Layer 4:蒙特卡洛 ──────────────────────────────────────────────
@@ -226,10 +228,12 @@ def _monte_carlo(s_ret: np.ndarray, n_shuffles: int = 2000) -> Optional[Dict[str
     dd_p = round(worse / n_shuffles, 4)
     # Sharpe 显著性:t = sharpe_daily · √N(顺序无关,故单独算)
     mu, sd = float(np.mean(s_ret)), float(np.std(s_ret, ddof=1))
-    sharpe_daily = mu / sd if sd > 0 else 0.0
+    if sd <= 1e-12:
+        return None
+    sharpe_daily = mu / sd
     t_sharpe = sharpe_daily * math.sqrt(len(s_ret))
     return {
-        'n_shuffles': n_shuffles,
+        'n_shuffles': n_shuffles, 'n_days': len(s_ret),
         'maxdd_actual_pct': round(actual_dd, 2),
         'maxdd_permutation_p': dd_p,
         'maxdd_note': ('实际回撤路径并不比随机排列更糟(p>0.05),回撤深度大体是顺序运气'
@@ -238,17 +242,21 @@ def _monte_carlo(s_ret: np.ndarray, n_shuffles: int = 2000) -> Optional[Dict[str
         'sharpe_t_stat': round(t_sharpe, 2),
         'sharpe_p': _two_sided_p(t_sharpe),
         'sharpe_significant': abs(t_sharpe) >= 2.0,
-        'sharpe_note': ('收益率显著偏正(|t|≥2),不像随机' if abs(t_sharpe) >= 2.0
+        'sharpe_note': (('收益显著为正' if t_sharpe > 0 else '收益显著为负') if abs(t_sharpe) >= 2.0
                         else '⚠️ 收益率与 0 无统计差异(|t|<2),业绩可能不可区分于随机'),
     }
 
 
 def attribute(bt_result: Dict[str, Any], mc_shuffles: int = 2000) -> Dict[str, Any]:
     """对 portfolio_backtest 的返回做分层归因。bt_result 须含 trades / equity_curve。"""
-    if not isinstance(bt_result, dict) or bt_result.get('error'):
-        return {'ok': False, 'error': (bt_result or {}).get('error', 'invalid_result')}
+    if not isinstance(bt_result, dict):
+        return {'ok': False, 'error': 'invalid_result'}
+    if bt_result.get('error'):
+        return {'ok': False, 'error': bt_result['error']}
     trades = bt_result.get('trades') or []
     curve = bt_result.get('equity_curve') or []
+    if (bt_result.get('config') or {}).get('daily_points', len(curve)) != len(curve):
+        return {'ok': False, 'error': '归因需要降采样前的完整日线'}
     s_ret, b_ret = _aligned_returns(curve)
     attr = {
         'ok': True,
@@ -267,17 +275,27 @@ def _verdict(attr: Dict[str, Any]) -> str:
     br, mc = attr.get('beta_regression'), attr.get('monte_carlo')
     rob = (attr.get('trade_attribution') or {}).get('robustness') or {}
     reg = attr.get('regime_attribution') or {}
-    if mc and not mc.get('sharpe_significant'):
+    if not mc:
+        flags.append('日收益样本不足或波动过小')
+    elif not mc['sharpe_significant']:
         flags.append('收益不显著')
-    if br and not br.get('alpha_significant'):
-        flags.append('α不显著')
-    if rob and rob.get('profitable_ex_top5') is False:
-        flags.append('盈利靠少数票')
+    elif mc['sharpe_t_stat'] < 0:
+        flags.append('收益显著为负')
+    if not br:
+        flags.append('缺少有效基准回归')
+    elif not br['alpha_significant']:
+        flags.append('α 不显著')
+    elif br['t_alpha'] < 0:
+        flags.append('α 显著为负')
+    if not rob:
+        flags.append('缺少已平仓交易')
+    elif not rob['profitable_ex_top5']:
+        flags.append('剔除前五笔盈利后未盈利')
     if reg.get('concentration_flag'):
-        flags.append('挑市况')
-    if not flags:
-        return '✅ 业绩较稳健:收益/超额统计显著,且不依赖个别票或单一市况'
-    return '⚠️ 需警惕:' + '、'.join(flags) + '(结论谨慎对待)'
+        flags.append('盈利集中在单一市况')
+    if flags:
+        return '、'.join(flags)
+    return '✅ 样本内收益和 α 显著为正，剔除前五笔盈利后仍有盈利'
 
 
 def format_attribution(attr: Dict[str, Any]) -> str:

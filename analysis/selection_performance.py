@@ -4,6 +4,8 @@ from datetime import date
 from math import isfinite
 from statistics import mean
 
+from analysis.decision_evaluation import METRIC_VERSION
+
 
 def _index_return(interval, snapshots):
     start, end = interval
@@ -71,7 +73,7 @@ def summarize_selection_performance(rows, *, start_date, end_date, as_of, horizo
                           win_rate_pct=round(100 * sum(v > 0 for v in valid) / len(valid), 2)
                           if complete else None))
     for cohort in daily:
-        eligible = cohort["status"] == "complete" and cohort["metric_versions"] == ["signal-price-v2"]
+        eligible = cohort["status"] == "complete" and cohort["metric_versions"] == [METRIC_VERSION]
         ret = _index_return(cohort["intervals"][0], benchmark_bars or ()) if eligible else None
         cohort["benchmark_return_pct"] = ret
         cohort["excess_return_pct"] = round(cohort["avg_return_pct"] - ret, 6) if ret is not None else None
@@ -103,7 +105,8 @@ def summarize_selection_performance(rows, *, start_date, end_date, as_of, horizo
     for (run_id, _), items in sorted(runs.items()):
         top5 = items.get('formal_local_fusion_top5')
         top15 = items.get('formal_local_fusion_top15')
-        if (top5 and top15 and top5['status'] == top15['status'] == 'complete'
+        if (top5 and top15 and top5['selection_date'] == top15['selection_date']
+                and top5['status'] == top15['status'] == 'complete'
                 and top5['metric_versions'] == top15['metric_versions']
                 and top5['intervals'] == top15['intervals']
                 and top5['strategy_version'] == top15['strategy_version']):
