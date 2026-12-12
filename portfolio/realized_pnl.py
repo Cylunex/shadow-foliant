@@ -45,7 +45,7 @@ def _fees(extra: Any, commission=None, tax=None) -> float:
     return total
 
 
-def _pl_of(row: Dict) -> Optional[float]:
+def realized_profit(row: Dict) -> Optional[float]:
     """单笔卖出的已实现盈亏;非卖出/缺成本快照返回 None"""
     if row.get('trade_type') != '卖出':
         return None
@@ -73,7 +73,7 @@ def backfill() -> Dict[str, int]:
                 WHERE trade_type = '卖出' AND profit_loss IS NULL ORDER BY id""")
             while batch := rows.fetchmany(1000):
                 scanned += len(batch)
-                values = [(row['id'], pl) for row in batch if (pl := _pl_of(row)) is not None]
+                values = [(row['id'], pl) for row in batch if (pl := realized_profit(row)) is not None]
                 if not values:
                     continue
                 # 单批只发一次 UPDATE，保留并发回填已写入的结果。
@@ -109,7 +109,7 @@ def _aggregate(rows, days):
     count = wins = losses = won = lost = 0
     by_stock: Dict[str, Dict] = {}
     for row in rows:
-        pl = _pl_of(row)
+        pl = realized_profit(row)
         if pl is None:
             continue
         cents = round(pl * 100)

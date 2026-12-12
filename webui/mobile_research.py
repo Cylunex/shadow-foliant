@@ -10,10 +10,15 @@ def settlement_view(dashboard):
     compact = compact_dashboard(dashboard)
     result = _pick(compact, "capsule experiments model_books")
     result["model_orders"] = [_pick(order, "baseline state count") for order in compact.get("model_orders") or []]
-    for book in result["model_books"]:
+    for book, source in zip(result["model_books"], dashboard.get("model_books") or [], strict=True):
         if book.get("blocker"):
             book["blocker"] = _pick(book["blocker"], "stage trade_date missing")
         book["pending_targets"] = _pick(book.get("pending_targets") or {}, "due not_due calendar_unresolved")
+        # A return between verified endpoints can coexist with gaps inside the month.
+        book["period_performance"].update(_pick(
+            source.get("period_performance") or {},
+            "status through_date first_unverified_date expected_sessions verified_sessions",
+        ))
     return result
 
 

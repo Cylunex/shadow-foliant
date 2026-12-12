@@ -450,7 +450,7 @@ class WebAuthTests(unittest.TestCase):
                'generated_at': '2026-11-09T10:05:00+08:00', 'status': 'accepted',
                'original_body': '<script>private</script>', 'deliveries': [
                    {'channel': 'qq', 'status': 'accepted', 'final_body': '实收摘要'}]}
-        fake = SimpleNamespace(list_messages=lambda **kwargs: [row], detail=lambda identity: row)
+        fake = SimpleNamespace(list_page=lambda **kwargs: ([row], False), detail=lambda identity: row)
         with patch('application.message_archive.MessageArchiveService', return_value=fake):
             with TestClient(app, base_url='https://stock.example.com', follow_redirects=False) as client:
                 assert client.get('/notifications').status_code == 302

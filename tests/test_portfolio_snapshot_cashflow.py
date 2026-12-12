@@ -61,6 +61,7 @@ class PortfolioSnapshotCashflowTests(unittest.TestCase):
         self.assertEqual(_infer_trade_watermark(cur, previous[4]), 10)
         self.assertEqual(_snapshot_trade_flow(cur, previous, '2026-08-21'), (11, 500.0))
 
+    @mock.patch.object(portfolio_snapshot, 'is_postgres', lambda: False)
     def test_sell_is_negative_cashflow(self):
         cur = self.trade_cursor()
         cur.execute("""INSERT INTO trade_records(id, trade_type, amount) VALUES
@@ -68,6 +69,7 @@ class PortfolioSnapshotCashflowTests(unittest.TestCase):
         self.assertEqual(_snapshot_trade_flow(cur, ('2026-08-20', None, 1000, 19, None),
                                              '2026-08-21'), (20, -300.0))
 
+    @mock.patch.object(portfolio_snapshot, 'is_postgres', lambda: False)
     def test_missing_trade_amount_is_not_treated_as_zero(self):
         cur = self.trade_cursor()
         cur.execute("INSERT INTO trade_records(id, trade_type) VALUES(20, '卖出')")

@@ -118,6 +118,55 @@ def test_price_labels_do_not_impute_missing_or_mix_dates_or_packets(store):
     assert row["state"]=="awaiting_labels" and row["blind"]["matured"]==0 and row["difference_pp"] is None
 
 
+def test_mobile_weekly_only_pairs_the_visible_frozen_batch_and_fact_revisions(store, monkeypatch):
+    from webui.mobile_portfolio import PREFIX, router
+
+    capsule = publish(store, "active")
+    packet(store, "active")
+    target = freeze_pair(store, report(store, START)["batches"][0], capsule, clock=lambda: START)
+    publish(store, "future")
+    publish(store, "failed")
+    archive = ReliabilityStore(store)
+    for symbol in target["blind"] + target["formal"]:
+        fact = {"symbol": symbol, "fact_hash": "h_" + symbol, "open": 10, "close": 10.1,
+                "trade_date": "2026-10-13", "observed_at": "2026-10-13T15:01:00+08:00",
+                "provider": "fixture", "adjustment": "raw", "corporate_actions_complete": True,
+                "volume": 10000000, "limit_up": 11, "limit_down": 9, "execution_rules": asdict(ExecutionRules())}
+        archive.once("execution_fact", "2026-10-13:" + symbol, fact)
+        archive.put("execution_fact", "2026-10-13:" + symbol, {**fact, "close": 10.8}, expected_revision=1)
+    with store.connect() as conn:
+        conn.execute("UPDATE selection_runs SET published_at='2026-10-13T08:30:01Z' WHERE run_id='future'")
+        conn.execute("UPDATE selection_runs SET status='failed' WHERE run_id='failed'")
+        conn.execute("""UPDATE research_reliability_records SET created_at =
+            CASE WHEN revision=1 THEN '2026-10-13T16:30:00+08:00' ELSE '2026-10-13T04:31:00-04:00' END
+            WHERE kind='execution_fact'""")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return CLOSE.astimezone(tz)
+
+    monkeypatch.setattr("application.weekly_contribution.datetime", Clock)
+    monkeypatch.setattr("data.research_store.ResearchStore", lambda **kw: store)
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    response = client.get(PREFIX + "/weekly-contribution", params={"week_of": DAY})
+    assert response.status_code == 200
+    data = response.json()
+    assert [batch["run_id"] for batch in data["batches"]] == ["active"]
+    pair = data["batches"][0]["paper_pair"]
+    assert pair["status"] == "marked" and data["summary"]["net_pairs"] == 1
+    assert 0 < pair["blind"]["return_pct"] < 1
+    assert {ref["revision"] for ref in report(store, CLOSE)["batches"][0]["paper_pair"]["fact_refs"]} == {1}
+    assert "fact_refs" not in pair
+
+    packet(store, "active", identity="second_version")
+    ambiguous = client.get(PREFIX + "/weekly-contribution", params={"week_of": DAY}).json()
+    assert ambiguous["batches"][0]["state"] == "multiple_versions"
+    assert "paper_pair" not in ambiguous["batches"][0]
+    assert ambiguous["summary"]["net_pairs"] == 0
+
+
 def test_pair_freezes_before_open_and_marks_using_original_session_only(store):
     capsule=publish(store,"r")
     packet(store,"r")
@@ -143,6 +192,10 @@ def test_pair_freezes_before_open_and_marks_using_original_session_only(store):
     future=deepcopy(facts)
     future[B]["observed_at"]="2026-10-13T17:00:00+08:00"
     assert evaluate_pair(target,future,CLOSE)["missing_symbols"]==[B]
+    for invalid in ({"symbol": C}, {"data_class": "reconstructed_history"}, {"data_class": "exploratory"}):
+        changed = {**facts, A: {**facts[A], **invalid}}
+        assert evaluate_pair(target, changed, CLOSE)["missing_symbols"] == [A]
+    assert evaluate_pair(target, facts, datetime.fromisoformat("2026-10-13T08:30:00Z"))["status"] == "marked"
     for symbol,fact in facts.items():
         ReliabilityStore(store).once("execution_fact","2026-10-13:"+symbol,fact)
     assert report(store)["batches"][0]["paper_pair"]["status"]=="missing_facts"

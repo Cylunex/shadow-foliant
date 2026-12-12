@@ -1947,8 +1947,10 @@ def portfolio_curve():
 @app.get("/api/portfolio/trade-records")
 def portfolio_trade_records(code: str = "", ttype: str = "", days: int = 30):
     """成交记录：按代码/方向/天数筛选"""
+    conn = None
     try:
         from core.database_pg import get_conn
+        from portfolio.realized_pnl import realized_profit
         conn = get_conn()
         cur = conn.cursor()
         where = []
@@ -1974,27 +1976,34 @@ def portfolio_trade_records(code: str = "", ttype: str = "", days: int = 30):
                    trade_time AT TIME ZONE
                      CASE WHEN extra->>'trade_time_basis'='asia_shanghai_v1'
                           THEN 'Asia/Shanghai' ELSE current_setting('TIMEZONE') END,
-                   commission, profit_loss
+                   commission, profit_loss, tax,
+                   CASE WHEN commission IS NULL OR tax IS NULL THEN extra END
             FROM trade_records
             WHERE {clause}
-            ORDER BY trade_time DESC
+            ORDER BY trade_time DESC, id DESC
             LIMIT 200
         """, params)
         rows = cur.fetchall()
         cur.close()
-        conn.close()
         out = [{
             "id": r[0], "stock_code": r[1], "stock_name": r[2], "trade_type": r[3],
-            "price": float(r[4]) if r[4] else None, "quantity": r[5],
-            "amount": float(r[6]) if r[6] else None, "pos_quantity": r[7],
-            "pos_cost_price": float(r[8]) if r[8] else None, "source": r[9],
+            "price": float(r[4]) if r[4] is not None else None, "quantity": r[5],
+            "amount": float(r[6]) if r[6] is not None else None, "pos_quantity": r[7],
+            "pos_cost_price": float(r[8]) if r[8] is not None else None, "source": r[9],
             "note": r[10], "trade_time": str(r[11])[:19] if r[11] else "",
-            "commission": float(r[12]) if r[12] else None,
-            "profit_loss": float(r[13]) if r[13] else None,
+            "commission": float(r[12]) if r[12] is not None else None,
+            "profit_loss": float(r[13]) if r[13] is not None else None,
+            "tax": float(r[14]) if r[14] is not None else None,
         } for r in rows]
+        for record, row in zip(out, rows):
+            if record["trade_type"] == "卖出" and record["profit_loss"] is None:
+                record["profit_loss"] = realized_profit({**record, "extra": row[15]})
         return _ok(out)
     except Exception as e:
         return _err(e)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _snapshot_cache(key, ttl, compute, *, keep):
@@ -2116,7 +2125,9 @@ def trades_behavior():
     纯算成交记录,无外部拉取。Redis 缓存 10min。"""
     try:
         from shadow_account import run_diagnose
-        return _ok(_cache_or("trade_behavior:v2", 600, run_diagnose,
+        from portfolio_db import portfolio_db
+        revision = portfolio_db.trade_revision()
+        return _ok(_cache_or(f"trade_behavior:v3:{revision}", 600, run_diagnose,
                              keep=lambda v: isinstance(v, dict) and not v.get("error")))
     except Exception as e:
         return _err(e)
@@ -2124,14 +2135,9 @@ def trades_behavior():
 
 @app.get("/api/trades/realized")
 def trades_realized(days: int = 0):
-    """已实现盈亏汇总(卖出笔):总盈亏/胜率/盈亏比/按股票。days=0 为累计。
-    顺手回填 PG trade_records.profit_loss(幂等),成交记录页盈亏列即点亮。"""
+    """只读汇总卖出盈亏；历史记录按相同公式即时计算。"""
     try:
-        from portfolio.realized_pnl import backfill, summary
-        try:
-            backfill()
-        except Exception:
-            pass
+        from portfolio.realized_pnl import summary
         return _ok(summary(days=days or None))
     except Exception as e:
         return _err(e)

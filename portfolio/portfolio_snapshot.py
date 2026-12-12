@@ -145,9 +145,12 @@ def _snapshot_trade_flow(cur, previous, snap_date):
     else:
         day = "(trade_time AT TIME ZONE 'Asia/Shanghai')::date" if is_postgres() else "substr(trade_time, 1, 10)"
         window, params = f'{day} > ? AND {day} <= ?', (previous[0], snap_date)
+    # 仅记流水的补录不改变持仓。推进录入水位，但不能再向市值差额扣一次资金。
+    applied = ("AND position_effect IS DISTINCT FROM 'record_only'"
+               if is_postgres() or 'position_effect' in _table_columns(cur, 'trade_records') else '')
     cur.execute(f"""SELECT COALESCE(SUM(CASE WHEN trade_type='买入' THEN amount ELSE -amount END), 0),
                            COUNT(*) - COUNT(CASE WHEN amount > 0 THEN 1 END)
-                    FROM trade_records WHERE trade_type IN ('买入', '卖出') AND {window}""", params)
+                    FROM trade_records WHERE trade_type IN ('买入', '卖出') {applied} AND {window}""", params)
     flow, invalid = cur.fetchone()
     if invalid or not math.isfinite(flow):
         raise ValueError('快照区间内存在无效成交金额')

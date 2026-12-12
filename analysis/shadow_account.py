@@ -9,13 +9,17 @@
   · 过度交易:月均交易笔数、换手、单票反复进出
 诊断项格式同 portfolio_rules(passed/severity/detail/suggestion),产出报告 + 文本。
 
-纯逻辑,数据只需 portfolio_db.get_trades();失败返回 {error} 不抛异常。
+从成交库按证券和时间顺序流式读取。失败返回 {error}。
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import deque
 from datetime import datetime
-from typing import Dict, List, Optional
+from heapq import nlargest, nsmallest
+from itertools import groupby
+from math import isfinite
+from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 import _bootstrap  # noqa: F401
 
@@ -33,26 +37,39 @@ def _days(d1: str, d2: str) -> Optional[int]:
         return None
 
 
-def _round_trips(trades: List[dict]) -> List[dict]:
+def _local_time(row):
+    value = row.get("trade_time")
+    try:
+        instant = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError:
+        return datetime.min
+    if instant.tzinfo is not None:
+        instant = instant.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    return instant
+
+
+def _round_trips(trades, *, ordered=False) -> List[dict]:
     """FIFO 配对买卖 → 回合交易。每个回合:{code,name,buy_date,sell_date,hold_days,qty,
     buy_price,sell_price,pnl,pnl_pct}。只统计能配上买入的卖出。"""
-    by_code: Dict[str, List[dict]] = defaultdict(list)
-    for t in trades:
-        code = str(t.get("code") or t.get("stock_code") or "").strip()
-        if code:
-            by_code[code].append(t)
+    def security(row):
+        return str(row.get("code") or row.get("stock_code") or "").strip()
+
+    if not ordered:
+        trades = sorted(trades, key=lambda t: (security(t), _local_time(t), int(t.get("id") or 0)))
     trips = []
-    for code, ts in by_code.items():
-        ts.sort(key=lambda x: _d(x.get("trade_time")))
+    for code, ts in groupby(trades, key=security):
+        if not code:
+            continue
         lots: deque = deque()  # 买入批次队列 [(date, qty_left, price, name)]
         for t in ts:
             ttype = str(t.get("trade_type") or "买入")
             qty = abs(int(float(t.get("quantity") or 0)))
             price = float(t.get("price") or 0)
             name = t.get("name") or t.get("stock_name") or code
-            d = _d(t.get("trade_time"))
-            if qty <= 0 or price <= 0:
+            instant = _local_time(t)
+            if instant == datetime.min or qty <= 0 or price <= 0 or not isfinite(price):
                 continue
+            d = instant.date().isoformat()
             if ttype in SELL:
                 remain = qty
                 while remain > 0 and lots:
@@ -83,9 +100,9 @@ def _rule(key, name, passed, value, detail, suggestion="", severity=None):
             "detail": detail, "suggestion": suggestion, "severity": severity}
 
 
-def diagnose(trades: List[dict]) -> dict:
+def diagnose(trades, *, ordered=False) -> dict:
     """行为诊断报告。"""
-    trips = _round_trips(trades)
+    trips = _round_trips(trades, ordered=ordered)
     closed = [t for t in trips if t["pnl_pct"] is not None and t["hold_days"] is not None]
     if len(closed) < 3:
         return {"error": f"已完成回合交易过少({len(closed)}笔),需更多成交记录才能诊断", "n_trips": len(closed)}
@@ -158,18 +175,17 @@ def diagnose(trades: List[dict]) -> dict:
                    + (f",{len(alerts)} 项警报" if alerts else "")
                    + (f",{len(warns)} 项需改进" if warns else ""),
         # 最差/最佳回合(供参考)
-        "worst": sorted(closed, key=lambda t: t["pnl"])[:3],
-        "best": sorted(closed, key=lambda t: t["pnl"], reverse=True)[:3],
+        "worst": nsmallest(3, closed, key=lambda t: t["pnl"]),
+        "best": nlargest(3, closed, key=lambda t: t["pnl"]),
     }
 
 
 def run_diagnose() -> dict:
     try:
         from portfolio_db import portfolio_db
-        trades = portfolio_db.get_trades(limit=10000) or []
+        return diagnose(portfolio_db.iter_trade_history(), ordered=True)
     except Exception as e:
-        return {"error": f"读成交记录失败: {e}"}
-    return diagnose(trades)
+        return {"error": f"读取成交记录失败: {type(e).__name__}"}
 
 
 def format_text(rep: dict) -> str:

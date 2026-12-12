@@ -1,5 +1,5 @@
 """Shared daily quote validity and reference-price display semantics."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import math
 from zoneinfo import ZoneInfo
@@ -13,6 +13,12 @@ def shanghai_instant(value):
         return parsed.replace(tzinfo=SHANGHAI) if parsed.tzinfo is None else parsed.astimezone(SHANGHAI)
     except (TypeError, ValueError):
         return None
+
+
+def last_closed_day(now: datetime):
+    """Calendar cutoff for daily labels. The trading calendar still determines sessions."""
+    local = now.replace(tzinfo=SHANGHAI) if now.tzinfo is None else now.astimezone(SHANGHAI)
+    return local.date() - timedelta(days=local.hour < 15)
 
 
 def current_day_price(quote, now):

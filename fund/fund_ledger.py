@@ -1,8 +1,8 @@
 """Append-only fund ledger. Decimal facts, replayed FIFO lots, atomic idempotent imports."""
 
 from __future__ import annotations
+from collections import defaultdict, deque
 from contextlib import contextmanager
-from datetime import date
 from decimal import Decimal
 import json
 from fund.fund_contracts import code6, day, decimal, fingerprint, now
@@ -224,8 +224,10 @@ def _load(cur, codes):
     return openings, events
 
 
-def replay(openings, events):
-    positions, lots, history, cash = {}, {}, [], {}
+def replay(openings, events, *, as_of=None):
+    positions, lots, history = {}, defaultdict(deque), []
+    today = now()[:10]
+    settlement_cutoff = as_of or today
     byid = {e["event_id"]: e for e in events}
     reversed_ids = set()
     for event in events:
@@ -248,23 +250,18 @@ def replay(openings, events):
     for code, opening in openings.items():
         if D(opening["shares"]) < 0 or D(opening["cost_nav"]) < 0:
             raise ValueError("期初份额和成本不能为负")
-        if opening.get("as_of") and opening["as_of"] > now()[:10]:
+        if opening.get("as_of") and opening["as_of"] > today:
             raise ValueError("期初日期不能在未来")
         key = (opening["account"], opening["channel"], code)
         sh, cost = D(opening["shares"]), D(opening["cost_nav"])
         positions[key] = {"shares": sh, "cost": sh * cost, "name": opening.get("name")}
-        lots[key] = (
-            [
-                {
-                    "date": opening.get("acquired_date"),
-                    "shares": sh,
-                    "cost": sh * cost,
-                    "opening": True,
-                }
-            ]
-            if sh
-            else []
-        )
+        if sh:
+            lots[key].append({
+                "date": opening.get("acquired_date"),
+                "shares": sh,
+                "cost": sh * cost,
+                "opening": True,
+            })
     # Same-date caller sequence is frozen on insertion, never sorted by random hashes.
     ordered = sorted(
         events,
@@ -283,7 +280,7 @@ def replay(openings, events):
         )
         if e.get("name"):
             pos["name"] = e["name"]
-        bucket = lots.setdefault(key, [])
+        bucket = lots[key]
         sh, amt, fee = D(e["shares"]), D(e["amount"]), D(e["fee"])
         paid = received = delta = D(0)
         if kind in BUY:
@@ -303,14 +300,17 @@ def replay(openings, events):
             if sh > pos["shares"]:
                 raise ValueError("赎回份额超过该账户渠道可用份额")
             left, removed = sh, D(0)
-            for lot in bucket:
+            # Each exhausted FIFO lot can leave the queue permanently.
+            while left and bucket:
+                lot = bucket[0]
                 take = min(left, lot["shares"])
-                if take:
-                    cost = lot["cost"] * take / lot["shares"]
-                    removed += cost
-                    lot["cost"] -= cost
-                    lot["shares"] -= take
-                    left -= take
+                cost = lot["cost"] * take / lot["shares"]
+                removed += cost
+                lot["cost"] -= cost
+                lot["shares"] -= take
+                left -= take
+                if not lot["shares"]:
+                    bucket.popleft()
             pos["shares"] -= sh
             pos["cost"] -= removed
             received = amt
@@ -348,10 +348,9 @@ def replay(openings, events):
                 "pos_cost_nav": float(pos["cost"] / pos["shares"])
                 if pos["shares"]
                 else 0.0,
-                "settled": e["settlement_date"] <= now()[:10],
+                "settled": e["settlement_date"] <= settlement_cutoff,
             }
         )
-        cash[key] = cash.get(key, D(0)) - paid + received
     rows = []
     for (account, channel, code), p in positions.items():
         rows.append(
@@ -384,9 +383,9 @@ def _preview(cur, rows, expected=None):
     incoming = [normalize(r, i) for i, r in enumerate(rows)]
     codes = [r["code"] for r in incoming]
     openings, previous = _load(cur, codes)
-    version = fingerprint({"openings": openings, "events": previous})
+    version = fingerprint({"openings": openings, "events": previous, "incoming": incoming})
     if expected and expected != version:
-        raise ValueError("账本已变化，请重新预览")
+        raise ValueError("账本或成交内容已变化，请重新预览")
     existing = {e["event_id"]: e for e in previous}
     added, skipped = [], 0
     next_sequence = max((e.get("sequence", 0) for e in previous), default=0)
@@ -407,6 +406,7 @@ def _preview(cur, rows, expected=None):
         added.append(event)
         existing[event["event_id"]] = event
     result = replay(openings, previous + added)
+    updates = _occurrence_updates(cur, added, existing, result["transactions"])
     return {
         "version": version,
         "imported": len(added),
@@ -415,12 +415,13 @@ def _preview(cur, rows, expected=None):
         **result,
         "events": added,
         "openings": openings,
-    }
+    }, updates
 
 
 def preview(rows):
     with transaction() as cur:
-        return _preview(cur, rows)
+        result, _ = _preview(cur, rows)
+        return result
 
 
 def commit(rows, expected=None):
@@ -430,7 +431,7 @@ def commit(rows, expected=None):
 
 def commit_in_transaction(cur, rows, expected=None):
     """Apply fund events under the caller’s fund-ledger write transaction."""
-    result = _preview(cur, rows, expected)
+    result, updates = _preview(cur, rows, expected)
     for code, opening in result["openings"].items():
         cur.execute(
             "INSERT INTO fund_ledger_openings(code,payload) VALUES (?,?) ON CONFLICT(code) DO NOTHING",
@@ -447,28 +448,48 @@ def commit_in_transaction(cur, rows, expected=None):
                 json.dumps(event, ensure_ascii=False),
             ),
         )
-    affected = {
-        e.get("occurrence_id")
-        for e in result["transactions"]
-        if e.get("occurrence_id")
-    }
-    affected.update(
-        e.get("occurrence_id") for e in result["events"] if e.get("occurrence_id")
-    )
-    cur.execute(
-        "SELECT item_key,payload FROM fund_workspace WHERE kind='occurrence'"
-    )
-    for key, payload in cur.fetchall():
-        item = json.loads(payload)
-        prior_ids = set(item.get("event_ids", []))
-        if key not in affected and not prior_ids.intersection(
-            result["reversed_ids"]
-        ):
-            continue
-        matches = [
-            e for e in result["transactions"] if e.get("occurrence_id") == key
-        ]
-        for event in matches:
+    for key, item in updates.items():
+        _save(cur, "occurrence", key, item)
+    project(cur, result["positions"], result["openings"])
+    return {k: v for k, v in result.items() if k not in ("openings", "events")}
+
+
+def _occurrence_updates(cur, added, by_id, transactions):
+    """Validate at preview and again under the write lock. Reversals follow their original receipt."""
+    affected = defaultdict(list)
+    for event in added:
+        key = event.get("occurrence_id")
+        if event["txn_type"] == "冲正":
+            original = by_id[event["reverses"]].get("occurrence_id")
+            if key and key != original:
+                raise ValueError("冲正事项与原成交不匹配")
+            key = original
+        if key:
+            if not isinstance(key, str):
+                raise ValueError("定投事项编号无效")
+            affected[key].append(event)
+    if not affected:
+        return {}
+
+    keys = sorted(affected)
+    items = {}
+    for start in range(0, len(keys), 500):
+        group = keys[start:start + 500]
+        marks = ",".join("?" for _ in group)
+        cur.execute(f"SELECT item_key,payload FROM fund_workspace WHERE kind='occurrence' AND item_key IN ({marks})",
+                    group)
+        items.update((key, json.loads(payload)) for key, payload in cur.fetchall())
+    if len(items) != len(keys):
+        raise ValueError("定投事项不存在")
+    confirmed_events = defaultdict(list)
+    for event in transactions:
+        key = event.get("occurrence_id")
+        if key in affected:
+            confirmed_events[key].append(event)
+    for key, item in items.items():
+        for event in affected[key]:
+            if event["txn_type"] == "冲正":
+                continue
             if event["confirmation_date"] < item["execution_date"]:
                 raise ValueError("成交确认早于计划执行日")
             if (
@@ -480,6 +501,7 @@ def commit_in_transaction(cur, rows, expected=None):
                 raise ValueError("成交与计划账户/基金/类型不匹配")
             if item["status"] in ("cancelled", "failed"):
                 raise ValueError("已撤销/失败事项不能确认成交")
+        matches = confirmed_events[key]
         confirmed = sum(D(str(e["amount"])) for e in matches)
         if confirmed > D(str(item["amount"])) + D(".01"):
             raise ValueError("累计成交金额超过计划金额")
@@ -492,30 +514,30 @@ def commit_in_transaction(cur, rows, expected=None):
             confirmed_amount=str(confirmed),
             event_ids=[e["event_id"] for e in matches],
         )
-        _save(cur, "occurrence", key, item)
-    # A bogus occurrence reference must roll back both events and holdings.
-    for event in result["events"]:
-        if event.get("occurrence_id"):
-            cur.execute(
-                "SELECT 1 FROM fund_workspace WHERE kind='occurrence' AND item_key=?",
-                (event["occurrence_id"],),
-            )
-            if not cur.fetchone():
-                raise ValueError("定投事项不存在")
-    project(cur, result["positions"], result["openings"])
-    return {k: v for k, v in result.items() if k not in ("openings", "events")}
+    return items
 
-def project(cur, positions, codes):
-    for code in codes:
-        items = [p for p in positions if p["code"] == code]
+
+def projected_holdings(positions):
+    """Roll up all accounts and channels with the same precision for storage and historical reads."""
+    by_code = defaultdict(list)
+    for position in positions:
+        by_code[position["code"]].append(position)
+    for code, items in by_code.items():
         sh = sum(D(p["shares_decimal"]) for p in items)
         cost = sum(D(p["cost_decimal"]) for p in items)
         name = next((p["name"] for p in items if p["name"]), None)
+        yield {"code": code, "name": name, "shares": float(sh), "cost_nav": float(cost / sh) if sh else 0}
+
+
+def project(cur, positions, codes):
+    for row in projected_holdings(positions):
+        if row["code"] not in codes:
+            continue
         cur.execute(
             """INSERT INTO fund_holdings(code,name,shares,cost_nav) VALUES (?,?,?,?)
           ON CONFLICT(code) DO UPDATE SET shares=excluded.shares,cost_nav=excluded.cost_nav,
           name=COALESCE(excluded.name,fund_holdings.name)""",
-            (code, name, float(sh), float(cost / sh) if sh else 0),
+            (row["code"], row["name"], row["shares"], row["cost_nav"]),
         )
 
 
@@ -535,7 +557,7 @@ def read(codes=None, *, as_of=None):
                    for row in openings.values()):
                 return None
             events = [event for event in events if event["confirmation_date"] <= as_of]
-        return replay(openings, events)
+        return replay(openings, events, as_of=as_of)
 
 
 def _save(cur, kind, key, payload):
@@ -609,29 +631,35 @@ def list_saved(kind):
         return [json.loads(r[0]) for r in cur.fetchall()]
 
 
+def _migration_inputs(cur, openings):
+    target = {}
+    for item in openings:
+        code = code6(item["code"])
+        if code in target:
+            raise ValueError("同一基金只能提供一条期初余额")
+        target[code] = {
+            **item,
+            "code": code,
+            "account": item.get("account", "default"),
+            "channel": item.get("channel", "default"),
+            "as_of": day(item["as_of"]),
+            "shares": str(decimal(item["shares"], "0.0001")),
+            "cost_nav": str(decimal(item["cost_nav"], "0.000001")),
+            "history_status": "user_verified_opening",
+        }
+    current, events = _load(cur, target)
+    version = fingerprint({"openings": current, "events": events, "target": target})
+    return current, events, target, version
+
+
 def migration_preview(openings):
     with transaction() as cur:
-        codes = [code6(x["code"]) for x in openings]
-        current, events = _load(cur, codes)
-        target = {
-            code6(x["code"]): {
-                **x,
-                "code": code6(x["code"]),
-                "account": x.get("account", "default"),
-                "channel": x.get("channel", "default"),
-                "as_of": day(x["as_of"]),
-                "shares": str(decimal(x["shares"], "0.0001")),
-                "cost_nav": str(decimal(x["cost_nav"], "0.000001")),
-                "history_status": "user_verified_opening",
-            }
-            for x in openings
-        }
-        result = replay(target, events)
+        current, events, target, version = _migration_inputs(cur, openings)
         return {
             "before": current,
             "after": target,
-            "result": result,
-            "version": fingerprint({"openings": current, "events": events}),
+            "result": replay(target, events),
+            "version": version,
             "warnings": ["历史 dca_auto 记录需逐笔核验，未自动删除或认定为真实成交"],
         }
 
@@ -639,23 +667,9 @@ def migration_preview(openings):
 def migrate(openings, expected):
     # Recheck and write under the same lock; legacy events are retained separately.
     with transaction(True) as cur:
-        codes = [code6(x["code"]) for x in openings]
-        current, events = _load(cur, codes)
-        if fingerprint({"openings": current, "events": events}) != expected:
-            raise ValueError("账本已变化，请重新预览")
-        target = {
-            code6(x["code"]): {
-                **x,
-                "code": code6(x["code"]),
-                "account": x.get("account", "default"),
-                "channel": x.get("channel", "default"),
-                "as_of": day(x["as_of"]),
-                "shares": str(decimal(x["shares"], "0.0001")),
-                "cost_nav": str(decimal(x["cost_nav"], "0.000001")),
-                "history_status": "user_verified_opening",
-            }
-            for x in openings
-        }
+        current, events, target, version = _migration_inputs(cur, openings)
+        if version != expected:
+            raise ValueError("账本或期初余额已变化，请重新预览")
         result = replay(target, events)
         for code, item in target.items():
             cur.execute(

@@ -18,6 +18,12 @@ def _page(title, content):
                                  "X-Content-Type-Options": "nosniff"})
 
 
+def _history_query(from_date, to_date, offset):
+    values = {"from_date": from_date, "to_date": to_date, "offset": offset}
+    query = urlencode({key: value for key, value in values.items() if value})
+    return "?" + escape(query) if query else ""
+
+
 def register_notification_history(app):
     @app.get("/notifications", response_class=HTMLResponse)
     def history(from_date: str | None = None, to_date: str | None = None,
@@ -25,14 +31,15 @@ def register_notification_history(app):
         from application.message_archive import MessageArchiveService, SHANGHAI
         service = MessageArchiveService()
         try:
-            rows = service.list_messages(from_date=from_date, to_date=to_date, offset=offset,
-                                         limit=50, include_title=True)
+            rows, has_more = service.list_page(from_date=from_date, to_date=to_date, offset=offset,
+                                               limit=50, include_title=True)
         except ValueError:
             return HTMLResponse("日期格式应为 YYYY-MM-DD", status_code=400)
         content = '<h1>通知记录</h1><p><a href="./">返回 Foliant</a></p>'
         content += ('<form>开始日期 <input type="date" name="from_date" value="' + escape(from_date or "")
                     + '"> 结束日期 <input type="date" name="to_date" value="' + escape(to_date or "")
                     + '"><button>查询</button></form>')
+        current = _history_query(from_date, to_date, offset)
         for row in rows:
             display_time = str(row["generated_at"])
             try:
@@ -41,17 +48,19 @@ def register_notification_history(app):
                 display_time = local.strftime("%Y-%m-%d %H:%M:%S")
             except ValueError:
                 pass
-            content += (f'<article><a href="notifications/{row["message_id"]}">'
+            content += (f'<article><a href="notifications/{row["message_id"]}{current}">'
                         f'{escape(row["title"])}</a><br>{escape(display_time)}'
                         f' · {escape(row["status"])}</article>')
-        if len(rows) == 50:
-            params = {"offset": offset + len(rows)}
-            params.update({k: v for k, v in {"from_date": from_date, "to_date": to_date}.items() if v})
-            content += '<a href="?' + escape(urlencode(params)) + '">下一页</a>'
+        if offset:
+            previous = _history_query(from_date, to_date, max(0, offset - 50))
+            content += f'<a href="notifications{previous}">上一页</a> '
+        if has_more:
+            content += '<a href="' + _history_query(from_date, to_date, offset + len(rows)) + '">下一页</a>'
         return _page("通知记录", content + ("" if rows else "<p>当前日期范围没有通知。</p>"))
 
     @app.get("/notifications/{message_id}", response_class=HTMLResponse)
-    def detail(message_id: str):
+    def detail(message_id: str, from_date: str | None = None, to_date: str | None = None,
+               offset: int = Query(0, ge=0)):
         from application.message_archive import MessageArchiveService
         try:
             row = MessageArchiveService().detail(message_id)
@@ -59,7 +68,8 @@ def register_notification_history(app):
             row = None
         if row is None:
             return HTMLResponse("未找到通知", status_code=404)
-        content = (f'<h1>{escape(row["title"])}</h1><p><a href="../notifications">返回通知记录</a></p>'
+        current = _history_query(from_date, to_date, offset)
+        content = (f'<h1>{escape(row["title"])}</h1><p><a href="../notifications{current}">返回通知记录</a></p>'
                    '<h2>完整报告</h2><pre>' + escape(row["original_body"]) + '</pre>')
         for delivery in row["deliveries"]:
             channel = delivery["channel"]

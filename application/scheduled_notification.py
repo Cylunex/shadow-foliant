@@ -188,18 +188,6 @@ class ScheduledNotificationService:
         conn = self.store.connect()
         try:
             cur = conn.cursor()
-            cur.execute("""SELECT delivery_status,delivered_at,message_archive_status,
-                                  message_archive_id
-                           FROM scheduled_notification_deliveries
-                           WHERE notification_slot=?""", (slot,))
-            existing = cur.fetchone()
-            if existing:
-                return {"recorded": False, "notification_slot": slot,
-                        "delivery_status": existing[0],
-                        "prior_sent": existing[0] == "delivered",
-                        "delivered_at": existing[1],
-                        "message_archive_status": existing[2],
-                        "message_archive_id": existing[3]}
             cur.execute("""INSERT INTO scheduled_notification_silent_slots
                            (notification_slot,actor_id,recorded_at,reason)
                            SELECT ?,?,?,? WHERE NOT EXISTS (
@@ -209,6 +197,24 @@ class ScheduledNotificationService:
                         (slot, actor_id, now.isoformat(timespec="seconds"),
                          "no_meaningful_report_content", slot))
             recorded = int(cur.rowcount or 0) == 1
+            if not recorded:
+                # A real delivery supersedes a previous silent observation. If the
+                # response was lost, replay the same writer's durable silent receipt.
+                cur.execute("""SELECT delivery_status,delivered_at,message_archive_status,
+                                      message_archive_id
+                               FROM scheduled_notification_deliveries
+                               WHERE notification_slot=?""", (slot,))
+                existing = cur.fetchone()
+                if existing:
+                    return {"recorded": False, "notification_slot": slot,
+                            "delivery_status": existing[0],
+                            "prior_sent": existing[0] == "delivered",
+                            "delivered_at": existing[1],
+                            "message_archive_status": existing[2],
+                            "message_archive_id": existing[3]}
+                cur.execute("""SELECT 1 FROM scheduled_notification_silent_slots
+                               WHERE notification_slot=? AND actor_id=?""", (slot, actor_id))
+                recorded = cur.fetchone() is not None
             conn.commit()
             return {"recorded": recorded, "notification_slot": slot,
                     "delivery_status": "silent" if recorded else "unobserved"}
@@ -318,7 +324,8 @@ class ScheduledNotificationService:
             raise PermissionError("actor_required")
         days = max(1, min(int(days), 14))
         current = self._now()
-        cutoff = (current.date() - timedelta(days=days - 1)).isoformat()
+        bounds = ((current.date() - timedelta(days=days - 1)).isoformat(),
+                  current.isoformat(timespec="minutes"))
         conn = self.store.connect()
         try:
             cur = conn.cursor()
@@ -331,8 +338,8 @@ class ScheduledNotificationService:
                                   pick_origin_fingerprint,pick_selection_run_id,
                                   pick_research_id,pick_sources,pick_included
                            FROM scheduled_notification_deliveries
-                           WHERE notification_slot>=?
-                           ORDER BY notification_slot DESC LIMIT 56""", (cutoff,))
+                           WHERE notification_slot BETWEEN ? AND ?
+                           ORDER BY notification_slot DESC LIMIT 56""", bounds)
             rows = cur.fetchall()
             fields = ("notification_slot", "claimed_at", "attempted_at",
                       "delivered_at", "payload_hash", "original_lines",
@@ -346,8 +353,8 @@ class ScheduledNotificationService:
             by_slot = {row[0]: dict(zip(fields, row)) for row in rows}
             cur.execute("""SELECT notification_slot,recorded_at,reason
                            FROM scheduled_notification_silent_slots
-                           WHERE notification_slot>=?
-                           ORDER BY notification_slot DESC LIMIT 56""", (cutoff,))
+                           WHERE notification_slot BETWEEN ? AND ?
+                           ORDER BY notification_slot DESC LIMIT 56""", bounds)
             for silent_slot, recorded_at, reason in cur.fetchall():
                 if silent_slot not in by_slot:
                     by_slot[silent_slot] = {

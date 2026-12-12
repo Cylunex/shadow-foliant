@@ -25,7 +25,7 @@ if not any(os.path.basename(p) == 'shadow-foliant' for p in sys.path):
 import _bootstrap  # noqa: E402
 
 from db_compat import connect, is_postgres
-from fund_dca import moving_cost
+from fund_dca import moving_cost as moving_cost
 
 _DB_FILE = 'fund.db'
 import threading
@@ -181,15 +181,18 @@ def add_transaction(code: str, txn_type: str, nav: float, amount=None, shares=No
     from fund import fund_ledger as ledger
     row = dict(code=code,txn_type=txn_type,nav=nav,amount=amount,shares=shares,fee=fee,
                trade_date=trade_date,name=name,source=source,note=note,**details)
+    event = ledger.normalize(row)
     if not update_position:
-        event=ledger.normalize(row)
         ledger.save('simulation',event['event_id'],event)
         return {**event,'status':'simulated','pos_shares':None}
-    result=ledger.commit([row])
-    code=str(code).zfill(6)
-    position=next((p for p in result['positions'] if p['code']==code and p['account']==details.get('account','default') and p['channel']==details.get('channel','default')), {})
-    return {**row,**position,'pos_shares':position.get('shares'),'pos_cost_nav':position.get('cost_nav'),
-            'event_id':ledger.normalize(row)['event_id'],'skipped':result['skipped']}
+    result = ledger.commit([event])
+    position = next((p for p in result['positions']
+                     if all(p[k] == event[k] for k in ('code', 'account', 'channel'))), {})
+    # Receipt values belong to this trade. The resulting balance has its own fields.
+    return {**position, **event, 'name': event.get('name') or position.get('name'),
+            **{k: float(event[k]) for k in ('shares', 'amount', 'nav', 'fee')},
+            'pos_shares': position.get('shares'), 'pos_cost_nav': position.get('cost_nav'),
+            'skipped': result['skipped']}
 
 
 def get_transactions(code: str = None, *, recent: int = 0) -> List[Dict]:

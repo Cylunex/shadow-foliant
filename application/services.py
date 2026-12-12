@@ -52,7 +52,8 @@ def normalize_symbol(value: Any) -> str:
 
 # Keep the existing helper import path for callers.
 from selection.reference_display import (
-    openapi_trial_reference as _openapi_trial_reference, latest_openapi_shadow, wencai_reference,
+    openapi_trial_reference as _openapi_trial_reference,  # noqa: F401 - compatibility export
+    latest_openapi_shadow, wencai_reference,
 )
 
 
@@ -827,59 +828,70 @@ class TradeEntryService:
                 update_position: bool = True, actor_id: str = "preview",
                 persist: bool = True,
                 source: str = "web:trade-entry") -> dict[str, Any]:
-        from portfolio.trade_import_service import (
-            prepare_trades,
-            preview_position_effects,
-            trade_execution_key,
-        )
+        preview, _ = self._plan(rows, table, update_position, actor_id, persist, source)
+        return preview
 
-        prepared = prepare_trades(
-            rows=rows, table=table, portfolio_db=self._db(), allow_name_refresh=False
-        )
-        normalized = []
-        for item in prepared.get("rows") or []:
-            row = dict(item)
+    @staticmethod
+    def _prepare(db, rows, table, source):
+        from portfolio.trade_import_service import prepare_trades, trade_execution_key
+
+        prepared = prepare_trades(rows=rows, table=table, portfolio_db=db, allow_name_refresh=False)
+        for row in prepared["rows"]:
             row["source"] = source
             row["external_fingerprint"] = trade_execution_key(row)
-            normalized.append(row)
-        effects = preview_position_effects(
-            normalized, self._db(), update_position=bool(update_position)
-        )
-        errors = list(prepared.get("errors") or []) + list(effects.get("errors") or [])
+        return prepared
+
+    def _plan(self, rows, table, update_position, actor_id, persist, source):
+        from portfolio.trade_import_service import plan_trade_import
+
+        db = self._db()
+        prepared = self._prepare(db, rows, table, source)
+        normalized = prepared["rows"]
+        plan = plan_trade_import(prepared, db, update_position=update_position)
+        errors = plan["errors"]
+        watermark = plan.get("position_watermark", "")
         digest_payload = {
             "rows": normalized,
             "update_position": bool(update_position),
-            "position_watermark": effects["position_watermark"],
+            "position_watermark": watermark,
         }
-        preview_hash = payload_hash(digest_payload)
-        batch_id = "tb_" + payload_hash({
-            "actor_id": str(actor_id), "preview_hash": preview_hash,
-        })[:24]
+        if plan["skipped_existing"]:
+            digest_payload["new_fills"] = [r["external_fingerprint"] for r in plan["preview"]]
+        # An explicit retry after rejection gets a distinct batch. Old confirmations
+        # cannot reopen the rejected batch or apply to the new preview.
+        while True:
+            preview_hash = payload_hash(digest_payload)
+            batch_id = "tb_" + payload_hash({
+                "actor_id": str(actor_id), "preview_hash": preview_hash,
+            })[:24]
+            if errors or not hasattr(db, "trade_batch_closed") or not db.trade_batch_closed(batch_id, actor_id):
+                break
+            digest_payload["retry_of"] = batch_id
         response = {
             "status": "ready" if not errors else "needs_input",
             "batch_id": batch_id,
             "preview_hash": preview_hash,
-            "position_watermark": effects["position_watermark"],
-            "received": prepared.get("received", 0),
-            "prepared": len(normalized),
+            "position_watermark": watermark,
+            "received": prepared["received"],
+            "prepared": plan["prepared"],
+            "skipped_existing": plan["skipped_existing"],
             "rows": clean_json(normalized),
-            "effects": clean_json(effects.get("effects") or []),
+            "effects": clean_json(plan.get("effects") or []),
             "update_position": bool(update_position),
-            "warnings": clean_json(prepared.get("warnings") or []),
+            "warnings": clean_json(prepared["warnings"]),
             "errors": clean_json(errors),
             "unresolved": clean_json(prepared.get("unresolved") or []),
         }
-        db = self._db()
-        if persist and not errors and hasattr(db, "stage_trade_import_batch"):
+        if persist and not errors and plan["prepared"] and hasattr(db, "stage_trade_import_batch"):
             db.stage_trade_import_batch(
                 batch_id=batch_id,
                 actor_id=str(actor_id),
                 preview_hash=preview_hash,
-                position_watermark=effects["position_watermark"],
+                position_watermark=watermark,
                 update_position=bool(update_position),
                 rows=normalized,
             )
-        return response
+        return response, plan
 
     def confirm(self, *, actor_id: str, idempotency_key: str, preview_hash: str,
                 rows: list[dict[str, Any]] | None = None, table: str = "",
@@ -889,27 +901,21 @@ class TradeEntryService:
         if not confirmed:
             raise ApplicationError("confirmation_required", "explicit confirmation is required")
         key = self._idempotency_key(idempotency_key)
-        preview = self.preview(
-            rows=rows, table=table, update_position=update_position,
-            actor_id=actor_id, persist=False, source=source,
-        )
-        if preview.get("errors"):
-            raise ApplicationError("invalid_trade", "trade validation failed")
-        if not preview_hash or preview_hash != preview.get("preview_hash"):
-            raise ApplicationError("preview_mismatch", "trade preview no longer matches")
+        # Hash the submitted request, not the holdings it will change. A retry after
+        # a completed sale must not need another position check to read its receipt.
         request_payload = {
-            "batch_id": preview["batch_id"],
-            "preview_hash": preview_hash,
-            "position_watermark": preview["position_watermark"],
-            "rows": preview["rows"],
+            "preview_hash": preview_hash, "rows": rows, "table": table,
+            "source": source, "created_by": str(created_by_id or actor_id),
             "update_position": bool(update_position),
         }
         try:
-            claimed, existing = self.repository.claim_write(
-                actor_id, self.action, key, request_payload
-            )
+            claimed, existing = self.repository.claim_write(actor_id, self.action, key, request_payload)
         except IdempotencyConflict as exc:
-            raise ApplicationError("idempotency_conflict", str(exc), status_code=409) from exc
+            # Older receipts were keyed by the normalized rows and original batch watermark.
+            existing = self._legacy_receipt(actor_id, key, preview_hash, rows, table, update_position, source)
+            if existing is None:
+                raise ApplicationError("idempotency_conflict", str(exc), status_code=409) from exc
+            claimed = False
         if not claimed:
             if existing is None or existing.get("status") == "processing":
                 raise ApplicationError(
@@ -918,23 +924,20 @@ class TradeEntryService:
                 )
             return existing
 
-        from portfolio.trade_import_service import import_trade_records
+        from portfolio.trade_import_service import apply_trade_import
 
         try:
-            confirmed_rows = []
-            for item in preview["rows"]:
-                row = dict(item)
-                row["import_batch_id"] = preview["batch_id"]
-                row["created_by_shadow_user_id"] = str(created_by_id or actor_id)
-                confirmed_rows.append(row)
-            result = import_trade_records(
-                rows=confirmed_rows,
-                update_position=bool(update_position),
-                dry_run=False,
-                skip_existing=True,
-                portfolio_db=self._db(),
-                allow_name_refresh=False,
+            preview, plan = self._plan(rows, table, update_position, actor_id, False, source)
+            if preview["errors"]:
+                raise ApplicationError("invalid_trade", "trade validation failed")
+            if not preview_hash or preview_hash != preview["preview_hash"]:
+                raise ApplicationError("preview_mismatch", "trade preview no longer matches")
+            result = apply_trade_import(
+                plan, self._db(), update_position=update_position,
+                batch_id=preview["batch_id"], actor_id=str(created_by_id or actor_id),
             )
+            if "trade_review_state_invalid" in result["errors"]:
+                raise ApplicationError("trade_review_state_invalid", "trade review is not pending", status_code=409)
         except Exception:
             self.repository.release_write_claim(
                 actor_id, self.action, key, request_payload
@@ -959,6 +962,24 @@ class TradeEntryService:
             )
         self.repository.save_write_result(actor_id, self.action, key, request_payload, response)
         return response
+
+    def _legacy_receipt(self, actor_id, key, preview_hash, rows, table, update_position, source):
+        db = self._db()
+        if not hasattr(db, "get_trade_import_batch"):
+            return None
+        batch_id = "tb_" + payload_hash({"actor_id": str(actor_id), "preview_hash": preview_hash})[:24]
+        batch = db.get_trade_import_batch(batch_id, actor_id)
+        if not batch:
+            return None
+        prepared = self._prepare(db, rows, table, source)
+        if prepared["errors"]:
+            return None
+        legacy = {"batch_id": batch_id, "preview_hash": preview_hash, "rows": clean_json(prepared["rows"]),
+                  "position_watermark": batch["position_watermark"], "update_position": bool(update_position)}
+        try:
+            return self.repository.get_write_result(actor_id, self.action, key, legacy)
+        except IdempotencyConflict:
+            return None
 
     def compatibility_import(self, *, rows: list[dict[str, Any]] | None = None,
                              table: str = "", update_position: bool = True,
@@ -1181,15 +1202,11 @@ class TradeEntryService:
     def list_reviews(self, *, actor_id: str, limit: int = 100,
                      trace_id: str = "") -> dict[str, Any]:
         batches = self._db().list_trade_import_batches(actor_id, status="staged", limit=limit)
-        detailed = [
-            self._db().get_trade_import_batch(str(item.get("batch_id") or ""), actor_id)
-            for item in batches
-        ]
         return {
             "protocol": "shadow.review.v1",
             "items": [
                 self._review_envelope(item, trace_id=trace_id)
-                for item in detailed if item is not None
+                for item in batches
             ],
         }
 
@@ -1263,19 +1280,6 @@ class PortfolioAccessService:
         from portfolio_db import portfolio_db
 
         return portfolio_db
-
-    @staticmethod
-    def _local_date(value: Any, timezone: ZoneInfo) -> date | None:
-        if isinstance(value, str):
-            try:
-                value = datetime.fromisoformat(value)
-            except ValueError:
-                return None
-        if not isinstance(value, datetime):
-            return None
-        if value.tzinfo is not None:
-            value = value.astimezone(timezone)
-        return value.date()
 
     def summary(self, *, all_holdings: bool = False) -> dict[str, Any]:
         from data.listed_security_names import display_names, with_display_name
@@ -1433,11 +1437,19 @@ class PortfolioAccessService:
         except ValueError as exc:
             raise ApplicationError("invalid_date", "date must use YYYY-MM-DD") from exc
         bounded_limit = max(1, min(500, int(limit)))
-        rows = self._db().get_trades(code or None, 10000 if target else bounded_limit) or []
         field = "created_at" if import_date else "trade_time" if trade_date else ""
+        filters = {}
         if target is not None:
-            rows = [row for row in rows if self._local_date(row.get(field), timezone) == target]
-        rows = rows[:bounded_limit]
+            try:
+                day_after = target + timedelta(days=1)
+            except OverflowError as exc:
+                raise ApplicationError("invalid_date", "date is out of range") from exc
+            filters = {
+                "from_time": datetime.combine(target, datetime.min.time(), tzinfo=timezone),
+                "until_time": datetime.combine(day_after, datetime.min.time(), tzinfo=timezone),
+                "filter_created_at": bool(import_date),
+            }
+        rows = self._db().get_trades(code or None, bounded_limit, **filters) or []
         cleaned = clean_json(rows)
         data = {
             "portfolio_ref": "primary",

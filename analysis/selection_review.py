@@ -1,12 +1,13 @@
 """Read selection labels and their frozen memberships for CLI and Web."""
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 from statistics import mean
 
 from analysis.decision_evaluation import METRIC_VERSION, TZ
 from analysis.selection_performance import summarize_selection_performance
 from analysis.shortlist_attribution import TOP5, TOP15, attribute_shortlist
+from application.market_prices import last_closed_day, shanghai_instant
 
 
 def cached_benchmark_bars():
@@ -26,7 +27,7 @@ def cached_benchmark_bars():
     return snapshots
 
 
-def _published_runs(cur, start, end):
+def _published_runs(cur, start, end, visible_at):
     """Compare actual publication instants, including legacy Shanghai wall times."""
     cur.execute("""SELECT s.selection_date,s.run_id,COALESCE(s.published_at,s.created_at)
         FROM selection_runs s
@@ -36,9 +37,9 @@ def _published_runs(cur, start, end):
                 (start, end))
     latest = {}
     for day, run_id, stamp in cur.fetchall():
-        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=TZ)
+        moment = shanghai_instant(stamp)
+        if moment is None or moment > visible_at:
+            continue
         key = (moment.timestamp(), run_id)
         if day not in latest or key > latest[day]:
             latest[day] = key
@@ -57,7 +58,9 @@ def read_performance(store, *, start_date, end_date, as_of, horizon_days=1, publ
         # auditing historical, superseded and incomplete experiments.
         published, bindings = "", []
         if published_only:
-            selected = _published_runs(cur, start_date, end_date)
+            visible_at = min(datetime.now(TZ), datetime.combine(date.fromisoformat(as_of), time.max, TZ))
+            through_day = last_closed_day(visible_at).isoformat()
+            selected = _published_runs(cur, start_date, end_date, visible_at)
             marks = ",".join("?" for _ in selected) or "NULL"
             published = f"""JOIN selection_runs pub ON pub.run_id=n.selection_run_id
                 AND pub.selection_date=r.data_as_of AND pub.run_id IN ({marks})
@@ -66,7 +69,7 @@ def read_performance(store, *, start_date, end_date, as_of, horizon_days=1, publ
         cur.execute(f"""SELECT n.nomination_id,n.selection_run_id,n.symbol,n.strategy_id,
                    n.strategy_version,n.lane,r.data_as_of AS selection_date,
                    o.horizon_days,o.outcome_status,o.entry_date,o.exit_date,
-                   o.return_pct,o.metric_version
+                   o.return_pct,o.metric_version,o.evaluated_at
             FROM selection_candidate_nominations n
             JOIN selection_strategy_runs r ON r.strategy_run_id=n.strategy_run_id
                 AND r.selection_run_id=n.selection_run_id
@@ -77,6 +80,12 @@ def read_performance(store, *, start_date, end_date, as_of, horizon_days=1, publ
             ORDER BY r.data_as_of,n.nomination_id""", (*bindings, horizon_days, start_date, end_date))
         columns = [c[0] for c in cur.description]
         rows = [dict(zip(columns, row)) for row in cur.fetchall()]
+        if published_only:
+            # Retain the nomination in the denominator even when its label is not visible yet.
+            for row in rows:
+                evaluated = shanghai_instant(row["evaluated_at"])
+                if not evaluated or evaluated > visible_at or (row["exit_date"] or "") > through_day:
+                    row["outcome_status"] = None
         run_ids = sorted({r["selection_run_id"] for r in rows})
         kinds = ["formal_top15", "formal_top5"]
         if not published_only:
@@ -91,9 +100,10 @@ def read_performance(store, *, start_date, end_date, as_of, horizon_days=1, publ
                 artifacts.setdefault(run_id, {})[kind] = json.loads(payload) if isinstance(payload, str) else payload
     finally:
         conn.close()
+    has_matured = any(row["outcome_status"] == "matured" for row in rows)
     result = summarize_selection_performance(rows, start_date=start_date, end_date=end_date,
                                             as_of=as_of, horizon_days=horizon_days,
-                                            benchmark_bars=cached_benchmark_bars() if rows else [])
+                                            benchmark_bars=cached_benchmark_bars() if has_matured else [])
     result['shortlist_attribution'] = attribute_shortlist(
         rows, artifacts, start_date=start_date, end_date=end_date, as_of=as_of, horizon_days=horizon_days,
         daily=result['daily'])

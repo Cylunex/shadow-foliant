@@ -19,8 +19,11 @@ class FakePortfolioDB:
     def get_all_stocks(self):
         return self.holdings
 
-    def get_trades(self, _code=None, _limit=10000):
-        return self.trades
+    def get_trades(self, _code=None, _limit=10000, *, from_time=None, until_time=None, filter_created_at=False):
+        if from_time is None:
+            return self.trades[:_limit]
+        field = "created_at" if filter_created_at else "trade_time"
+        return [row for row in self.trades if from_time <= row[field] < until_time][:_limit]
 
     def import_trades(self, rows, update_position=True):
         self.import_calls += 1
@@ -247,7 +250,7 @@ def test_nexus_trade_review_stages_commits_and_replays(service) -> None:
 def test_portfolio_access_distinguishes_import_and_trade_dates() -> None:
     db = FakePortfolioDB()
     db.trades = [{
-        **_row(), "created_at": "2026-09-01 09:48:14",
+        **_row(), "created_at": datetime.fromisoformat("2026-09-01T09:48:14+08:00"),
         "trade_time": datetime.fromisoformat("2026-08-28T10:38:28+08:00"),
     }]
     access = PortfolioAccessService(portfolio_db=db)

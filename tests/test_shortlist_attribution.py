@@ -153,6 +153,51 @@ def seed_review(store):
         conn.close()
 
 
+def test_public_review_uses_visible_publications_and_completed_labels(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import date, datetime
+    from analysis import selection_review
+    from data.research_store import ResearchStore
+
+    store = ResearchStore(str(tmp_path / "asof.db"), connect_fn=sqlite3.connect)
+    seed_review(store)
+    monkeypatch.setattr(selection_review, "cached_benchmark_bars", lambda: [])
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE selection_candidate_outcomes SET evaluated_at='2026-10-21T08:00:00Z' "
+                     "WHERE nomination_id='5-600000'")
+        conn.execute("""INSERT INTO selection_runs
+            SELECT 'repeat',selection_date,created_at,status,primary_source,universe_count,eligible_count,
+                   final_count,coverage,reference_source,comparison,metadata,publication_status,
+                   '2026-10-21T16:01:00Z',run_id FROM selection_runs""")
+        conn.execute("""INSERT INTO selection_input_manifests
+            (manifest_id,run_id,decision_context,universe_snapshot_id,market_dataset_ids,
+             valuation_dataset_ids,financial_revision_set_id,event_dataset_id,policy_version,
+             policy_hash,policy_payload,code_revision,schema_version,created_at)
+            VALUES ('m2','repeat','{}','snapshot','[]','[]','','','v2','policy','{}','','1','2026-10-20')""")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls.fromisoformat(instant).astimezone(tz)
+
+    monkeypatch.setattr(selection_review, "datetime", Clock)
+    def review():
+        return selection_review.published_review(store, days=30, horizon=1, as_of=date(2026, 10, 21))
+
+    instant = "2026-10-21T15:59:59+08:00"
+    assert review()["pending_count"] == 1
+    instant = "2026-10-21T16:00:00+08:00"
+    assert review()["mean_gap_pp"] == -5
+    instant = "2026-10-22T12:00:00+08:00"
+    assert review()["mean_gap_pp"] == -5
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE selection_candidate_outcomes SET evaluated_at='2026-10-21'")
+    instant = "2026-10-21T14:59:59+08:00"
+    assert review()["rows"] == []
+    instant = "2026-10-21T15:00:00+08:00"
+    assert review()["mean_gap_pp"] == -5
+
+
 def test_published_review_requires_latest_published_members_and_matching_index(tmp_path, monkeypatch):
     import sqlite3
     from datetime import date

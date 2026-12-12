@@ -1,10 +1,10 @@
 """Fund use cases shared by HTTP, MCP and scheduled jobs."""
 
 from __future__ import annotations
-from datetime import date, timedelta
+from datetime import date
 from collections import defaultdict
 import json
-from fund.fund_contracts import VERSION, code6, daily_result, fingerprint, now, product
+from fund.fund_contracts import VERSION, code6, daily_result, day, fingerprint, now, product
 from fund import fund_ledger as ledger
 from fund.fund_currency import currency_subtotals, daily_cny, fund_currency, to_cny, validate_fx
 
@@ -127,23 +127,37 @@ def pending_plans():
 def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None):
     import fund_db
 
-    as_of = as_of or now()[:10]
-    holdings = fund_db.get_holdings() if holdings is None else holdings
-    navs = (
-        fund_db.get_nav_pairs([h["code"] for h in holdings], upto_date=as_of)
-        if navs is None
-        else navs
-    )
+    historical = as_of is not None
+    as_of = day(as_of) if historical else now()[:10]
     books = None
     if transactions is None:
-        books = ledger.read()
+        books = ledger.read(as_of=as_of)
+        if books is None:
+            raise ValueError("指定日期缺少可核验的期初余额，无法重建历史持仓")
         transactions = books["transactions"]
-    rows = []
-    profiles = {r["code"]: r for r in ledger.list_saved("profile")} if holdings or books else {}
+    if holdings is None:
+        if books is None:
+            holdings = fund_db.get_holdings()
+        else:
+            holdings = list(ledger.projected_holdings(books["positions"]))
+            # Only the current projection carries editable metadata. Balances and
+            # cash flows must come from the same replay, even during an import.
+            if not historical and holdings:
+                saved = {h["code"]: h for h in fund_db.get_holdings()}
+                for h in holdings:
+                    meta = saved.get(h["code"], {})
+                    h["name"] = h["name"] or meta.get("name")
+                    h["note"] = meta.get("note")
     todays_events = defaultdict(list)
     for event in transactions:
         if event["confirmation_date"] == as_of:
             todays_events[event["code"]].append(event)
+    # Keep same-day exits for cash P&L. An empty NAV filter otherwise reads all funds.
+    holdings = [h for h in holdings if float(h.get("shares") or 0) > 0 or code6(h["code"]) in todays_events]
+    if navs is None:
+        navs = fund_db.get_nav_pairs([h["code"] for h in holdings], upto_date=as_of) if holdings else {}
+    rows = []
+    profiles = {r["code"]: r for r in ledger.list_saved("profile")} if holdings or books else {}
     incomplete_history = {row["code"] for row in (books or {}).get("history", [])
                           if row["history_status"] != "complete_from_zero"}
     lots = defaultdict(list)
@@ -153,8 +167,6 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
         code = code6(h["code"])
         info = navs.get(code, {})
         tx = todays_events[code]
-        if float(h.get("shares") or 0) <= 0 and not tx:
-            continue
         profile = profiles.get(code, product(code, h.get("name")))
         daily = daily_result(
             {**h, "expected_nav_date": profile.get("expected_nav_date")},
@@ -215,7 +227,6 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
 
 def run_experiment(code, **config):
     import fund_data, fund_dca
-    from application.results import clean_json
 
     profile = next(
         (p for p in ledger.list_saved("profile") if p["code"] == code6(code)), None
@@ -366,7 +377,7 @@ def refresh_profile(code):
 
 
 def research_context(code, refresh=False):
-    import fund_data, fund_analysis
+    import fund_data
     from application.research_artifacts import build_research_artifact
     from application.results import clean_json
 

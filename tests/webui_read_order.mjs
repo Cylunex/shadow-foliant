@@ -28,13 +28,14 @@ globalThis.window = { addEventListener() {} }
 const requests = []
 // Keep resolving aborted requests so stale callbacks are exercised too.
 globalThis.fetch = (url, options) => new Promise((resolve, reject) => {
-  assert.equal(options?.method ?? 'GET', 'GET')
-  requests.push({ url, reject, signal: options?.signal,
+  requests.push({ url, reject, method:options?.method ?? 'GET', signal:options?.signal,
+    headers:options?.headers, body:options?.body,
     send: data => resolve({ ok: true, text: async () => JSON.stringify({ ok: true, data }) }) })
 })
-function take(path) {
+function take(path, method = 'GET') {
   const request = requests.shift()
   assert.equal(request?.url, 'api/' + path)
+  assert.equal(request.method, method)
   return request
 }
 
@@ -160,4 +161,94 @@ await initial
 assert.equal(fund.cv.data.total, 75)
 assert.equal(fund.dg.data.stock_overlap[0].stock, '000001')
 assert.equal(fund.dg.err, '')
+assert.equal(requests.length, 0)
+
+const trade = await page('trade')
+const trades = 'portfolio/trade-records'
+const recent = trade.load()
+const lastMonth = take(trades + '?days=30')
+trade.f.days = 0
+const allTime = trade.load()
+take(trades + '?days=0').send([{profit_loss:0.1}, {profit_loss:0.2}, {profit_loss:-0.3}])
+await allTime
+lastMonth.send([{profit_loss:1}])
+await recent
+assert.equal(trade.totalPnl.value, '0.00')
+assert.equal(lastMonth.signal.aborted, true)
+
+const { entry } = trade
+Object.assign(entry, {code:'000001', name:'样例', quantity:100, price:10.1234, note:'样例成交'})
+async function previewTrade(hash, prepared = 1, details = {}) {
+  const pending = trade.previewEntry()
+  const request = take(trades + '/preview', 'POST')
+  const payload = JSON.parse(request.body)
+  request.send({status:'ready', preview_hash:hash, prepared, rows:payload.rows, ...details})
+  await pending
+  return payload
+}
+await previewTrade('before-edit', 2, {rows:[{},{},{}], skipped_existing:1, effects:[{row:3},{row:1}]})
+assert.deepEqual([...trade.includedRows.value], [3,1])
+assert.equal(entry.preview.preview_hash, 'before-edit')
+entry.quantity = 200
+assert.equal(entry.preview, null)
+assert.equal(trade.includedRows.value.size, 0)
+assert.equal(entry.idempotency_key, '')
+await trade.confirmEntry()
+assert.equal(requests.length, 0)
+await previewTrade('before-update-option')
+entry.update_position = false
+assert.equal(entry.preview, null)
+await previewTrade('duplicate', 0)
+assert.equal(entry.preview, null)
+assert.equal(entry.ok, true)
+
+const payload = await previewTrade('retry')
+const attempt = trade.confirmEntry()
+const submitted = take(trades, 'POST')
+const key = submitted.headers['Idempotency-Key']
+assert.ok(key)
+assert.deepEqual(JSON.parse(submitted.body), {...payload, preview_hash:'retry', confirmed:true})
+assert.equal(payload.update_position, false)
+await trade.confirmEntry()
+assert.equal(requests.length, 0)
+submitted.reject(Error('timeout'))
+await attempt
+assert.equal(entry.ok, false)
+assert.equal(entry.busy, false)
+const retry = trade.confirmEntry()
+const repeated = take(trades, 'POST')
+assert.equal(repeated.headers['Idempotency-Key'], key)
+assert.equal(repeated.body, submitted.body)
+repeated.send({status:'failed', failed:1, imported:0})
+await retry
+assert.equal(entry.preview, null)
+assert.equal(entry.ok, false)
+assert.equal(entry.price, 10.1234)
+assert.equal(entry.quantity, 200)
+assert.equal(entry.note, '样例成交')
+assert.equal(requests.length, 0)
+
+// A read started before the write must not suppress its refresh, even with identical filters.
+const inFlight = trade.load()
+const beforeWrite = take(trades + '?days=0')
+await previewTrade('updated')
+const confirmation = trade.confirmEntry()
+const write = take(trades, 'POST')
+assert.notEqual(write.headers['Idempotency-Key'], key)
+write.send({status:'success', imported:1, failed:0, positions_updated:0})
+await confirmation
+assert.equal(entry.ok, true)
+assert.equal(entry.preview, null)
+assert.equal(entry.quantity, null)
+assert.equal(beforeWrite.signal.aborted, true)
+take(trades + '?days=0').send([{id:2, profit_loss:0}])
+take('trades/realized').send({count:1, total:0})
+take('trades/behavior').send({score:80})
+await tick()
+beforeWrite.send([{id:1, profit_loss:42}])
+await inFlight
+assert.equal(trade.rows.value[0].id, 2)
+assert.equal(trade.totalPnl.value, '0.00')
+assert.equal(trade.realized.value.total, 0)
+assert.equal(trade.behavior.value.score, 80)
 assert.equal(requests.length, 0)

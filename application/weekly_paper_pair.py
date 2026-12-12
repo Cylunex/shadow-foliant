@@ -3,7 +3,7 @@ from dataclasses import asdict
 from datetime import datetime, time
 from analysis.decision_evaluation import ExecutionRules, missing_execution_fields, money, simulate_fill, unit_price
 from analysis.model_ledger import apply_fill, empty_ledger, mark_ledger
-from application.market_prices import SHANGHAI, shanghai_instant
+from application.market_prices import SHANGHAI, last_closed_day, shanghai_instant
 from application.results import payload_hash
 from data.reliability_store import ReliabilityStore
 
@@ -63,10 +63,10 @@ def evaluate_pair(target, facts, now):
             "packet_id": target["packet_id"], "model": target["model"]}
     if shanghai_instant(target["recorded_at"]) > now:
         return {**base, "status": "pending_close"}
-    if now.date().isoformat() < day or now.date().isoformat() == day and now.time() < time(15):
+    if last_closed_day(now).isoformat() < day:
         return {**base, "status": "pending_close"}
     symbols = sorted(set(target["blind"] + target["formal"]))
-    missing = [s for s in symbols if s not in facts or not _complete(facts[s], day, now)]
+    missing = [s for s in symbols if s not in facts or not _complete(facts[s], s, day, now)]
     if missing:
         return {**base, "status": "missing_facts", "missing_symbols": missing}
     if any(any(facts[s]["execution_rules"].get(k) != v for k, v in target["cost_policy"].items()) for s in symbols):
@@ -105,9 +105,10 @@ def evaluate_pair(target, facts, now):
                            "hash": facts[s]["fact_hash"]} for s in symbols]}
 
 
-def _complete(fact, day, now):
+def _complete(fact, symbol, day, now):
     observed = shanghai_instant(fact.get("observed_at"))
     if (not fact.get("fact_hash") or not fact.get("revision") or fact.get("trade_date") != day or fact.get("adjustment") != "raw"
+            or fact.get("symbol") != symbol or fact.get("data_class", "strict_observed_pit") != "strict_observed_pit"
             or not observed or observed > now or observed.date().isoformat() != day or observed.time() < time(15)
             or fact.get("corporate_actions_complete") is not True or fact.get("corporate_action_unresolved")
             or not isinstance(fact.get("execution_rules"), dict)

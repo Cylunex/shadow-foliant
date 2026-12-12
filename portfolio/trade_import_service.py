@@ -191,10 +191,7 @@ def _legacy_dedupe_key(row: Dict[str, Any], *, stored: bool = False) -> Tuple[st
 
 
 def _position_snapshot(portfolio_db) -> Dict[str, Dict[str, Any]]:
-    try:
-        rows = portfolio_db.get_all_stocks() or []
-    except Exception:
-        rows = []
+    rows = portfolio_db.get_all_stocks() or []
     out: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         code = _code(row.get('code') or row.get('stock_code'))
@@ -208,7 +205,7 @@ def _position_snapshot(portfolio_db) -> Dict[str, Dict[str, Any]]:
 
 
 def preview_position_effects(rows: List[Dict[str, Any]], portfolio_db,
-                             *, update_position: bool = True) -> Dict[str, Any]:
+                             *, update_position: bool = True, row_numbers=None) -> Dict[str, Any]:
     """Simulate a batch against one holdings snapshot and return a stable watermark."""
     positions = _position_snapshot(portfolio_db)
     affected = sorted({_code(row.get('code')) for row in rows if _code(row.get('code'))})
@@ -216,8 +213,9 @@ def preview_position_effects(rows: List[Dict[str, Any]], portfolio_db,
                for code in affected}
     effects: List[Dict[str, Any]] = []
     errors: List[str] = []
-    ordered = sorted(enumerate(rows), key=lambda item: (_time_key(item[1].get('trade_time')), item[0]))
-    for original_index, row in ordered:
+    numbered = enumerate(rows, 1) if row_numbers is None else zip(row_numbers, rows, strict=True)
+    ordered = sorted(numbered, key=lambda item: (_time_key(item[1].get('trade_time')), item[0]))
+    for row_number, row in ordered:
         code = _code(row.get('code'))
         before = dict(positions.get(code) or {'quantity': 0, 'cost_price': None})
         qty = int(_number(row.get('quantity')) or 0)
@@ -227,11 +225,11 @@ def preview_position_effects(rows: List[Dict[str, Any]], portfolio_db,
         row_valid = True
         if update_position and side == '卖出':
             if before['quantity'] <= 0:
-                errors.append(f"第 {original_index + 1} 行卖出失败：当前没有可用持仓")
+                errors.append(f"第 {row_number} 行卖出失败：当前没有可用持仓")
                 row_valid = False
             elif qty > before['quantity']:
                 errors.append(
-                    f"第 {original_index + 1} 行卖出失败：数量 {qty} 超过可用持仓 {before['quantity']}"
+                    f"第 {row_number} 行卖出失败：数量 {qty} 超过可用持仓 {before['quantity']}"
                 )
                 row_valid = False
             else:
@@ -251,7 +249,7 @@ def preview_position_effects(rows: List[Dict[str, Any]], portfolio_db,
         cash_effect = round(-(gross + commission + tax), 4) if side == '买入' \
             else round(gross - commission - tax, 4)
         effects.append({
-            'row': original_index + 1,
+            'row': row_number,
             'code': code,
             'position_before': before['quantity'],
             'position_after': after['quantity'] if update_position else before['quantity'],
@@ -278,7 +276,10 @@ def prepare_trades(rows: Optional[List[Dict[str, Any]]] = None, table: str = '',
     if isinstance(rows, dict):
         source_rows.append(rows)
     elif isinstance(rows, list):
-        source_rows.extend(row for row in rows if isinstance(row, dict))
+        if any(not isinstance(row, dict) for row in rows):
+            return {'received': len(rows), 'rows': [], 'errors': ['成交行必须是对象'],
+                    'warnings': [], 'unresolved': [], 'resolved_codes': {}}
+        source_rows.extend(rows)
     if table:
         parsed = parse_markdown_table(table)
         if not parsed:
@@ -289,12 +290,14 @@ def prepare_trades(rows: Optional[List[Dict[str, Any]]] = None, table: str = '',
     if portfolio_db is None:
         from portfolio_db import portfolio_db as _portfolio_db
         portfolio_db = _portfolio_db
-    known_by_name, known_by_code = _known_names(portfolio_db)
+    known = None
 
     staged: List[Dict[str, Any]] = []
     errors: List[str] = []
     warnings: List[str] = []
     missing_names: List[str] = []
+    if not source_rows:
+        errors.append('请提供至少一笔成交')
     for idx, row in enumerate(source_rows, 1):
         name = _clean_text(_pick(row, 'name', '股票名称', '股票简称', '证券名称'))
         code = _code(_pick(row, 'code', '股票代码', 'symbol', '证券代码'))
@@ -309,24 +312,32 @@ def prepare_trades(rows: Optional[List[Dict[str, Any]]] = None, table: str = '',
             continue
         if not name and not code:
             errors.append(f'第 {idx} 行缺少股票名称或代码')
-        if price is None or price <= 0:
+        price = round(price, 4) if price is not None else None
+        valid_price = price is not None and price > 0
+        valid_qty = qty_num is not None and 0 < qty_num <= 2_147_483_647 and qty_num.is_integer()
+        if not valid_price:
             errors.append(f'第 {idx} 行成交价无效')
-        if qty_num is None or qty_num <= 0 or not float(qty_num).is_integer():
-            errors.append(f'第 {idx} 行成交量必须是正整数')
+        if not valid_qty:
+            errors.append(f'第 {idx} 行成交量必须是范围内的正整数')
         if not ttype:
             errors.append(f'第 {idx} 行交易类型必须是买入或卖出')
-        if (not name and not code) or price is None or price <= 0 or qty_num is None \
-                or qty_num <= 0 or not float(qty_num).is_integer() or not ttype:
+        if (not name and not code) or not valid_price or not valid_qty or not ttype:
             continue
+        if not math.isfinite(price * qty_num):
+            errors.append(f'第 {idx} 行成交额无效')
+            continue
+        if not name or not code:
+            if known is None:
+                known = _known_names(portfolio_db)
         if not code:
-            local_codes = known_by_name.get(name, [])
+            local_codes = known[0].get(name, [])
             if len(local_codes) == 1:
                 code = local_codes[0]
             else:
                 missing_names.append(name)
         staged.append({
             '_row': idx, 'code': code, 'name': name, 'trade_type': ttype,
-            'quantity': int(qty_num), 'price': round(float(price), 4),
+            'quantity': int(qty_num), 'price': price,
             'trade_time': trade_time, 'trade_time_basis': TRADE_TIME_BASIS, '_input': row,
         })
 
@@ -349,7 +360,7 @@ def prepare_trades(rows: Optional[List[Dict[str, Any]]] = None, table: str = '',
             unresolved.append(item['name'] or f"第 {item['_row']} 行")
             continue
         if not item['name']:
-            item['name'] = known_by_code.get(item['code'], '')
+            item['name'] = known[1].get(item['code'], '')
             if not item['name']:
                 try:
                     import datahub
@@ -468,6 +479,15 @@ def import_trade_records(rows: Optional[List[Dict[str, Any]]] = None, table: str
     prepared = prepare_trades(rows, table, portfolio_db=portfolio_db,
                               allow_name_refresh=allow_name_refresh,
                               origin_resolver=origin_resolver)
+    plan = plan_trade_import(prepared, portfolio_db, update_position=update_position,
+                             skip_existing=skip_existing)
+    if dry_run or plan['errors']:
+        return plan
+    return apply_trade_import(plan, portfolio_db, update_position=update_position)
+
+
+def plan_trade_import(prepared, portfolio_db, *, update_position: bool, skip_existing: bool = True):
+    """Deduplicate before simulating positions. Both browser and direct imports use this plan."""
     result: Dict[str, Any] = {
         'status': 'ready', 'received': prepared['received'], 'prepared': len(prepared['rows']),
         'imported': 0, 'failed': len(prepared['errors']), 'positions_updated': 0,
@@ -481,65 +501,78 @@ def import_trade_records(rows: Optional[List[Dict[str, Any]]] = None, table: str
         return result
 
     rows_to_import = list(prepared['rows'])
+    numbers = None
     if skip_existing and rows_to_import:
-        keys = [trade_execution_key(row) for row in rows_to_import]
+        keys = [row['external_fingerprint'] for row in rows_to_import]
+        executions = {}
+        numbered = [key for key, row in zip(keys, rows_to_import) if row.get('broker_execution_id')]
+        if numbered and hasattr(portfolio_db, 'trade_execution_details'):
+            executions = portfolio_db.trade_execution_details(numbered)
+            keys = [r['external_fingerprint'] for r in rows_to_import if not r.get('broker_execution_id')]
         if hasattr(portfolio_db, 'existing_trade_execution_keys'):
-            try:
-                legacy_candidates = [
-                    _legacy_dedupe_key(row) for row in rows_to_import
-                    if not (row.get('broker_execution_id') or row.get('broker_order_id')
-                            or row.get('account_ref'))
-                ]
-                try:
-                    found = portfolio_db.existing_trade_execution_keys(
-                        keys, legacy_keys=legacy_candidates
-                    )
-                except TypeError:
-                    found = portfolio_db.existing_trade_execution_keys(keys)
-                existing = set(found or [])
-            except Exception:
-                existing = set()
+            legacy_candidates = [
+                _legacy_dedupe_key(row) for row in rows_to_import
+                if not (row.get('broker_execution_id') or row.get('broker_order_id')
+                        or row.get('account_ref'))
+            ]
+            existing = set(executions)
+            if keys:
+                existing.update(portfolio_db.existing_trade_execution_keys(keys, legacy_keys=legacy_candidates))
         else:
-            try:
-                old_rows = portfolio_db.get_trades(None, 10000) or []
-                existing = {row.get('external_fingerprint') or trade_execution_key(row) for row in old_rows}
-                existing.update(_legacy_dedupe_key(row, stored=True) for row in old_rows
-                                if not row.get('external_fingerprint'))
-            except Exception:
-                existing = set()
+            old_rows = portfolio_db.get_trades(None, 10000) or []
+            executions = {row.get('external_fingerprint') or trade_execution_key(row): row
+                          for row in old_rows if row.get('broker_execution_id')}
+            existing = {row.get('external_fingerprint') or trade_execution_key(row) for row in old_rows}
+            existing.update(_legacy_dedupe_key(row, stored=True) for row in old_rows
+                            if not row.get('external_fingerprint'))
         unique_rows = []
-        for row in rows_to_import:
-            key = trade_execution_key(row)
+        numbers = []
+        for number, row in enumerate(rows_to_import, 1):
+            key = row['external_fingerprint']
             has_external_identity = bool(
                 row.get('broker_execution_id') or row.get('broker_order_id') or row.get('account_ref')
             )
             legacy_key = _legacy_dedupe_key(row)
+            if row.get('broker_execution_id'):
+                previous = executions.setdefault(key, row)
+                if previous is not row and _legacy_dedupe_key(previous) != legacy_key:
+                    result['errors'].append(f'第 {number} 行成交编号与已有成交内容冲突，请核对成交明细')
+                    continue
             if key in existing or (not has_external_identity and legacy_key in existing):
                 result['skipped_existing'] += 1
             else:
                 unique_rows.append(row)
+                numbers.append(number)
                 existing.add(key)  # 同一批内也去重
-                if not has_external_identity:
-                    existing.add(legacy_key)
         rows_to_import = unique_rows
         result['prepared'] = len(rows_to_import)
 
     position_preview = preview_position_effects(
-        rows_to_import, portfolio_db, update_position=bool(update_position)
+        rows_to_import, portfolio_db, update_position=bool(update_position), row_numbers=numbers
     )
     result['position_watermark'] = position_preview['position_watermark']
     result['effects'] = position_preview['effects']
-    if position_preview['errors']:
+    if result['errors'] or position_preview['errors']:
         result['errors'] = list(result['errors']) + position_preview['errors']
         result['failed'] = len(result['errors'])
         result['status'] = 'needs_input'
         result['preview'] = rows_to_import
         return result
 
-    if dry_run:
-        result['status'] = 'preview'
-        result['preview'] = rows_to_import
-        return result
+    result['status'] = 'preview'
+    result['preview'] = rows_to_import
+    return result
+
+
+def apply_trade_import(plan, portfolio_db, *, update_position: bool, batch_id=None, actor_id=None):
+    """Write precisely the validated fills and use their original position watermark."""
+    if plan['status'] != 'preview' or plan['errors']:
+        raise ValueError('invalid_trade_plan')
+    result = dict(plan)
+    rows_to_import = result.pop('preview')
+    if batch_id:
+        rows_to_import = [dict(row, import_batch_id=batch_id, created_by_shadow_user_id=actor_id)
+                          for row in rows_to_import]
     if not rows_to_import:
         result['status'] = 'noop'
         return result
@@ -548,7 +581,7 @@ def import_trade_records(rows: Optional[List[Dict[str, Any]]] = None, table: str
         imported = portfolio_db.import_trades(
             rows_to_import,
             update_position=update_position,
-            expected_position_watermark=position_preview['position_watermark'],
+            expected_position_watermark=plan['position_watermark'],
             atomic=True,
         ) or {}
     except TypeError as exc:

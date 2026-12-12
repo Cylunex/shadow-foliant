@@ -1,9 +1,9 @@
 """Persistent comparable full-cash model accounts, separate from real holdings."""
 from bisect import bisect_right
 from datetime import datetime
-from zoneinfo import ZoneInfo
 from decimal import Decimal
 import json
+from application.market_prices import SHANGHAI, last_closed_day, shanghai_instant
 from application.results import payload_hash
 from analysis.decision_evaluation import ExecutionRules, missing_execution_fields, money, simulate_fill, unit_price
 from analysis.model_ledger import empty_ledger, apply_fill, apply_corporate_action, mark_ledger, latest_nav_mark
@@ -14,8 +14,7 @@ FORMAL_BOOKS = ("source:formal", "top5")
 
 def market_time(value):
     timestamp = datetime.fromisoformat(value)
-    zone = ZoneInfo("Asia/Shanghai")
-    return timestamp.astimezone(zone) if timestamp.tzinfo else timestamp.replace(tzinfo=zone)
+    return timestamp.astimezone(SHANGHAI) if timestamp.tzinfo else timestamp.replace(tzinfo=SHANGHAI)
 
 
 def target_execution_at(target, calendar):
@@ -34,12 +33,28 @@ def dated_price(fact, day, field):
     return None
 
 
+def _visible_fact(fact, symbol, day, cutoff):
+    if (not fact or fact.get("symbol", symbol) != symbol or fact.get("trade_date") != day
+            or fact.get("data_class", "strict_observed_pit") not in ("strict_observed_pit", "reconstructed_history")):
+        return False
+    if "observed_at" not in fact:
+        return True  # Older archives only carry trade_date.
+    observed = shanghai_instant(fact["observed_at"])
+    if not observed or observed > cutoff or last_closed_day(observed).isoformat() < day:
+        return False
+    # Historical acquisition is deliberately later than the simulated session.
+    # The resulting ledger stays marked reconstructed and ineligible for promotion.
+    if fact.get("data_class") == "reconstructed_history":
+        return True
+    return observed.date().isoformat() == day
+
+
 class ModelPortfolios:
     def __init__(self, store):
         self.store = store
 
     def publish(self, capsule, groups):
-        recorded_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+        recorded_at = datetime.now(SHANGHAI).isoformat()
         deadline = capsule.get("earliest_execution_at")
         forward = (capsule["recording_mode"] == "contemporaneous"
                    and datetime.fromisoformat(recorded_at) >= datetime.fromisoformat(capsule["published_at"]) and
@@ -145,11 +160,16 @@ class ModelPortfolios:
         selected = [baseline] if baseline is not None else baselines
         if selected is not None and not selected:
             return {}
-        conn = self.store.connect()
         timestamp = market_time(now)
+        if last_closed_day(timestamp) < timestamp.date():
+            return {}
         day = timestamp.date().isoformat()
         updated = recorded_at or now
+        cutoff = market_time(updated)
+        facts = {(symbol, session): fact for (symbol, session), fact in facts.items()
+                 if session == day and _visible_fact(fact, symbol, day, cutoff)}
         output = {}
+        conn = self.store.connect()
         try:
             cur = conn.cursor()
             if self.store._is_postgres:
@@ -188,7 +208,9 @@ class ModelPortfolios:
                         continue
                     pending.append((market_time(earliest).isoformat(), identity, target))
                 last_day = ledger["marks"][-1]["trade_date"] if ledger["marks"] else None
-                prior_mark_day = next((d for d in calendar if last_day and last_day < d < day), None)
+                next_index = bisect_right(calendar, last_day) if last_day else len(calendar)
+                prior_mark_day = (calendar[next_index] if next_index < len(calendar)
+                                  and calendar[next_index] < day else None)
                 last_blocker = ledger.get("settlement_blocker") or {}
                 if last_blocker.get("stage") == "close_valuation" and last_blocker["trade_date"] < day:
                     prior_mark_day = min(prior_mark_day or day, last_blocker["trade_date"])

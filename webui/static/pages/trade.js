@@ -1,11 +1,11 @@
-import { reactive, ref, onMounted } from 'vue'
-import { api, fmt, money, cls, useSort, symbolHref } from '../lib.js'
+import { reactive, ref, onMounted, computed, watch, toRefs } from 'vue'
+import { api, fmt, fmt4, money, cls, useSort, symbolHref, latestRead } from '../lib.js'
 
 const COLS = [
   { k: 'trade_time', t: '时间' }, { k: 'trade_type', t: '方向' },
   { k: 'stock_code', t: '代码' }, { k: 'stock_name', t: '名称' },
   { k: 'price', t: '价格' }, { k: 'quantity', t: '数量' },
-  { k: 'amount', t: '金额' }, { k: 'commission', t: '佣金' },
+  { k: 'amount', t: '金额' }, { k: 'commission', t: '佣金' }, { k: 'tax', t: '印花税' },
   { k: 'profit_loss', t: '盈亏' }, { k: 'source', t: '来源' },
 ]
 
@@ -17,6 +17,7 @@ export default {
     <p class="sub">股票买卖成交记录与持仓变动日志。录入前先预览，确认后才更新成交与持仓。</p>
     <div class="card" style="margin-bottom:14px">
       <h3>录入成交</h3>
+      <fieldset :disabled="entry.busy" style="border:0;padding:0;margin:0;min-width:0">
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end">
         <div><label>代码</label><input v-model.trim="entry.code" maxlength="6" placeholder="600519" style="width:105px"/></div>
         <div><label>名称</label><input v-model.trim="entry.name" placeholder="可选" style="width:120px"/></div>
@@ -35,23 +36,25 @@ export default {
         <summary class="sub" style="cursor:pointer">批量粘贴 Markdown 成交表（填写后优先使用表格）</summary>
         <textarea v-model="entry.table" rows="5" style="width:100%;margin-top:8px" placeholder="| 成交时间 | 股票代码 | 股票名称 | 成交价 | 成交量 | 交易类型 |"></textarea>
       </details>
+      </fieldset>
       <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
         <button :disabled="entry.busy" @click="previewEntry">{{entry.busy?'校验中…':'预览成交'}}</button>
         <span v-if="entry.message" :class="entry.ok?'pill':'err'">{{entry.message}}</span>
       </div>
       <div v-if="entry.preview" style="margin-top:12px">
-        <div class="sub" style="margin-bottom:6px">批次 {{entry.preview.batch_id}} · 将录入 {{entry.preview.prepared}} 笔；请核对代码、方向、价格、数量和持仓更新选项。</div>
+        <div class="sub" style="margin-bottom:6px">批次 {{entry.preview.batch_id}} · 将录入 {{entry.preview.prepared}} 笔<span v-if="entry.preview.skipped_existing">，跳过重复 {{entry.preview.skipped_existing}} 笔</span>。请核对成交与持仓变动。</div>
         <div v-if="entry.preview.rows?.length" class="table-wrap" tabindex="0" aria-label="成交预览"><table>
-          <thead><tr><th>时间</th><th>方向</th><th>代码</th><th>名称</th><th>价格</th><th>数量</th><th>金额</th></tr></thead>
+          <thead><tr><th>行号</th><th>时间</th><th>方向</th><th>代码</th><th>名称</th><th>价格</th><th>数量</th><th>金额</th></tr></thead>
           <tbody><tr v-for="(x,i) in entry.preview.rows" :key="i">
+            <td>{{i+1}}<span v-if="entry.preview.skipped_existing && !includedRows.has(i+1)" class="sub">（重复，跳过）</span></td>
             <td>{{x.trade_time||'当前时间'}}</td><td :class="x.trade_type==='买入'?'red':'green'">{{x.trade_type}}</td>
-            <td>{{x.code}}</td><td>{{x.name}}</td><td>{{fmt(x.price)}}</td><td>{{x.quantity}}</td><td>{{money(x.amount)}}</td>
+            <td>{{x.code}}</td><td>{{x.name}}</td><td>{{fmt4(x.price)}}</td><td>{{x.quantity}}</td><td>{{money(x.amount)}}</td>
           </tr></tbody>
         </table></div>
         <div v-if="entry.preview.effects?.length" class="table-wrap" tabindex="0" aria-label="持仓变动" style="margin-top:8px"><table>
-          <thead><tr><th>代码</th><th>持仓前</th><th>持仓后</th><th>费用</th><th>现金净影响</th><th>模式</th></tr></thead>
+          <thead><tr><th>行号</th><th>代码</th><th>持仓前</th><th>持仓后</th><th>费用</th><th>现金净影响</th><th>模式</th></tr></thead>
           <tbody><tr v-for="x in entry.preview.effects" :key="'effect-'+x.row">
-            <td>{{x.code}}</td><td>{{x.position_before}}</td><td>{{x.position_after}}</td>
+            <td>{{x.row}}</td><td>{{x.code}}</td><td>{{x.position_before}}</td><td>{{x.position_after}}</td>
             <td>{{money(x.fees)}}</td><td :class="cls(x.net_cash_effect)">{{money(x.net_cash_effect)}}</td>
             <td>{{x.position_effect==='record_only'?'仅记历史':'更新持仓'}}</td>
           </tr></tbody>
@@ -75,8 +78,8 @@ export default {
         <option :value="0">全部</option>
       </select>
       <button class="ghost" @click="load" :disabled="busy">🔍 查询</button>
-      <span v-if="rows" class="pill">共 {{rows.length}} 条</span>
-      <span v-if="totalPnl" class="pill">合计盈亏 {{totalPnl}}</span>
+      <span v-if="rows" class="pill">显示 {{rows.length}} 条{{rows.length===200?"（最多 200 条）":""}}</span>
+      <span v-if="totalPnl" class="pill">当前列表盈亏 {{totalPnl}}</span>
     </div>
     <div v-if="realized" class="card" style="margin-bottom:12px;padding:10px 14px">
       <b>💰 已实现盈亏(累计)</b>
@@ -112,21 +115,26 @@ export default {
         <td>{{(x.trade_time||'').slice(0,16)}}</td>
         <td :class="x.trade_type==='买入'?'red':'green'">{{x.trade_type}}</td>
         <td><a class="link" :href="symbolHref('stock',x.stock_code)">{{x.stock_code}}</a></td><td>{{x.stock_name}}</td>
-        <td>{{fmt(x.price)}}</td><td>{{x.quantity}}</td>
-        <td>{{money(x.amount)}}</td><td>{{fmt(x.commission)}}</td>
+        <td>{{fmt4(x.price)}}</td><td>{{x.quantity}}</td>
+        <td>{{money(x.amount)}}</td><td>{{fmt(x.commission)}}</td><td>{{fmt(x.tax)}}</td>
         <td :class="cls(x.profit_loss)">{{x.profit_loss!=null?(x.profit_loss>0?'+':'')+fmt(x.profit_loss):'—'}}</td>
         <td>{{x.source||''}}</td>
       </tr></tbody>
     </table></div>
-    <div v-else class="loading">暂无成交记录</div>
+    <div v-else-if="!err" class="loading">{{busy?'正在读取成交记录…':'暂无成交记录'}}</div>
   </div>`,
   setup(props){
     const f = reactive({ code:'', ttype:'', days:30 })
-    const rows = ref(null)
-    const busy = ref(false)
-    const err = ref('')
+    const list = reactive({ rows:null, loading:false, err:'' })
+    const { rows, loading:busy, err } = toRefs(list)
+    const readRows = latestRead(list, {rows:null}, data=>({rows:data||[]}))
     const { sortBy, arrow, sorted } = useSort(()=> rows.value, 'trade_time', -1)
-    const totalPnl = ref('')
+    const totalPnl = computed(()=>{
+      const sales = (rows.value||[]).filter(x=>x.profit_loss!=null)
+      if(!sales.length)return ''
+      const sum = sales.reduce((total,x)=>total+Math.round(x.profit_loss*100),0)/100
+      return (sum>0?'+':'')+money(sum)
+    })
     const realized = ref(null)
     const behavior = ref(null)
     const entry = reactive({
@@ -144,58 +152,84 @@ export default {
       }], table:'', update_position:entry.update_position }
     }
 
+    const includedRows = computed(()=>new Set((entry.preview?.effects||[]).map(x=>x.row)))
+    const bodyText = ()=>JSON.stringify(requestBody())
+    watch(bodyText, ()=>{
+      if(entry.preview){
+        entry.preview=null
+        entry.idempotency_key=''
+        entry.message='成交内容已修改，请重新预览'
+        entry.ok=false
+      }
+    }, {flush:'sync'})
+
     async function previewEntry(){
+      if(entry.busy) return
       entry.busy=true; entry.preview=null; entry.message=''; entry.ok=false
+      const body=bodyText()
       try{
         const result = await api('/api/portfolio/trade-records/preview',{
-          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requestBody())
+          method:'POST',headers:{'Content-Type':'application/json'},body
         })
-        if(result.errors&&result.errors.length) throw new Error(result.errors.join('；'))
+        if(body!==bodyText())return
+        if(result.errors?.length)throw new Error(result.errors.join('；'))
+        if(result.status!=='ready'||!result.preview_hash)throw new Error('未能生成有效预览')
+        if(!result.prepared){
+          entry.message='成交已存在，无需重复录入'
+          entry.ok=true
+          return
+        }
         entry.preview=result
         entry.idempotency_key=(globalThis.crypto&&crypto.randomUUID)?crypto.randomUUID():('trade-'+Date.now()+'-'+Math.random().toString(16).slice(2))
         entry.ok=true; entry.message='预览已生成，尚未写入'
       }catch(e){ entry.message=''+e }
-      entry.busy=false
+      finally{ entry.busy=false }
     }
 
     async function confirmEntry(){
-      if(!entry.preview) return
+      if(entry.busy || !entry.preview) return
       entry.busy=true; entry.message=''; entry.ok=false
       try{
         const body={...requestBody(),preview_hash:entry.preview.preview_hash,confirmed:true}
         const result=await api('/api/portfolio/trade-records',{
           method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':entry.idempotency_key},body:JSON.stringify(body)
         })
+        if(!['success','noop'].includes(result.status) || result.failed){
+          entry.preview=null
+          throw new Error('成交未完整录入，请核对记录并重新预览')
+        }
         entry.ok=true
-        entry.message=`已录入 ${result.imported||0} 笔，更新持仓 ${result.positions_updated||0} 笔`
+        entry.message=`已录入 ${result.imported||0} 笔，更新持仓 ${result.positions_updated||0} 笔，跳过重复 ${result.skipped_existing||0} 笔`
         entry.preview=null; entry.table=''; entry.price=null; entry.quantity=null; entry.note=''; entry.commission=0; entry.tax=0
-        await load()
+        readRows()
+        load()
+        loadStats()
       }catch(e){ entry.message=''+e }
-      entry.busy=false
+      finally{ entry.busy=false }
     }
 
-    async function load(){
-      busy.value=true; err.value=''
-      const p = []
-      if(f.code) p.push('code='+encodeURIComponent(f.code))
-      if(f.ttype) p.push('ttype='+encodeURIComponent(f.ttype))
-      if(f.days>0) p.push('days='+f.days)
-      try{ rows.value = await api('/api/portfolio/trade-records?'+p.join('&')) || [] }
-      catch(e){ err.value=''+e; rows.value=[] }
-      busy.value=false
-      let sum=0
-      if(rows.value) for(const x of rows.value) if(x.profit_loss!=null) sum+=x.profit_loss
-      totalPnl.value = sum ? (sum>0?'+':'')+money(sum) : ''
-      // 已实现盈亏汇总(顺带触发后端回填 profit_loss 列)
-      try{ const r = await api('/api/trades/realized'); if(r && r.count) realized.value = r }
-      catch(e){ /* 静默 */ }
-      // 交易行为诊断(影子账户)
-      try{ const b = await api('/api/trades/behavior'); if(b && !b.error) behavior.value = b }
-      catch(e){ /* 静默 */ }
+    function load(){
+      const params = ['days='+f.days]
+      if(f.code) params.push('code='+encodeURIComponent(f.code))
+      if(f.ttype) params.push('ttype='+encodeURIComponent(f.ttype))
+      return readRows('/api/portfolio/trade-records?'+params.join('&'))
+    }
+    watch(()=>[f.code,f.ttype,f.days],()=>readRows(),{flush:'sync'})
+    let revision=0
+    async function loadStats(){
+      const current=++revision
+      realized.value=behavior.value=null
+      const [r,b]=await Promise.all([
+        api('/api/trades/realized').catch(()=>null),
+        api('/api/trades/behavior').catch(()=>null),
+      ])
+      if(current!==revision)return
+      if(r?.count)realized.value=r
+      if(b&&!b.error)behavior.value=b
     }
 
-    onMounted(load)
+    onMounted(()=>{load();loadStats()})
     return { symbolHref, f, rows, busy, err, cols:COLS, sorted, sortBy, arrow, totalPnl, realized, behavior,
-      entry, previewEntry, confirmEntry, load, fmt, money, cls }
+      entry, includedRows, previewEntry, confirmEntry, load, fmt, fmt4, money, cls }
   }
 }

@@ -97,11 +97,8 @@ def register_message_archive_routes(
         try:
             from application.message_archive import MessageArchiveService
             service = MessageArchiveService()
-            rows = service.list_messages(
+            rows, has_more = service.list_page(
                 from_date=from_date, to_date=to_date, offset=offset, limit=limit)
-            has_more = bool(service.list_messages(
-                from_date=from_date, to_date=to_date,
-                offset=max(0, offset) + len(rows), limit=1))
             response = agent_result({"status": "complete", "data": {
                 "rows": rows, "offset": offset, "limit": min(limit, 50),
                 "has_more": has_more}})
@@ -117,19 +114,18 @@ def register_message_archive_routes(
         try:
             from application.message_archive import MessageArchiveService
             service = MessageArchiveService()
-            rows = service.list_messages(from_date=from_date, to_date=to_date,
-                                         offset=offset, limit=limit)
-            details = [service.detail(row["message_id"]) for row in rows]
-            has_more = bool(service.list_messages(
-                from_date=from_date, to_date=to_date,
-                offset=max(0, offset) + len(rows), limit=1))
-            body = "".join(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
-                           for item in details if item is not None)
-            return StreamingResponse(iter((body.encode("utf-8"),)),
+            rows, has_more = service.list_page(
+                from_date=from_date, to_date=to_date, offset=offset, limit=limit)
+            details = service.iter_details([row["message_id"] for row in rows])
+            # Finish decryption before sending HTTP 200 so a bad key cannot turn
+            # into a truncated successful export. Keep only the encoded lines.
+            lines = [(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                     for item in details]
+            return StreamingResponse(iter(lines),
                                      media_type="application/x-ndjson",
                                      headers={"Cache-Control": "no-store",
                                               "Content-Disposition": "attachment; filename=message-archive.ndjson",
-                                              "X-Archive-Page-Count": str(len(details)),
+                                              "X-Archive-Page-Count": str(len(lines)),
                                               "X-Archive-Has-More": str(has_more).lower()})
         except Exception as exc:
             return agent_error(exc)

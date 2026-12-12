@@ -151,7 +151,6 @@ class SettlementEvidence:
         if sessions is None:
             sessions, _ = self.pending_sessions(through_day, baseline=baseline)
         result = {}
-        recorded_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
         historical = {day for day in sessions if day < through_day}
         examined = set()
         plan = self._recovery_plan(through_day, [baseline] if baseline else None)
@@ -186,6 +185,8 @@ class SettlementEvidence:
             now = day + "T16:30:00+08:00"
             result[day] = {}
             if due:
+                # Include facts acquired for this session, never ones observed after this replay.
+                recorded_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
                 result[day] = portfolios.advance(facts, now=now, recorded_at=recorded_at,
                                                  baselines=sorted(due))
                 # Only these ledgers could have moved. Re-read their positions

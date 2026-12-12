@@ -6,6 +6,8 @@ that the recipient's client displayed the message.
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import os
@@ -66,8 +68,12 @@ class MessageArchiveService:
     def _decrypt(self, value: str) -> str:
         return self.cipher.decrypt(value.encode("ascii")).decode("utf-8")
 
-    @staticmethod
-    def _refresh_status(cur: Any, message_id: str) -> None:
+    def _refresh_status(self, cur: Any, message_id: str) -> None:
+        if self.store._is_postgres:
+            # Concurrent receipts lock different delivery rows. Serialize only the
+            # parent rollup, then use a fresh statement snapshot after the wait.
+            cur.execute("SELECT message_id FROM notification_messages WHERE message_id=? "
+                        "FOR NO KEY UPDATE", (message_id,))
         cur.execute("""UPDATE notification_messages SET status=CASE
             WHEN NOT EXISTS(SELECT 1 FROM notification_deliveries d
                             WHERE d.message_id=notification_messages.message_id
@@ -199,11 +205,14 @@ class MessageArchiveService:
             cur = conn.cursor()
             cur.execute("""UPDATE notification_deliveries
                            SET status='sending',attempted_at=?
-                           WHERE delivery_id=? AND status='pending' AND attempted_at IS NULL""",
+                           WHERE delivery_id=? AND status='pending' AND attempted_at IS NULL
+                           RETURNING message_id""",
                         (self.clock().isoformat(timespec="seconds"), delivery_id))
-            started = int(cur.rowcount or 0) == 1
+            row = cur.fetchone()
+            if row:
+                self._refresh_status(cur, row[0])
             conn.commit()
-            return started
+            return row is not None
         except Exception:
             conn.rollback()
             raise
@@ -226,17 +235,15 @@ class MessageArchiveService:
             cur.execute("""UPDATE notification_deliveries
                            SET status=?,acknowledged_at=?,http_status=?,
                                provider_code=?,error_code=?,gateway_request_id=?
-                           WHERE delivery_id=? AND status='sending'""",
+                           WHERE delivery_id=? AND status='sending' RETURNING message_id""",
                         (status, self.clock().isoformat(timespec="seconds")
                          if status != "unknown" else None,
                          http_status, provider_code, error_code, gateway_request_id, delivery_id))
-            recorded = int(cur.rowcount or 0) == 1
-            if recorded:
-                cur.execute("SELECT message_id FROM notification_deliveries WHERE delivery_id=?",
-                            (delivery_id,))
-                self._refresh_status(cur, str(cur.fetchone()[0]))
+            row = cur.fetchone()
+            if row:
+                self._refresh_status(cur, row[0])
             conn.commit()
-            return recorded
+            return row is not None
         except Exception:
             conn.rollback()
             raise
@@ -246,6 +253,13 @@ class MessageArchiveService:
     def list_messages(self, *, from_date: str | None = None,
                       to_date: str | None = None, offset: int = 0,
                       limit: int = 20, include_title: bool = False) -> list[dict[str, Any]]:
+        return self.list_page(from_date=from_date, to_date=to_date, offset=offset,
+                              limit=limit, include_title=include_title)[0]
+
+    def list_page(self, *, from_date: str | None = None,
+                  to_date: str | None = None, offset: int = 0,
+                  limit: int = 20, include_title: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        """One ordered read supplies both the rendered rows and the next-page flag."""
         offset, limit = max(0, int(offset)), max(1, min(int(limit), 50))
         try:
             lower = date.fromisoformat(from_date or "0001-01-01")
@@ -276,57 +290,72 @@ class MessageArchiveService:
                            FROM notification_messages
                            {where}
                            ORDER BY {instant} DESC NULLS LAST,message_id DESC LIMIT ? OFFSET ?""",
-                        (*bounds, limit, offset))
+                        (*bounds, limit + 1, offset))
             fields = ("message_id", "source", "source_run_id", "category",
                       "original_sha256", "generated_at", "business_as_of",
                       "idempotency_key", "sensitivity", "version", "status")
-            return [dict(zip(fields, row), **({"title": self._decrypt(row[-1])} if include_title else {}))
-                    for row in cur.fetchall()]
+            rows = cur.fetchall()
+            return ([dict(zip(fields, row), **({"title": self._decrypt(row[-1])} if include_title else {}))
+                     for row in rows[:limit]], len(rows) > limit)
         finally:
             conn.close()
 
     def detail(self, message_id: str) -> dict[str, Any] | None:
         if not re.fullmatch(r"[0-9a-f]{32}", message_id or ""):
             raise ValueError("message_archive_id_invalid")
-        conn = self.store.connect()
-        try:
+        with closing(self.iter_details([message_id])) as rows:
+            return next(rows, None)
+
+    def iter_details(self, message_ids: list[str]) -> Generator[dict[str, Any], None, None]:
+        """Keep parent and delivery statuses in one snapshot, in bounded page-order batches."""
+        if not message_ids:
+            return
+        with closing(self.store.connect()) as conn:
             cur = conn.cursor()
-            cur.execute("""SELECT source,source_run_id,category,title_cipher,
-                                  original_cipher,original_sha256,generated_at,
-                                  business_as_of,idempotency_key,sensitivity,version,status
-                           FROM notification_messages WHERE message_id=?""", (message_id,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            cur.execute("""SELECT delivery_id,channel,target_label,final_body_cipher,
-                                  final_sha256,planned_at,attempted_at,acknowledged_at,
-                                  status,http_status,provider_code,error_code,
-                                  retry_of,fallback_from,version,
-                                  suppressed_count,last_suppressed_at,suppression_reason,gateway_request_id
-                           FROM notification_deliveries WHERE message_id=?
-                           ORDER BY channel""", (message_id,))
-            deliveries = []
-            for item in cur.fetchall():
-                deliveries.append({
-                    "delivery_id": item[0], "channel": item[1],
-                    "target_label": item[2], "final_body": self._decrypt(item[3]),
-                    "final_sha256": item[4], "planned_at": item[5],
-                    "attempted_at": item[6], "acknowledged_at": item[7],
-                    "status": item[8], "http_status": item[9],
-                    "provider_code": item[10], "error_code": item[11],
-                    "retry_of": item[12], "fallback_from": item[13],
-                    "version": item[14], "suppressed_count": item[15],
-                    "last_suppressed_at": item[16],
-                    "suppression_reason": item[17], "gateway_request_id": item[18],
-                })
-            return {
-                "message_id": message_id, "source": row[0],
-                "source_run_id": row[1], "category": row[2],
-                "title": self._decrypt(row[3]), "original_body": self._decrypt(row[4]),
-                "original_sha256": row[5], "generated_at": row[6],
-                "business_as_of": row[7], "idempotency_key": row[8],
-                "sensitivity": row[9], "version": row[10],
-                "status": row[11], "deliveries": deliveries,
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                        if self.store._is_postgres else "BEGIN")
+            for offset in range(0, len(message_ids), 10):
+                batch = message_ids[offset:offset + 10]
+                records = self._detail_batch(cur, batch)
+                for message_id in batch:
+                    if message_id in records:
+                        yield records[message_id]
+
+    def _detail_batch(self, cur: Any, batch: list[str]) -> dict[str, dict[str, Any]]:
+        placeholders = ",".join("?" for _ in batch)
+        cur.execute(f"""SELECT message_id,source,source_run_id,category,title_cipher,
+                               original_cipher,original_sha256,generated_at,
+                               business_as_of,idempotency_key,sensitivity,version,status
+                        FROM notification_messages WHERE message_id IN ({placeholders})""", batch)
+        records = {}
+        for row in cur.fetchall():
+            records[row[0]] = {
+                "message_id": row[0], "source": row[1], "source_run_id": row[2],
+                "category": row[3], "title": self._decrypt(row[4]),
+                "original_body": self._decrypt(row[5]), "original_sha256": row[6],
+                "generated_at": row[7], "business_as_of": row[8], "idempotency_key": row[9],
+                "sensitivity": row[10], "version": row[11], "status": row[12], "deliveries": [],
             }
-        finally:
-            conn.close()
+        if not records:
+            return {}
+        cur.execute(f"""SELECT delivery_id,channel,target_label,final_body_cipher,
+                               final_sha256,planned_at,attempted_at,acknowledged_at,
+                               status,http_status,provider_code,error_code,
+                               retry_of,fallback_from,version,suppressed_count,
+                               last_suppressed_at,suppression_reason,gateway_request_id,message_id
+                        FROM notification_deliveries WHERE message_id IN ({placeholders})
+                        ORDER BY message_id,channel""", batch)
+        for item in cur.fetchall():
+            records[item[-1]]["deliveries"].append({
+                "delivery_id": item[0], "channel": item[1],
+                "target_label": item[2], "final_body": self._decrypt(item[3]),
+                "final_sha256": item[4], "planned_at": item[5],
+                "attempted_at": item[6], "acknowledged_at": item[7],
+                "status": item[8], "http_status": item[9],
+                "provider_code": item[10], "error_code": item[11],
+                "retry_of": item[12], "fallback_from": item[13],
+                "version": item[14], "suppressed_count": item[15],
+                "last_suppressed_at": item[16],
+                "suppression_reason": item[17], "gateway_request_id": item[18],
+            })
+        return records

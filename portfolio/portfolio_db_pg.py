@@ -7,6 +7,7 @@
     portfolio_db.add_stock("000001", "平安银行", 12.5, 1000)
 """
 
+import math
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -375,7 +376,7 @@ class PortfolioDBPG:
                                      source=source, conn=conn, cur=cur)
                     added += 1
             conn.commit()
-        except Exception as e:
+        except Exception:
             conn.rollback()
             raise
         finally:
@@ -387,7 +388,7 @@ class PortfolioDBPG:
 
     def _normalize_trade(self, t: Dict):
         """把一条成交 dict 标准化;非法返回 None。"""
-        SELL = {'卖出', '卖', 'sell', 's', 'S', '减仓'}
+        from portfolio.trade_import_service import _trade_type, normalize_trade_time, TRADE_TIME_BASIS
         code = t.get('code') or t.get('股票代码') or t.get('symbol')
         qty = t.get('quantity') or t.get('数量') or t.get('qty')
         price = t.get('price') or t.get('价格') or t.get('成交价')
@@ -396,21 +397,23 @@ class PortfolioDBPG:
         code = str(code).strip()
         code = code.zfill(6) if code.isdigit() and len(code) <= 6 else code.upper()
         name = t.get('name') or t.get('股票名称') or t.get('股票简称')
-        raw = str(t.get('trade_type') or t.get('方向') or t.get('direction') or '买入').strip()
-        ttype = '卖出' if raw in SELL else '买入'
+        ttype = _trade_type(t.get('trade_type') or t.get('交易类型') or t.get('方向') or t.get('direction'))
+        if not ttype or isinstance(price, bool) or isinstance(qty, bool):
+            return None
         try:
             qty_num = float(qty)
             qty = int(qty_num)
             price = float(price)
         except (TypeError, ValueError, OverflowError):
             return None
-        if qty_num != qty or qty <= 0 or price <= 0:
+        if qty_num != qty or not 0 < qty <= 2_147_483_647 or not math.isfinite(price) or price <= 0:
             return None
-        amount = t.get('amount') or t.get('金额')
-        amount = float(amount) if amount not in (None, '') else round(qty * price, 2)
+        amount = t.get('amount', t.get('金额'))
         tt = t.get('trade_time') or t.get('成交时间') or t.get('日期') or t.get('date')
-        from portfolio.trade_import_service import normalize_trade_time, TRADE_TIME_BASIS
         try:
+            amount = float(amount) if amount not in (None, '') else round(qty * price, 4)
+            if not math.isfinite(amount) or amount <= 0:
+                return None
             tt = normalize_trade_time(tt)
         except (TypeError, ValueError, OverflowError):
             return None
@@ -430,10 +433,30 @@ class PortfolioDBPG:
                        ('decision_signal_id', 'decision_signal_id')):
             if t.get(cn) not in (None, '') and en not in extra:
                 extra[en] = t.get(cn)
+        for field in ('tax', 'commission'):
+            if field in extra:
+                try:
+                    fee = float(extra[field])
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if not math.isfinite(fee) or fee < 0:
+                    return None
+                extra[field] = fee
         extra['source'] = t.get('source') or 'import_trades'
         extra['trade_time_basis'] = TRADE_TIME_BASIS
         return {'code': code, 'name': name, 'ttype': ttype, 'qty': qty,
                 'price': price, 'amount': amount, 'tt': (str(tt) if tt else None), 'extra': extra}
+
+    def trade_execution_details(self, keys: List[str]) -> Dict[str, dict]:
+        """Verify that reused broker identifiers refer to the same fill."""
+        conn = get_conn()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""SELECT external_fingerprint, stock_code, trade_time, trade_type, quantity, price
+                               FROM trade_records WHERE external_fingerprint=ANY(%s)""", (keys,))
+                return {row['external_fingerprint']: dict(row) for row in cur}
+        finally:
+            conn.close()
 
     def existing_trade_execution_keys(
         self, keys: List[str], *, legacy_keys: Optional[List[tuple]] = None
@@ -488,6 +511,16 @@ class PortfolioDBPG:
             cur.close()
             conn.close()
 
+    def trade_batch_closed(self, batch_id: str, actor_id: str) -> bool:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT 1 FROM trade_import_batches WHERE batch_id=%s
+                               AND actor_id=%s AND status IN ('failed','abandoned')""", (batch_id, actor_id))
+                return cur.fetchone() is not None
+        finally:
+            conn.close()
+
     def stage_trade_import_batch(self, *, batch_id: str, actor_id: str,
                                  preview_hash: str, position_watermark: str,
                                  update_position: bool, rows: List[Dict]) -> None:
@@ -506,16 +539,14 @@ class PortfolioDBPG:
                 (batch_id, actor_id, bool(update_position), preview_hash,
                  position_watermark, len(rows)),
             )
-            for index, row in enumerate(rows, 1):
-                cur.execute(
-                    """INSERT INTO trade_import_rows
-                       (batch_id,row_number,external_fingerprint,normalized_payload,
-                        validation_status,error_codes)
-                       VALUES (%s,%s,%s,%s,'valid','[]'::jsonb)
-                       ON CONFLICT(batch_id,row_number) DO NOTHING""",
-                    (batch_id, index, row.get('external_fingerprint'),
-                     json.dumps(row, ensure_ascii=False)),
-                )
+            if cur.rowcount:
+                psycopg2.extras.execute_values(cur, """
+                    INSERT INTO trade_import_rows
+                        (batch_id,row_number,external_fingerprint,normalized_payload,validation_status,error_codes)
+                    VALUES %s""",
+                    [(batch_id, index, row['external_fingerprint'], json.dumps(row, ensure_ascii=False))
+                     for index, row in enumerate(rows, 1)],
+                    template="(%s,%s,%s,%s,'valid','[]'::jsonb)")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -602,10 +633,16 @@ class PortfolioDBPG:
                 params.append(status)
             params.append(max(1, min(200, int(limit))))
             cur.execute(
-                f"""SELECT batch_id,actor_id,status,update_position,preview_hash,
-                           position_watermark,row_count,created_at,confirmed_at,abandoned_at
-                    FROM trade_import_batches WHERE {' AND '.join(where)}
-                    ORDER BY created_at DESC LIMIT %s""",
+                f"""SELECT b.*, COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object('normalized_payload', r.normalized_payload)
+                                         ORDER BY r.row_number)
+                        FROM trade_import_rows r WHERE r.batch_id=b.batch_id
+                    ), '[]'::jsonb) AS rows
+                    FROM (SELECT batch_id,actor_id,status,update_position,preview_hash,
+                                 position_watermark,row_count,created_at,confirmed_at,abandoned_at
+                          FROM trade_import_batches WHERE {' AND '.join(where)}
+                          ORDER BY created_at DESC, batch_id DESC LIMIT %s) b
+                    ORDER BY b.created_at DESC, b.batch_id DESC""",
                 tuple(params),
             )
             return [dict(row) for row in cur.fetchall()]
@@ -639,16 +676,17 @@ class PortfolioDBPG:
         import hashlib
         import json
 
-        snapshot = {}
-        for code in sorted(set(codes)):
-            cur.execute(
-                "SELECT quantity,cost_price FROM portfolio_stocks WHERE code=%s FOR UPDATE",
-                (code,),
-            )
-            row = cur.fetchone()
+        codes = sorted(set(codes))
+        cur.execute("""SELECT code, quantity, cost_price FROM portfolio_stocks
+                       WHERE code=ANY(%s) ORDER BY code FOR UPDATE""", (codes,))
+        snapshot = {code: {'quantity': 0, 'cost_price': None} for code in codes}
+        for code, quantity, cost in cur.fetchall():
+            # The read-side preview omits cleared lots. A new purchase starts a fresh cost basis.
+            if quantity == 0:
+                continue
             snapshot[code] = {
-                'quantity': int((row[0] if row else 0) or 0),
-                'cost_price': (float(row[1]) if row and row[1] is not None else None),
+                'quantity': int(quantity or 0),
+                'cost_price': float(cost) if cost is not None else None,
             }
         payload = json.dumps(snapshot, sort_keys=True, separators=(',', ':'))
         return hashlib.sha256(payload.encode('utf-8')).hexdigest()
@@ -685,12 +723,20 @@ class PortfolioDBPG:
 
         imported = pos_updated = skipped = 0
         errors = []
+        batch_ids = sorted({n['extra']['import_batch_id'] for n in norm if n['extra'].get('import_batch_id')})
         conn = get_conn()
         cur = conn.cursor()
         try:
             if match_capture:
                 # Serialize overlapping captures, including when the stock has no position row yet.
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext('foliant.mobile.trade-capture'))")
+            elif batch_ids:
+                cur.execute("""SELECT status FROM trade_import_batches
+                               WHERE batch_id=ANY(%s) ORDER BY batch_id FOR UPDATE""", (batch_ids,))
+                # Batch IDs bind previews to their actor. A missing batch is not pending.
+                batches = cur.fetchall()
+                if len(batches) != len(batch_ids) or any(row[0] != 'staged' for row in batches):
+                    raise ValueError('trade_review_state_invalid')
             matched_ids = set()
             if update_position:
                 current_watermark = self._position_watermark(cur, [n['code'] for n in norm])
@@ -772,16 +818,15 @@ class PortfolioDBPG:
                         cur.execute('RELEASE SAVEPOINT _tr')
                     except Exception:
                         pass
-            batch_ids = sorted({
-                str(n['extra'].get('import_batch_id'))
-                for n in norm if n['extra'].get('import_batch_id')
-            })
-            for batch_id in batch_ids:
+            if batch_ids and not match_capture:
+                cur.execute("""UPDATE trade_import_rows r SET trade_record_id=t.id
+                               FROM trade_records t WHERE r.batch_id=ANY(%s)
+                               AND r.external_fingerprint=t.external_fingerprint""", (batch_ids,))
                 cur.execute(
                     """UPDATE trade_import_batches
                        SET status='confirmed',confirmed_at=NOW()
-                       WHERE batch_id=%s AND status='staged'""",
-                    (batch_id,),
+                       WHERE batch_id=ANY(%s) AND status='staged'""",
+                    (batch_ids,),
                 )
             conn.commit()
         except Exception as exc:
@@ -791,7 +836,8 @@ class PortfolioDBPG:
                 'failed': max(len(norm), 1),
                 'positions_updated': 0,
                 'errors': [str(exc) if str(exc) in {
-                    'trade_position_changed', 'trade_no_position', 'trade_oversell', 'capture_conflict'
+                    'trade_position_changed', 'trade_no_position', 'trade_oversell', 'capture_conflict',
+                    'trade_review_state_invalid'
                 } else f'trade_batch_failed:{type(exc).__name__}'],
             }
         finally:
@@ -906,11 +952,13 @@ class PortfolioDBPG:
                 return (new_q, (float(old_c) if old_c else None), new_q - old_q)
             raise ValueError('trade_no_position')
 
-    def daily_trade_cashflows(self, start=None, end=None):
+    def daily_trade_cashflows(self, start=None, end=None, *, position_only=False):
         """Net stock purchases by Shanghai date over (start, end], before any UI pagination."""
         from datetime import date, time, timedelta
 
         conditions = ["trade_type IN ('买入','卖出')"]
+        if position_only:
+            conditions.append("position_effect IS DISTINCT FROM 'record_only'")
         params = []
         for boundary, operator in ((start, ">="), (end, "<")):
             if boundary is not None:
@@ -928,10 +976,35 @@ class PortfolioDBPG:
         finally:
             conn.close()
 
+    def trade_revision(self) -> int:
+        """A backdated fill also changes the analysis cache key."""
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(MAX(id),0) FROM trade_records WHERE trade_type IN ('买入','卖出')")
+                return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    def iter_trade_history(self):
+        """Stream just the columns used for FIFO analysis, in chronological order."""
+        conn = get_conn()
+        try:
+            with conn.cursor(name='portfolio_fifo', cursor_factory=psycopg2.extras.DictCursor) as cur:
+                cur.execute("""SELECT stock_code AS code, stock_name AS name, trade_type, quantity, price,
+                                      trade_time AT TIME ZONE 'Asia/Shanghai' AS local_time
+                               FROM trade_records WHERE trade_type IN ('买入','卖出')
+                               ORDER BY stock_code,trade_time,id""")
+                for row in cur:
+                    yield {'code': row[0], 'name': row[1], 'trade_type': row[2],
+                           'quantity': row[3], 'price': row[4], 'trade_time': row[5]}
+        finally:
+            conn.close()
+
     def get_trades(self, code: Optional[str] = None, limit: int = 200, *, trade_id: Optional[int] = None,
                    before: Optional[Tuple[datetime, int]] = None, query: str = "",
                    from_time: datetime | None = None, until_time: datetime | None = None,
-                   trade_type: str | None = None) -> List[Dict]:
+                   trade_type: str | None = None, filter_created_at: bool = False) -> List[Dict]:
         """查询成交记录(真实买卖,trade_type in 买入/卖出),按时间倒序。"""
         conn = get_conn()
         cur = conn.cursor()
@@ -953,11 +1026,15 @@ class PortfolioDBPG:
             if trade_type is not None:
                 where.append("trade_type = %s")
                 params.append(trade_type)
+            if filter_created_at:
+                # Legacy created_at is UTC text. Current schemas store a native instant.
+                cur.execute("SET LOCAL TIME ZONE 'UTC'")
+            date_field = "created_at::timestamptz" if filter_created_at else "trade_time"
             if from_time is not None:
-                where.append("trade_time >= %s")
+                where.append(f"{date_field} >= %s")
                 params.append(from_time)
             if until_time is not None:
-                where.append("trade_time < %s")
+                where.append(f"{date_field} < %s")
                 params.append(until_time)
             if trade_id is not None:
                 where.append("id=%s")

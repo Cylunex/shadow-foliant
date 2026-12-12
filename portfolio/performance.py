@@ -149,7 +149,7 @@ def _flows_from_trades(start=None, end=None) -> Tuple[Optional[Dict[str, float]]
     try:
         from portfolio_db import portfolio_db
         daily = {day.isoformat(): float(amount)
-                 for day, amount in portfolio_db.daily_trade_cashflows(start, end)}
+                 for day, amount in portfolio_db.daily_trade_cashflows(start, end, position_only=True)}
         if any(not math.isfinite(amount) for amount in daily.values()):
             return None, None
         return daily, [(day, -amount) for day, amount in daily.items()]

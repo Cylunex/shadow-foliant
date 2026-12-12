@@ -1,11 +1,12 @@
 """Read-only weekly comparison of public, frozen research batches."""
 from collections import Counter, defaultdict
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta
 import json
 from math import isfinite
 from statistics import mean
 
-from application.market_prices import SHANGHAI, shanghai_instant
+from application.market_prices import SHANGHAI, last_closed_day, shanghai_instant
+from application.sql_time import instant_sql
 from application.weekly_paper_pair import KIND, evaluate_pair
 
 FORMAL = "formal_local_fusion_top15"
@@ -28,7 +29,8 @@ def _prices(symbols, labels, signal_day, earliest, cutoff, now, *, paper_id=None
             continue
         r = rows[0]
         evaluated = shanghai_instant(r["evaluated_at"])
-        if (not evaluated or evaluated > now or r["state"] != "matured" or not r["metric"] or r["value"] is None
+        if (not evaluated or evaluated > now or r["state"] != "matured" or not r["metric"]
+                or type(r["value"]) not in (float, int)
                 or not isfinite(r["value"]) or not r["entry"] or not r["exit"]
                 or r["entry"] < earliest or not signal_day < r["entry"] <= r["exit"] <= cutoff):
             continue
@@ -82,7 +84,7 @@ def _batch(run_id, day, capsule, records, labels, preparation, sessions, now):
     opened = shanghai_instant(capsule.get("earliest_execution_at"))
     if not opened or not locked or locked >= opened or capsule.get("recording_mode") != "contemporaneous":
         return {**row, "state": "late_or_backfilled"}
-    last_closed = now.date() if now.time() >= time(15) else now.date() - timedelta(days=1)
+    last_closed = last_closed_day(now)
     blind = _prices(seen, labels[BLIND], day, opened.date().isoformat(), last_closed.isoformat(), now, paper_id=record["object_id"])
     official = _prices(control, labels[FORMAL], day, opened.date().isoformat(), last_closed.isoformat(), now)
     row.update(blind=blind, formal=official)
@@ -96,21 +98,44 @@ def _batch(run_id, day, capsule, records, labels, preparation, sessions, now):
     return {**row, "state": "awaiting_window" if elapsed < HORIZON else "awaiting_labels"}
 
 
+def _matching_target(batch, target, capsule, now):
+    """A repeated packet or changed manifest must not inherit another pair's net return."""
+    if not target or not capsule or not batch.get("blind") or not batch.get("control_symbols"):
+        return False
+    recorded = shanghai_instant(target.get("recorded_at"))
+    opening = shanghai_instant(capsule.get("earliest_execution_at"))
+    published = shanghai_instant(capsule.get("published_at"))
+    return (recorded is not None and opening is not None and published is not None
+            and published <= recorded < opening and recorded <= now
+            and target.get("run_id") == batch["run_id"]
+            and shanghai_instant(target.get("entry_at")) == opening
+            and target.get("packet_id") == batch.get("packet_id")
+            and target.get("capsule_id") == capsule.get("capsule_id")
+            and target.get("manifest_id") == batch.get("manifest_id") == capsule.get("manifest_id")
+            and target.get("blind") == sorted(r["symbol"] for r in batch["reviews"])
+            and target.get("formal") == sorted(batch["control_symbols"]))
+
+
 def weekly_contribution(store, *, week_of=None, now=None):
     now = shanghai_instant(now) if now is not None else datetime.now(SHANGHAI)
+    if now is None:
+        raise ValueError("invalid_report_time")
     chosen = date.fromisoformat(week_of) if week_of else now.date()
     start = chosen - timedelta(days=chosen.weekday())
     if start > now.date():
         raise ValueError("future_week")
     end = min(start + timedelta(days=6), now.date())
+    closed = last_closed_day(now)
     conn = store.connect()
     try:
         cur = conn.cursor()
-        cur.execute("""SELECT r.run_id,r.selection_date,a.payload FROM selection_runs r
+        cur.execute("""SELECT r.run_id,r.selection_date,a.payload,COALESCE(r.published_at,r.created_at)
+            FROM selection_runs r
             LEFT JOIN selection_artifacts a ON a.run_id=CAST(r.run_id AS TEXT) AND a.artifact_type='decision_capsule'
-            WHERE r.publication_status='published' AND r.selection_date BETWEEN ? AND ?
+            WHERE r.status='success' AND r.publication_status='published' AND r.selection_date BETWEEN ? AND ?
             ORDER BY r.selection_date,r.run_id""", (start.isoformat(), end.isoformat()))
-        runs = {str(r): (str(d), _decode(c)) for r, d, c in cur.fetchall()}
+        runs = {str(r): (str(d), _decode(c)) for r, d, c, stamp in cur.fetchall()
+                if (published := shanghai_instant(stamp)) and published <= now}
         batches = []
         if runs:
             args = tuple(runs)
@@ -124,7 +149,8 @@ def weekly_contribution(store, *, week_of=None, now=None):
             packets = defaultdict(list)
             for raw, in cur.fetchall():
                 record = _decode(raw)
-                if record["packet"]["purpose"] == "independent_discovery":
+                created = shanghai_instant(record["packet"].get("created_at"))
+                if record["packet"]["purpose"] == "independent_discovery" and (not created or created <= now):
                     packets[str(record["packet"]["run_id"])].append(record)
             cur.execute(f"""SELECT object_id,payload FROM research_reliability_records
                 WHERE owner_id='research' AND kind='losna_preparation' AND object_id IN ({slots})
@@ -146,28 +172,37 @@ def weekly_contribution(store, *, week_of=None, now=None):
                 batches.append(_batch(run, day, capsule, packets[run], labels[run], prepared.get(run), sessions, now))
             cur.execute(f"""SELECT object_id,payload FROM research_reliability_records WHERE owner_id='research'
                 AND kind=? AND object_id IN ({slots}) AND revision=1""", (KIND, *args))
-            targets = {r: _decode(p) for r, p in cur.fetchall()}
-            fact_keys = sorted({t["entry_at"][:10] + ":" + s for t in targets.values() for s in t["blind"] + t["formal"]})
+            frozen = {r: _decode(p) for r, p in cur.fetchall()}
+            targets = {}
+            for batch in batches:
+                run = batch["run_id"]
+                target = frozen.get(run)
+                if _matching_target(batch, target, runs[run][1], now):
+                    targets[run] = target
+            fact_keys = sorted({t["entry_at"][:10] + ":" + s for t in targets.values()
+                                if t["entry_at"][:10] <= closed.isoformat() for s in t["blind"] + t["formal"]})
             facts = {}
             if fact_keys:
-                as_of_utc = now.astimezone(timezone.utc).isoformat()
                 placeholders = ",".join("?" for _ in fact_keys)
+                stamp = instant_sql("r.created_at", postgres=store._is_postgres)
+                newer = instant_sql("n.created_at", postgres=store._is_postgres)
+                as_of = instant_sql("?", postgres=store._is_postgres)
                 cur.execute(f"""SELECT r.object_id,r.payload FROM research_reliability_records r
-                    WHERE r.owner_id='research' AND r.kind='execution_fact' AND r.created_at<=? AND r.object_id IN ({placeholders})
+                    WHERE r.owner_id='research' AND r.kind='execution_fact' AND {stamp}<={as_of} AND r.object_id IN ({placeholders})
                     AND NOT EXISTS (SELECT 1 FROM research_reliability_records n WHERE n.owner_id=r.owner_id
-                        AND n.kind=r.kind AND n.object_id=r.object_id AND n.revision>r.revision AND n.created_at<=?)""",
-                            (as_of_utc, *fact_keys, as_of_utc))
+                        AND n.kind=r.kind AND n.object_id=r.object_id AND n.revision>r.revision AND {newer}<={as_of})""",
+                            (now.isoformat(), *fact_keys, now.isoformat()))
                 facts = {key: _decode(raw) for key, raw in cur.fetchall()}
             for batch in batches:
                 target = targets.get(batch["run_id"])
-                if target and shanghai_instant(target["recorded_at"]) <= now:
+                if target:
                     prefix = target["entry_at"][:10] + ":"
                     batch["paper_pair"] = evaluate_pair(target, {k[len(prefix):]: v for k, v in facts.items() if k.startswith(prefix)}, now)
         # Whole-account marks are context only. Never impute a paired net advantage.
         cur.execute("SELECT payload,updated_at FROM research_model_portfolios WHERE baseline='source:formal'")
         book = cur.fetchone()
-        available = book and shanghai_instant(book[1]) and shanghai_instant(book[1]) <= now
-        closed = now.date() if now.time() >= time(15) else now.date() - timedelta(days=1)
+        updated = shanghai_instant(book[1]) if book else None
+        available = updated and updated <= now
         ledger = _decode(book[0]) if available else {}
         through_day = min(end, closed).isoformat()
         history = [m for m in ledger.get("marks", []) if m["trade_date"] <= through_day]

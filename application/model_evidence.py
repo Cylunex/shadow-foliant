@@ -3,29 +3,42 @@
 An indicative NAV, missing calendar session or crossing policy version is not
 promotion evidence. No price-label fallback is permitted here.
 """
+from datetime import datetime
 import json
+from math import isfinite
+
 from analysis.research_governance import evidence_summary, rolling_validation
+from application.market_prices import SHANGHAI, last_closed_day, shanghai_instant
 from application.results import payload_hash
+
+
+def _verified_nav(row, policy_hash):
+    if (not row or row.get("status") != "verified" or row.get("policy_transition")
+            or row.get("data_class", "strict_observed_pit") != "strict_observed_pit"
+            or row.get("fusion_policy_hash", row.get("policy_hash")) != policy_hash):
+        return False
+    nav = row.get("net_asset_value")
+    try:
+        amount = float(nav)
+        return not isinstance(nav, bool) and amount > 0 and isfinite(amount)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _ledger_summary(*, name, ledger, baseline, calendar, policy_hash,
                     horizon_days, trials_attempted):
     marks = {row["trade_date"]: row for row in ledger.get("marks", [])}
     observations = []
-    for offset in range(horizon_days, len(calendar)):
-        window = calendar[offset - horizon_days:offset + 1]
-        paired = [book.get(day) for book in (marks, baseline) for day in window]
-        if not all(
-            row and row.get("status") == "verified"
-            and row.get("data_class") != "reconstructed_history"
-            and not row.get("policy_transition")
-            and row.get("fusion_policy_hash", row.get("policy_hash")) == policy_hash
-            and row.get("net_asset_value")
-            and float(row["net_asset_value"]) > 0
-            for row in paired
-        ):
+    # Overlapping windows share all but one date. Any gap resets both arms.
+    consecutive = 0
+    for offset, end in enumerate(calendar):
+        if not _verified_nav(marks.get(end), policy_hash) or not _verified_nav(baseline.get(end), policy_hash):
+            consecutive = 0
             continue
-        start, end = window[0], window[-1]
+        consecutive += 1
+        if consecutive <= horizon_days:
+            continue
+        start = calendar[offset - horizon_days]
         excess = (
             (float(marks[end]["net_asset_value"])
              / float(marks[start]["net_asset_value"]) - 1)
@@ -69,20 +82,31 @@ def _ledger_summary(*, name, ledger, baseline, calendar, policy_hash,
 def model_strategy_evidence(store, policy_hash, *, horizon_days=5):
     if type(horizon_days) is not int or not 1 <= horizon_days <= 20:
         raise ValueError("invalid_evidence_horizon")
+    now = datetime.now(SHANGHAI)
     conn = store.connect()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT baseline,payload FROM research_model_portfolios")
-        ledgers = {baseline: json.loads(raw) for baseline, raw in cur.fetchall()}
-        cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
-        calendar = [str(r[0]) for r in cur.fetchall()]
+        # Every trial counts, but unrelated books need not transfer full position histories.
+        cur.execute("""SELECT baseline, updated_at,
+                    CASE WHEN baseline='pit_only' OR baseline LIKE ? OR baseline LIKE ? OR baseline LIKE ?
+                    THEN payload END FROM research_model_portfolios ORDER BY baseline""",
+                    ("strategy:%", "source:%", "stratum:%"))
+        ledgers = {}
+        trial_count = 0
+        for name, stamp, raw in cur:
+            trial_count += 1
+            if raw is not None:
+                updated = shanghai_instant(stamp)
+                ledgers[name] = json.loads(raw) if updated and updated <= now else {}
+        baseline = {row["trade_date"]: row for row in ledgers.get("pit_only", {}).get("marks", [])}
+        calendar = []
+        if baseline:
+            through = min(max(baseline), last_closed_day(now).isoformat())
+            cur.execute("SELECT trade_date FROM research_trade_calendar WHERE trade_date BETWEEN ? AND ? "
+                        "ORDER BY trade_date", (min(baseline), through))
+            calendar = [str(r[0]) for r in cur.fetchall()]
     finally:
         conn.close()
-    baseline = {
-        row["trade_date"]: row
-        for row in ledgers.get("pit_only", {}).get("marks", [])
-    }
-    trial_count = max(1, len(ledgers))
     results = []
     for name, ledger in ledgers.items():
         if not name.startswith("strategy:"):
