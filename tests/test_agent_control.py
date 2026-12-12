@@ -182,7 +182,7 @@ class ScheduledDependencyTests(unittest.TestCase):
                                   side_effect=AssertionError('calendar must run on holidays')), \
                 mock.patch.object(jobs_hub, '_log_run') as log_run:
             sync_class.return_value.store.calendar_consensus.return_value = {
-                'ready': True, 'covered_provider_count': 2,
+                'ready': True, 'covered_provider_count': 2, 'latest_confirmed_open_date': today,
             }
             jobs_hub.task_research_calendar_refresh()
         sync_class.return_value.refresh_calendar_for_day.assert_called_once_with(today)

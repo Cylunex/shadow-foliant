@@ -189,7 +189,8 @@ def data_snapshot(**kwargs) -> Dict[str, Any]:
     report = cached_snapshot(**kwargs)
     now = datetime.now(A_SHARE_TIMEZONE)
     selected = str(kwargs.get("selection_date") or now.date().isoformat())
-    if selected == now.date().isoformat() and time(16) <= now.time() < time(18, 5):
+    if (not report.get("closed_session") and selected == now.date().isoformat()
+            and time(16) <= now.time() < time(18, 5)):
         report["postclose_acquisition"] = {
             "status": "pending_scheduled_sync", "ready": False,
             "scheduled_sync_at": now.replace(hour=18, minute=5, second=0, microsecond=0).isoformat(),
@@ -204,6 +205,27 @@ def selection_snapshot(**kwargs) -> Dict[str, Any]:
     if not kwargs.get("mode"):
         kwargs["mode"] = "preopen"
     return cached_snapshot(**kwargs)
+
+
+def research_snapshot(**kwargs) -> Dict[str, Any]:
+    """Check both the published morning decision and the latest due input data."""
+    selection = selection_snapshot(**kwargs)
+    data = data_snapshot(**kwargs)
+    if not data.get("ready"):
+        return {**data, "kind": "research", "selection_ready": bool(selection.get("ready"))}
+    return {**selection, "kind": "research", "data_ready": True,
+            "data_market_date": data.get("actual_market_date")}
+
+
+def refresh_closed_session(store, reference: str) -> dict:
+    """Re-evaluate both contexts after the calendar generation changes."""
+    reports = {}
+    for mode in ("postclose", "preopen"):
+        result = refresh_quality_report(store=store, selection_date=reference, mode=mode)
+        if not result.get("report_id"):
+            raise RuntimeError("quality_report_not_published")
+        reports[mode] = result["report_id"]
+    return reports
 
 
 def _report_key(store, selected, mode):
@@ -261,7 +283,11 @@ def refresh_quality_report(*, store=None, selection_date=None, mode=None):
 def cached_snapshot(*, store=None, selection_date=None, mode=None, require_selection=True):
     import json
     store = store or ResearchStore(ensure_schema=False)
-    selected = str(selection_date or date.today().isoformat())
+    today = datetime.now(A_SHARE_TIMEZONE).date().isoformat()
+    reference = store.closed_session_reference(today) if not selection_date else None
+    selected = str(selection_date or reference or today)
+    if reference and not mode:
+        mode = "preopen" if require_selection else "postclose"
     mode = mode or _default_mode(selected)
     key, identity = _report_key(store, selected, mode)
     conn = store.connect()
@@ -282,6 +308,9 @@ def cached_snapshot(*, store=None, selection_date=None, mode=None, require_selec
     if not 0 <= age <= 86400:
         return {"service": "shadow-foliant-research", "status": "stale", "ready": False,
                 "checks": {"quality_report_current": False}, "reason": "quality_report_expired"}
+    if reference:
+        report["closed_session"] = {"date": today, "reference_date": reference,
+                                    "historical_only": True}
     report["checks"] = dict(report["checks"])
     if not require_selection:
         report["checks"].pop("formal_selection", None)

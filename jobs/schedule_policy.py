@@ -39,6 +39,9 @@ MARKET_DATA_TIMES = {
     'closing_trade_plans': '20:20',
 }
 
+BENCHMARK_REFRESH_TIMES = ("18:25", "20:25")
+FUND_NAV_BACKFILL_TIMES = ("08:40", "12:35")
+
 DAILY_BACKTEST_RETRY_TIMES = ("20:35", "21:40", "22:40")
 # Keep CPU-heavy hindsight replay away from market hours and the 03:15 backup.
 REVISION_REPLAY_TIMES = tuple(f"{hour:02d}:{minute:02d}"

@@ -97,6 +97,35 @@ def run_timestamp(run: dict | None) -> float:
         return float("-inf")
 
 
+def scheduled_for_catalog(name: str, scheduled: dict, enabled: set[str]) -> dict | None:
+    """Resolve shared scheduler entries without changing the underlying run history."""
+    direct = scheduled.get(name)
+    if name == "daily_equity_exit_retry":
+        # Both slots call task_daily_equity_exit and share one delivery identity.
+        main = scheduled.get("daily_equity_exit")
+        if run_timestamp(main) > run_timestamp(direct):
+            return {**main, "reported_by": ["daily_equity_exit"]}
+    if name != "fund_premarket":
+        return direct
+
+    children = [key for key in ("fund_dca_reminder", "fund_valuation_signal") if key in enabled]
+    runs = [scheduled.get(key) for key in children]
+    if not runs or any(run_timestamp(r) <= run_timestamp(direct) for r in runs):
+        return direct
+    times = [run_timestamp(run) for run in runs]
+    if (max(times) - min(times) > 900
+            or len({datetime.fromtimestamp(t, SHANGHAI).date() for t in times}) != 1):
+        return direct
+    # Only a later complete set can supersede the wrapper's own exception.
+    failure = next((r for r in runs if r["status"] in FAILED_STATES), None)
+    latest = max(runs, key=run_timestamp)
+    status = failure["status"] if failure else (
+        "success" if all(r["status"] in {"success", "skipped"} for r in runs)
+        and any(r["status"] == "success" for r in runs) else latest["status"])
+    return {**latest, "job_name": name, "reported_by": children, "status": status,
+            "error": failure.get("error") if failure else None}
+
+
 def effective_task_run(task: dict) -> dict | None:
     manual, scheduled = task.get("manual_run"), task.get("last_run")
     if manual and manual.get("status") in {"queued", "running"}:

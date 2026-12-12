@@ -96,7 +96,8 @@ def _fetch_calendar_sources(start_date: str, end_date: str, *,
         "baostock": lambda: baostock.trade_calendar_evidence(start_date, end_date),
     }
     rolling_floor = date.today() - timedelta(days=370)
-    if fuyao_aicubes.available() and pd.Timestamp(start_date).date() >= rolling_floor:
+    if (fuyao_aicubes.available() and pd.Timestamp(start_date).date() >= rolling_floor
+            and pd.Timestamp(end_date).date() <= date.today()):
         calls["fuyao_aicubes"] = lambda: fuyao_aicubes.get_trade_calendar_evidence(
             start_date, end_date
         )
@@ -245,15 +246,25 @@ class ResearchSynchronizer:
                                    detail={"error_type": type(exc).__name__})
             raise
 
-    def sync_calendar(self, start_date: str, end_date: str) -> dict:
+    def sync_calendar(self, start_date: str, end_date: str, *, decision_day: Optional[str] = None) -> dict:
         """Build explicit evidence and require consensus from at least two sources."""
         start = pd.Timestamp(start_date).date().isoformat()
         end = pd.Timestamp(end_date).date().isoformat()
-        run_id = self.store.start_sync("consensus", "trade_calendar", end)
+        required = _iso_date(decision_day) if decision_day else end
+        if not start <= required <= end:
+            raise ValueError("calendar decision day outside requested range")
+        # Some providers reject an entire window that contains a future date.
+        # Validate historical and forward evidence separately. Only the
+        # decision day is mandatory for daily refresh, not the lookahead tail.
+        ranges = list(_calendar_chunks(start, required))
+        if required < end:
+            tomorrow = (date.fromisoformat(required) + timedelta(days=1)).isoformat()
+            ranges.extend(_calendar_chunks(tomorrow, end))
+        run_id = self.store.start_sync("consensus", "trade_calendar", required)
         try:
             provider_evidence = {}
             incomplete_chunks = []
-            for chunk_start, chunk_end in _calendar_chunks(start, end):
+            for chunk_start, chunk_end in ranges:
                 chunks, failures = _fetch_calendar_sources(chunk_start, chunk_end)
                 for provider, evidence in chunks.items():
                     if provider in exchange_holiday_notices.NOTICES and not evidence:
@@ -293,7 +304,7 @@ class ResearchSynchronizer:
             for provider, rows in provider_evidence.items():
                 for day, state in rows:
                     observations.setdefault(day, {})[provider] = bool(state)
-            target_states = observations.get(end, {})
+            target_states = observations.get(required, {})
             if len(target_states) < 2 or len(set(target_states.values())) != 1:
                 raise RuntimeError("independent trade calendar source unavailable or conflicting")
             confirmed = sorted(
@@ -315,7 +326,11 @@ class ResearchSynchronizer:
                 "provider_count": len(provider_evidence),
                 "confirmed_open_days": len(confirmed),
                 "disagreement_count": len(disagreements),
-                "coverage_through_date": end,
+                "coverage_through_date": max(
+                    day for day, states in observations.items()
+                    if len(states) >= 2 and len(set(states.values())) == 1
+                ),
+                "required_date": required,
                 "incomplete_chunk_count": len(incomplete_chunks),
             }
             self.store.finish_sync(
@@ -365,6 +380,7 @@ class ResearchSynchronizer:
                 return self.sync_calendar(
                     (day - timedelta(days=14)).isoformat(),
                     (day + timedelta(days=forward_days)).isoformat(),
+                    decision_day=day.isoformat(),
                 )
             except Exception as exc:
                 last_error = exc

@@ -307,6 +307,27 @@ def save_snapshot(snap_date: str) -> Optional[Dict]:
             'trade_watermark': current_trade_watermark}
 
 
+def snapshot_revision() -> str:
+    """Fingerprint the stored window used by the performance and benchmark readers.
+
+    Bind both cache tiers to committed data, including same-day replacements by
+    another worker. An older in-flight request can only populate its old key.
+    """
+    import hashlib
+
+    init_db()
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT snap_date, created_at, total_mv, total_cost, n_stocks,
+                              daily_mv_change, trade_watermark
+                       FROM stock_portfolio_snapshots ORDER BY snap_date DESC LIMIT 730""")
+        rows = [tuple(row) for row in cur.fetchall()]
+    finally:
+        conn.close()
+    return hashlib.sha256(json.dumps(rows, default=str).encode()).hexdigest()[:24]
+
+
 def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: bool = False) -> List[Dict]:
     if prepare:
         init_db()

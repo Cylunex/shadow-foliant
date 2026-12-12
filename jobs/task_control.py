@@ -777,11 +777,13 @@ def _catalog_runs():
 
 def enrich_task_catalog(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Attach the latest observations and identify the effective run for browser consumers."""
+    from jobs.task_health import scheduled_for_catalog
     scheduled_latest, manual_latest = _catalog_runs()
+    enabled = {task["name"] for task in tasks if task.get("enabled")}
     out = []
     for task in tasks:
         item = dict(task)
-        item['last_run'] = scheduled_latest.get(item.get('name'))
+        item['last_run'] = scheduled_for_catalog(item['name'], scheduled_latest, enabled)
         item['manual_run'] = manual_latest.get(item.get('name'))
         current = effective_task_run(item)
         item['effective_source'] = 'manual_run' if current and current is item['manual_run'] else 'last_run'
@@ -941,7 +943,7 @@ def agent_cockpit(recent_limit: int = 5, compact: bool = True, *, include_jobs: 
                 for job in jobs
             ]
         if health['failed_count']:
-            warn(f"{health['failed_count']} 个启用任务最近一次运行失败", 'recent_task_failures')
+            warn(f"{health['failed_count']} 个启用任务最近一次运行异常或未完成", 'recent_task_failures')
         if health['disabled_core']:
             warn(f"{len(health['disabled_core'])} 个核心任务已关闭", 'disabled_core_tasks')
     except Exception as exc:

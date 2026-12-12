@@ -1652,6 +1652,18 @@ class ResearchStore:
         finally:
             conn.close()
 
+    def closed_session_reference(self, day: str) -> Optional[str]:
+        """Prior open session only across an unbroken chain of verified closures."""
+        current = date.fromisoformat(_iso_date(day))
+        for offset in range(15):
+            cutoff = (current - timedelta(days=offset)).isoformat()
+            state = self.calendar_consensus(cutoff, inclusive=True)
+            if not state.get("ready"):
+                return None
+            if state.get("latest_confirmed_open_date") == cutoff:
+                return cutoff if offset else None
+        return None
+
     def expected_market_as_of(self, selection_date: str, *, inclusive: bool = False) -> Optional[str]:
         """Return the latest independently confirmed completed trading day."""
         consensus = self.calendar_consensus(selection_date, inclusive=inclusive)

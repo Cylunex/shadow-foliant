@@ -29,14 +29,37 @@ class LedgerRequest(BaseModel):
     expected_version: str | None = None
 
 
+def _nav_progress(overview):
+    """Show disclosure coverage separately from the current day's cash P&L."""
+    from data.research_store import ResearchStore
+    day = overview["as_of"]
+    store = ResearchStore(ensure_schema=False)
+    state = store.calendar_consensus(day, inclusive=True)
+    if not state.get("ready"):
+        return None
+    target = day if state.get("latest_confirmed_open_date") == day else store.closed_session_reference(day)
+    if not target:
+        return None
+    holdings = overview["holdings"]
+    covered = sum(target <= (row.get("nav_date") or "") <= day for row in holdings)
+    return {"target": target, "closed": target != day, "covered": covered,
+            "pending": len(holdings) - covered}
+
+
 @router.get("/workspace")
 def workspace():
     from fund import fund_service as service, fund_ledger as ledger
 
     def read():
         page = ledger.experiment_page()
+        overview = service.holdings_snapshot()
+        try:
+            overview["nav_progress"] = _nav_progress(overview)
+        except Exception:
+            # Calendar outages must not prevent reading holdings.
+            overview["nav_progress"] = None
         return {
-            "overview": service.holdings_snapshot(),
+            "overview": overview,
             "experiments": page["items"],
             "experiment_cursor": page["next_cursor"],
             "profiles": ledger.list_saved("profile"),

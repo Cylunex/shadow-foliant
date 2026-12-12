@@ -1797,7 +1797,22 @@ def _kline_index_baostock(code: str, period: str) -> pd.DataFrame:
     return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
 
-def index_kline(code: str, period: str = "3y", use_cache: bool = True, *, cache_only: bool = False) -> pd.DataFrame:
+def _covers_index_sessions(frame, required_dates) -> bool:
+    if not required_dates:
+        return True
+    if (not isinstance(frame, pd.DataFrame) or frame.empty
+            or not isinstance(frame.index, pd.DatetimeIndex) or frame.index.hasnans
+            or not {"Open", "Close"}.issubset(frame)):
+        return False
+    dates = frame.index.strftime("%Y-%m-%d")
+    prices = frame[["Open", "Close"]].apply(pd.to_numeric, errors="coerce")
+    return (not dates.has_duplicates and dates.max() == max(required_dates)
+            and set(required_dates).issubset(dates)
+            and bool(((prices > 0) & (prices < float("inf"))).all().all()))
+
+
+def index_kline(code: str, period: str = "3y", use_cache: bool = True, *,
+                cache_only: bool = False, required_dates=()) -> pd.DataFrame:
     """⭐ 指数历史日线(沪深300=000300/中证500=000905/中证A500=000510/创业板指=399006…)。
 
     2026-07-17 新增独立域,**指数取数别再走 kline()**:个股 kline 的 6 源链没有一个按指数
@@ -1812,7 +1827,7 @@ def index_kline(code: str, period: str = "3y", use_cache: bool = True, *, cache_
         try:
             if _os.path.isfile(cache_f) and (cache_only or _time.time() - _os.path.getmtime(cache_f) < _kline_ttl()):
                 df = pd.read_pickle(cache_f)
-                if isinstance(df, pd.DataFrame) and not df.empty:
+                if isinstance(df, pd.DataFrame) and not df.empty and _covers_index_sessions(df, required_dates):
                     return df
         except Exception:
             pass
@@ -1821,14 +1836,27 @@ def index_kline(code: str, period: str = "3y", use_cache: bool = True, *, cache_
     df = _route("index_kline",
                 [("baostock_idx", lambda: _kline_index_baostock(code, period)),
                  ("akshare_idx", lambda: _kline_index_akshare(code, period))],
-                empty=pd.DataFrame(), timeout=30)
+                empty=pd.DataFrame(), timeout=30,
+                accept=(lambda data: _covers_index_sessions(_sanitize_kline(data), required_dates))
+                if required_dates else None)
     df = _sanitize_kline(df)
+    if not _covers_index_sessions(df, required_dates):
+        return pd.DataFrame()
     if isinstance(df, pd.DataFrame) and not df.empty and use_cache:
+        import tempfile
         try:
             _os.makedirs(_KLINE_DIR, exist_ok=True)
-            df.to_pickle(cache_f)
-        except Exception:
-            pass
+            with tempfile.NamedTemporaryFile(dir=_KLINE_DIR, delete=False) as tmp:
+                pass
+            try:
+                df.to_pickle(tmp.name)
+                _os.replace(tmp.name, cache_f)
+            finally:
+                if _os.path.exists(tmp.name):
+                    _os.unlink(tmp.name)
+        except OSError:
+            if required_dates:
+                raise
     return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
 

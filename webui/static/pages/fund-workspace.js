@@ -13,7 +13,12 @@ export default {
     <div v-if="s.message" class="ok-msg">{{s.message}}</div>
     <div v-if="mode==='overview'" class="card">
       <h3>收益确认进度 <button class="ghost" @click="reload">刷新</button></h3>
-      <p v-if="s.workspace">{{s.workspace.overview.as_of}} · 已确认 {{s.workspace.overview.fresh_count}} / {{s.workspace.overview.total_count}} 只 · 已确认部分收益 {{money(s.workspace.overview.confirmed_daily_pnl)}}</p>
+      <p v-if="s.workspace?.overview.nav_progress">
+        {{s.workspace.overview.nav_progress.closed ? '休市 · 最近交易日' : '交易日'}}
+        {{s.workspace.overview.nav_progress.target}} · 净值已更新 {{s.workspace.overview.nav_progress.covered}} / {{s.workspace.overview.total_count}} 只
+        <span v-if="s.workspace.overview.nav_progress.pending"> · {{s.workspace.overview.nav_progress.pending}} 只待披露或核验</span>
+      </p>
+      <p v-if="s.workspace && !s.workspace.overview.nav_progress?.closed">{{s.workspace.overview.as_of}} · 已确认 {{s.workspace.overview.fresh_count}} / {{s.workspace.overview.total_count}} 只 · 已确认部分收益 {{money(s.workspace.overview.confirmed_daily_pnl)}}</p>
       <p v-if="s.workspace?.overview.investor_performance?.status==='ready'">已核验现金流收益 {{money(s.workspace.overview.investor_performance.net_profit)}} · 资金加权年化 {{pct(s.workspace.overview.investor_performance.annualized_irr)}}</p>
       <p class="sub">确认净值、盘中估值与成交净值分别记录。待披露基金不计入当日已确认收益。</p>
       <p v-if="pending.length">有 {{pending.length}} 笔定投待确认，请到“流水与计划”填写实际成交信息。</p>

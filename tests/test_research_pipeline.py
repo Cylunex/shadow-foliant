@@ -90,7 +90,7 @@ class SourceContractTest(unittest.TestCase):
         ) as refresh:
             result = syncer.refresh_calendar_for_day('2026-08-24')
         self.assertEqual(result['quality_status'], 'ok')
-        refresh.assert_called_once_with('2026-08-10', '2026-09-07')
+        refresh.assert_called_once_with('2026-08-10', '2026-09-07', decision_day='2026-08-24')
 
     def test_daily_sync_rejects_stale_calendar_cache(self):
         class Store:

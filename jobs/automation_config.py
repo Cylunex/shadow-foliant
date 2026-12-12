@@ -23,6 +23,7 @@ from datetime import datetime
 from typing import Dict, List, Any, Optional
 
 from db_compat import connect as db_connect, USE_POSTGRES
+from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES
 from jobs.schedule_policy import DAILY_BACKTEST_RETRY_TIMES, EVENING_TIMES, MARKET_DATA_TIMES, WEEKEND_TIMES
 
 _DB_PATH = _bootstrap.db_path('jobs_snapshots.db')
@@ -194,6 +195,12 @@ REGISTRY: Dict[str, Dict[str, Any]] = {
         'schedule': f"{MARKET_DATA_TIMES['research_data_sync']} 每交易日",
         'category': '数据', 'default': True, 'core': True,
         'description': '18:00复权因子完成后优先拉取全市场复权日线、估值和PIT财务；成功入库后更新正式选股1/3/5/10/20日后验',
+    },
+    'selection_benchmark_refresh': {
+        'cn': '选股复盘基准更新',
+        'schedule': '、'.join(BENCHMARK_REFRESH_TIMES) + ' 每日',
+        'category': '数据', 'default': True,
+        'description': '按双源交易日历更新沪深 300 日线。仅写入合格行情，已覆盖时跳过下载。',
     },
     'research_calendar_refresh': {
         'cn': '🗓️ 双源交易日历维护',
@@ -385,9 +392,9 @@ REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     'fund_nav_backfill': {
         'cn': '基金补齐迟到净值',
-        'schedule': '08:40 交易日',
+        'schedule': '、'.join(FUND_NAV_BACKFILL_TIMES) + ' 每日',
         'category': '基金', 'default': True,
-        'description': '有可核验的历史持仓和新净值时，更新前七天的部分盈亏',
+        'description': '休市日也核对上一交易日的披露，仅凭可核验的历史持仓和净值修正近 35 天的部分盈亏',
     },
     'fund_nav_refresh': {
         'cn': '🏦 基金：盘后净值入库',

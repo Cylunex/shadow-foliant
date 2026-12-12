@@ -32,6 +32,7 @@ import concurrent.futures
 from db_compat import connect as db_connect
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
+from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES
 from jobs.schedule_policy import DAILY_BACKTEST_RETRY_TIMES, EVENING_TIMES, MARKET_DATA_TIMES, REVISION_REPLAY_TIMES, WEEKEND_TIMES
 
 import schedule
@@ -1231,7 +1232,13 @@ def task_fund_nav_refresh(*, backfill_only=False):
     """🏦 盘后拉基金净值 + 计算基金单日总收益存表(开关 fund_nav_refresh,需手动开启)。"""
     from zoneinfo import ZoneInfo
     job = 'fund_nav_backfill' if backfill_only else 'fund_nav_refresh'
-    if _fund_gate('fund_nav_refresh'):
+    if backfill_only:
+        # Delayed disclosures can arrive on a closed day. Keep the trading-day
+        # workflow (snapshot, target checks and notifications) separate.
+        from automation_config import is_enabled
+        if not is_enabled(job) or not is_enabled('fund_nav_refresh'):
+            return
+    elif _fund_gate('fund_nav_refresh'):
         return
     started = datetime.now(ZoneInfo('Asia/Shanghai')).isoformat()
     snap_date = started[:10]
@@ -1246,9 +1253,14 @@ def task_fund_nav_refresh(*, backfill_only=False):
         from data.research_store import ResearchStore
         target_day = snap_date
         if backfill_only:
-            target_day = ResearchStore(ensure_schema=False).expected_market_as_of(
-                snap_date, inclusive=False,
-            )
+            store = ResearchStore(ensure_schema=False)
+            state = store.calendar_consensus(snap_date, inclusive=True)
+            target_day = None
+            if state.get('ready'):
+                if state.get('latest_confirmed_open_date') == snap_date:
+                    target_day = store.expected_market_as_of(snap_date, inclusive=False)
+                else:
+                    target_day = store.closed_session_reference(snap_date)
         if not target_day:
             detail = 'target_calendar_unavailable'
             _log_run(job, 'partial', error=detail, started_at=started,
@@ -1300,10 +1312,12 @@ def task_fund_nav_refresh(*, backfill_only=False):
             snapshot = (get_pnl(target_day) or {}) if target_day else {}
             total = snapshot.get('fund_total_count')
             fresh = snapshot.get('fund_fresh_count')
-            complete = not codes or (total is not None and fresh == total)
+            complete = not codes or (total is not None and fresh == total
+                                     and not gaps and attempted == len(pending))
             status = 'success' if complete else 'partial'
             detail = (f"nav_rows={saved} {progress} "
                       f"target={target_day} fresh={fresh}/{total} "
+                      f"awaiting_disclosure={sum(v == 'target_date_absent_at_source' for v in gaps.values())} "
                       f"corrected_dates={','.join(corrected) or 'none'}")
             save_fund_workspace('nav_backfill_diagnostics', target_day, {
                 'target': target_day, 'observed_at': started, 'source_gaps': gaps,
@@ -1857,6 +1871,7 @@ _TASK_HARD_TIMEOUTS: Dict[str, int] = {
     'fund_dca_reminder':         300,
     'fund_premarket':            900,    # E 合并:定投提醒(300) + 估值分位(300),串行给足
     'fund_target_check':         600,
+    'research_calendar_refresh': 1200,
     'fund_nav_refresh':          900,
     'fund_evening':              1200,   # B 合并:净值入库(900) + 止盈检查,串行给足
     'weekend_portfolio':         5400,   # F 合并:压力AI(快) + 周报(run_once 深度批量,筛选后排 ETF+Top-N 个股,
@@ -3956,20 +3971,57 @@ def _preopen_research_context(syncer, selection_date=None):
 def task_research_calendar_refresh():
     """Maintain same-day evidence even when market-data jobs skip a holiday."""
     job = 'research_calendar_refresh'
-    started = datetime.now().isoformat()
+    started = datetime.now(_RUN_TIMEZONE).isoformat()
     try:
         from data.research_sync import ResearchSynchronizer
-        day = datetime.now().strftime('%Y-%m-%d')
+        day = started[:10]
         syncer = ResearchSynchronizer()
         syncer.refresh_calendar_for_day(day)
         consensus = syncer.store.calendar_consensus(day, inclusive=True)
         if not consensus.get('ready'):
             raise RuntimeError('two_source_calendar_consensus_incomplete')
-        _log_run(job, 'success', error=f"date={day};providers={consensus['covered_provider_count']}",
-                 started_at=started, finished_at=datetime.now().isoformat(), notify=False)
+        detail = f"date={day};providers={consensus['covered_provider_count']}"
+        if consensus.get('latest_confirmed_open_date') != day:
+            reference = syncer.store.closed_session_reference(day)
+            if not reference:
+                raise RuntimeError('closed_session_reference_unavailable')
+            from core.research_health import refresh_closed_session
+            refresh_closed_session(syncer.store, reference)
+            detail += f";closed_session_reference={reference}"
+        _log_run(job, 'success', error=detail, started_at=started,
+                 finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
     except Exception as exc:
         _log_run(job, 'error', error=f'{type(exc).__name__}:calendar_refresh_failed',
                  started_at=started, finished_at=datetime.now().isoformat(), notify=False)
+
+
+def task_selection_benchmark_refresh():
+    """Maintain the review cache separately from formal selection and trading."""
+    from data.datahub import index_kline
+    from data.research_store import ResearchStore
+
+    job = 'selection_benchmark_refresh'
+    started = datetime.now(_RUN_TIMEZONE).isoformat()
+    today = started[:10]
+    store = ResearchStore(ensure_schema=False)
+    state = store.calendar_consensus(today, inclusive=True)
+    target = state.get('latest_confirmed_open_date') if state.get('ready') else None
+    if target and target != today:
+        target = store.closed_session_reference(today)
+    status, detail = 'partial', 'target_calendar_unavailable'
+    if target:
+        sessions = sorted(set(store.trade_days_through(target)[-250:]) | {target})
+        def read(*, cache_only):
+            return index_kline('000300', '2y', cache_only=cache_only, required_dates=sessions)
+        cached = read(cache_only=True)
+        if cached.empty:
+            read(cache_only=False)
+            cached = read(cache_only=True)
+        status = 'success' if not cached.empty else 'partial'
+        detail = f'target={target} required_sessions={len(sessions)} cached_rows={len(cached)}'
+    _log_run(job, status, error=detail, started_at=started,
+             finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
+    return {'status': status, 'error': detail}
 
 
 def task_research_data_sync():
@@ -7001,7 +7053,10 @@ def register_default_jobs():
                  task_a500_constituents_refresh)
     hub.register('morning_strategy',            '09:00', task_morning_strategy)
     # 基金盘前合并(2026-06-27):fund_dca_reminder(08:55)+fund_valuation_signal(09:05)→ 一条 fund_premarket
-    hub.register('fund_nav_backfill', '08:40', task_fund_nav_backfill)
+    for slot in FUND_NAV_BACKFILL_TIMES:
+        hub.register('fund_nav_backfill', slot, task_fund_nav_backfill)
+    for slot in BENCHMARK_REFRESH_TIMES:
+        hub.register('selection_benchmark_refresh', slot, task_selection_benchmark_refresh)
     hub.register('fund_premarket',              '08:55', task_fund_premarket)
     hub.register('iwencai_openapi_shadow_premarket', '09:05', task_iwencai_openapi_shadow_premarket)
 

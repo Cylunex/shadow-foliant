@@ -339,7 +339,7 @@ def readyz():
 @app.get("/research-readyz")
 def research_readyz():
     """Protected aggregate readiness for research data and selection outputs."""
-    from core.research_health import cached_snapshot as snapshot
+    from core.research_health import research_snapshot as snapshot
 
     try:
         payload = snapshot()
@@ -2020,13 +2020,19 @@ def portfolio_trade_records(code: str = "", ttype: str = "", days: int = 30):
         return _err(e)
 
 
+def _snapshot_cache(key, ttl, compute, *, keep):
+    from portfolio_snapshot import snapshot_revision
+
+    return _cache_or(f"{key}:{snapshot_revision()}", ttl, compute, keep=keep)
+
+
 @app.get("/api/portfolio/performance")
 def portfolio_performance():
     """组合绩效:TWR(时间加权)/XIRR(资金加权年化)/波动/最大回撤/夏普/盈亏归因。
     全用现成净值快照+成交记录,无外部行情拉取。Redis 缓存 10min。"""
     try:
         from performance import summary
-        return _ok(_cache_or("pf_perf:v3", 600, summary, keep=lambda v: isinstance(v, dict)))
+        return _ok(_snapshot_cache("pf_perf:v3", 600, summary, keep=lambda v: isinstance(v, dict)))
     except Exception as e:
         return _err(e)
 
@@ -2088,13 +2094,13 @@ def portfolio_optimize(codes: str = "", period: str = "6mo", method: str = ""):
 
 @app.get("/api/portfolio/benchmark")
 def portfolio_benchmark(code: str = "000300"):
-    """组合 vs 基准指数(默认沪深300)累计收益对比 + 超额。Redis 缓存 10min。"""
+    """组合 vs 基准指数(默认沪深300)累计收益对比 + 超额。完整结果按快照版本缓存 1 小时。"""
     try:
         from benchmark import compare
         # 指数历史拉取可能慢(akshare),12s 护栏不让页面卡死;成功结果缓存 1h(日级数据)
-        return _ok(_cache_or(f"pf_bench:v2:{code}", 3600,
+        return _ok(_snapshot_cache(f"pf_bench:v2:{code}", 3600,
                              lambda: _with_deadline(lambda: compare(code), 12, {"dates": [], "error": "timeout"}),
-                             keep=lambda v: isinstance(v, dict) and v.get("dates")))
+                             keep=lambda v: isinstance(v, dict) and v.get("comparison_status") == "complete"))
     except Exception as e:
         return _err(e)
 
@@ -2105,7 +2111,7 @@ def portfolio_montecarlo(horizon: int = 60):
     需拉重仓K线(已磁盘缓存)→20s护栏+缓存30min。"""
     try:
         from monte_carlo import simulate
-        return _ok(_cache_or(f"pf_mc:{horizon}", 1800,
+        return _ok(_snapshot_cache(f"pf_mc:{horizon}", 1800,
                              lambda: _with_deadline(lambda: simulate(horizon=horizon), 20, {"error": "timeout"}),
                              keep=lambda v: isinstance(v, dict) and not v.get("error")))
     except Exception as e:
