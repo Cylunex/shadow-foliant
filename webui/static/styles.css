@@ -174,3 +174,15 @@ table{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}th,td{
 .evidence-passage blockquote{margin:10px 0;white-space:pre-wrap;line-height:1.8}
 .evidence-editor small{display:block;color:var(--muted);line-height:1.6}
 @media(max-width:600px){.evidence-fields{grid-template-columns:1fr}.evidence-editor,.evidence-claim,.evidence-passage{padding:8px}.evidence-editor button{max-width:100%;white-space:normal}}
+
+.settlement{margin:18px 0;min-width:0}
+.settlement .section-head,.settlement-title,.settlement-pager,.settlement-values{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.settlement-books{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:8px}
+.settlement-book{padding:12px;background:var(--bg-soft);border:1px solid var(--line-soft);border-radius:12px;font-size:12px;overflow-wrap:anywhere;min-width:0}
+.settlement-title b{flex:1;min-width:100px}
+.settlement-book .list-meta{font-size:11px}
+.settlement-values{margin-top:8px;color:var(--txt-soft);font-size:11px}
+.settlement details{margin-top:10px;font-size:12px;color:var(--txt-soft)}
+.settlement summary{cursor:pointer;padding:4px 0;color:var(--accent)}
+.settlement-orders .table-wrap{max-height:320px}
+.settlement-pager{justify-content:center;margin-top:12px;font-size:12px;color:var(--muted)}

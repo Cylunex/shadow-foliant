@@ -133,12 +133,18 @@ class ModelPortfolios:
         finally:
             conn.close()
 
-    def advance(self, facts, *, now, recorded_at=None, baseline=None, report_existing_formal=False):
+    def advance(self, facts, *, now, recorded_at=None, baseline=None, baselines=None,
+                report_existing_formal=False):
         """One transaction advances all baselines under the same execution facts.
 
         A missed session is never filled at a later price. Unknown corporate
         actions leave NAV indicative and exclude it from promotion evidence.
         """
+        if baseline is not None and baselines is not None:
+            raise ValueError("ambiguous_portfolio_scope")
+        selected = [baseline] if baseline is not None else baselines
+        if selected is not None and not selected:
+            return {}
         conn = self.store.connect()
         timestamp = market_time(now)
         day = timestamp.date().isoformat()
@@ -152,9 +158,9 @@ class ModelPortfolios:
                 cur.execute("BEGIN IMMEDIATE")
             cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
             calendar = [str(row[0]) for row in cur.fetchall()]
-            cur.execute("SELECT baseline,payload FROM research_model_portfolios"
-                        + (" WHERE baseline=?" if baseline else "") + " ORDER BY baseline",
-                        (baseline,) if baseline else ())
+            scope = " WHERE baseline IN (" + ",".join("?" for _ in selected) + ")" if selected else ""
+            cur.execute("SELECT baseline,payload FROM research_model_portfolios" + scope + " ORDER BY baseline",
+                        tuple(selected or ()))
             for baseline, raw in cur.fetchall():
                 ledger = json.loads(raw)
                 if baseline.startswith("policyarm:") and len(ledger["marks"]) >= 120:

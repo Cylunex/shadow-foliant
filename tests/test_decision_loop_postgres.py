@@ -54,6 +54,8 @@ def test_native_migration_cas_model_ledger_and_holdout():
                 return "conflict"
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert sorted(pool.map(revise, [1, 2])) == ["conflict", "updated"]
+        assert journal.get_many("thesis_draft", ["600001"]) == {}
+        assert journal.get_many("thesis_draft", ["600001"], "fixture-owner")["600001"]["revision"] == 2
         for number in range(4):
             journal.enqueue("fixture", str(number), {"number": number})
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -107,7 +109,11 @@ def test_native_migration_cas_model_ledger_and_holdout():
         evaluated_at = execution_day + "T18:00:00+08:00"
         assert service.settle_models(facts, now=evaluated_at)
         assert not service.settle_models(facts, now=evaluated_at)
-        books = ModelPortfolios(store).advance(facts, now=evaluated_at)
+        portfolios = ModelPortfolios(store)
+        books = portfolios.advance(facts, now=evaluated_at, baselines=["fusion", "top5"])
+        assert set(books) == {"fusion", "top5"}
+        remaining = portfolios.advance(facts, now=evaluated_at)
+        assert remaining and not set(remaining).intersection(books)
         assert books["fusion"]["net_asset_value"] == books["top5"]["net_asset_value"]
         assert books["fusion"]["status"] == "verified"
         assert ModelPortfolios(store).advance(facts, now=evaluated_at) == {}

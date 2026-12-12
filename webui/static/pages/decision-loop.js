@@ -1,10 +1,11 @@
 import { reactive, onMounted } from 'vue'
 import { api, cls, fmt } from '../lib.js'
+import ModelSettlement from '../model-settlement.js'
 import WeeklyContribution from '../research-weekly.js'
 import { EvidenceDetails, EvidenceEditor, editorState, selectDraft, isSaved, hasChanges, resetEditor, saveDraft, lockDraft } from '../research-evidence.js'
 
 export default {
-  components: { WeeklyContribution, EvidenceDetails, EvidenceEditor },
+  components: { ModelSettlement, WeeklyContribution, EvidenceDetails, EvidenceEditor },
   template: `
   <section class="card" aria-label="研究决策闭环">
     <div class="section-head"><div><h2>研究 → 决策 → 验证</h2><p>选股名单、可成交模型与真实账户分开看；未成熟不代表零收益。</p></div>
@@ -22,23 +23,7 @@ export default {
         最早执行 {{s.data.capsule.earliest_execution_at||'等待交易日确认'}} · {{s.data.capsule.recording_mode==='contemporaneous'?'当时记录':'历史补算'}}</div>
       <div v-if="s.previous && s.previous!==s.data.capsule.capsule_id" class="notice">正式上下文已变化，旧行动预览需要重新计算。</div>
     </div></div>
-    <div class="table-wrap" v-if="s.data?.model_orders?.length"><table>
-      <thead><tr><th>独立批次模拟</th><th>执行状态</th><th>数量</th></tr></thead>
-      <tbody><tr v-for="r in s.data.model_orders" :key="r.baseline+r.state"><td>{{baseline(r.baseline)}}</td><td>{{status(r.state)}}</td><td>{{r.count}}</td></tr></tbody>
-    </table></div>
-    <div v-else class="empty-state">模型账本会从新版本发布后的正式选股开始累计。</div>
-    <div class="table-wrap" v-if="s.data?.model_books?.length"><table>
-      <thead><tr><th>连续模型账户</th><th>本月扣费后收益</th><th>本月最大回撤</th><th>核验进度</th></tr></thead>
-      <tbody><tr v-for="r in s.data.model_books" :key="r.baseline"><td>{{baseline(r.baseline)}}</td>
-        <td :class="cls(r.period_performance?.net_return_pct)">{{r.period_performance?.net_return_pct == null ? '不可核验' : percent(r.period_performance.net_return_pct)}}</td>
-        <td :class="cls(r.period_performance?.max_drawdown_pct)">{{r.period_performance?.max_drawdown_pct == null ? '不可核验' : percent(r.period_performance.max_drawdown_pct)}}</td>
-        <td>最近核验日 {{r.period_performance?.latest_verified_date ?? '—'}}
-          <div v-if="r.blocker">{{r.blocker.trade_date}} · {{bookBlocker(r.blocker.stage)}}</div>
-          <details v-if="r.blocker?.missing"><summary>查看缺失字段</summary>
-            <div v-for="(fields,symbol) in r.blocker.missing" :key="symbol">{{symbol}} · {{fields.join('、')}}</div>
-          </details>
-        </td></tr></tbody>
-    </table></div>
+    <model-settlement v-if="s.data" :books="s.data.model_books||[]" :orders="s.data.model_orders||[]" :status="status" />
     <div class="table-wrap" v-if="s.data?.experiments?.length"><table>
       <thead><tr><th>假设</th><th>状态</th><th>有效样本</th><th>净超额下界</th></tr></thead>
       <tbody><tr v-for="r in s.data.experiments" :key="r.trial_id"><td>{{hypothesis(r.hypothesis_id)}}</td><td>{{status(r.state)}}</td>
@@ -123,13 +108,12 @@ export default {
     const s=reactive({data:null,error:'',loading:false,previous:null,cash:'',allowAdd:false,previewing:false,plan:null,thesisMessage:'',privateCases:null,reviewNote:'',accountState:null,accountRows:'[]',accountPreview:null,accountMessage:''})
     const editor=reactive(editorState())
     const status=v=>({pending:'等待结果数据',draft:'调查草稿，尚未核实',interrupted:'调查中断，待人工复核',requires_evidence:'证据不足',settled:'已裁决',void:'已作废',filled:'模拟成交',partially_filled:'部分成交',unfilled:'未成交',expired:'已过期',registered:'已登记',evaluated:'已评估',failed:'失败留档',duplicate:'重复实验',budget_exhausted:'预算耗尽',retired:'已退役',applied:'已安排生效',no_change:'保持不变',rejected:'已拒绝',rolled_back:'已回滚'}[v]||v)
-    const baseline=v=>({fusion:'融合 TOP15',top5:'最终 TOP5',pit_only:'纯 PIT',without_satellite:'去本地五策略',without_timing:'去技术基因组',low_turnover:'低换手'}[v]||v)
     const bookName=v=>({signal:'信号价格后验',model:'模拟成交账本',account:'真实账户收益'}[v]||v)
     const hypothesis=v=>({earnings_quality:'盈利质量',capital_persistence:'资金持续性',trend_exhaustion:'趋势衰竭'}[v]||v)
     const percent=v=>v==null?'—':fmt(v)+'%'
     const action=v=>({hold:'不动',reduce:'减风险',add:'增持',replace:'替换'}[v]||v)
     const thesisStatus=v=>`${v?.conclusion==='contradicted'?'已有反证，需复查':'文字结论待核实'} · ${v?.freshness==='current'?'引用在有效期内':'引用已过期或尚未提供'}`
-    async function load(){s.loading=true;s.error='';try{s.previous=s.data?.capsule?.capsule_id;s.data=await api('/api/research/decision-loop')}catch(e){s.error='闭环数据暂不可用：'+e}finally{s.loading=false}}
+    async function load(){s.loading=true;s.error='';try{s.previous=s.data?.capsule?.capsule_id;s.data=await api('/api/research/decision-loop?compact=true')}catch(e){s.error='闭环数据暂不可用：'+e}finally{s.loading=false}}
     async function preview(){s.previewing=true;s.error='';try{const q=new URLSearchParams({allow_add:String(s.allowAdd)});if(s.cash!=='')q.set('available_cash',s.cash);s.plan=await api('/api/portfolio/action-plan?'+q)}catch(e){s.error='账户预览不可用：'+e}finally{s.previewing=false}}
     onMounted(load)
     async function saveThesis(){const saved=await saveDraft(editor,post);if(saved)await loadPrivate()}
@@ -141,13 +125,6 @@ export default {
     function selectFacts(preview){s.accountRows=JSON.stringify(preview.rows,null,2);s.accountPreview={...preview,input:s.accountRows};s.accountMessage='请核对以下 '+preview.rows.length+' 条记录后确认'}
     async function previewFacts(){try{s.accountPreview=await post('/api/portfolio/account-facts/preview',{rows:JSON.parse(s.accountRows)});s.accountMessage='预览 '+s.accountPreview.rows.length+' 条，尚未入账';s.accountPreview.input=s.accountRows}catch(e){s.accountMessage=String(e)}}
     async function confirmFacts(){if(!s.accountPreview)return;if(s.accountPreview.input!==s.accountRows){s.accountMessage='输入已变化，请重新预览';return}try{const r=await post('/api/portfolio/account-facts/confirm',{preview_id:s.accountPreview.object_id,confirm:true});s.accountMessage='已确认 '+r.count+' 条；未据此推算完整账户收益';s.accountPreview=null}catch(e){s.accountMessage=String(e)}}
-    const bookBlocker = stage => ({
-      target_pending: '调仓待处理',
-      original_session_required: '等待回放原定交易日',
-      execution_evidence: '缺原日成交依据',
-      earlier_close_required: '缺前序净值',
-      close_valuation: '缺收盘估值'
-    })[stage] || '等待结算'
-    return {s,status,baseline,bookName,bookBlocker,hypothesis,percent,action,thesisStatus,editor,editorState,selectDraft,isSaved,hasChanges,resetEditor,load,preview,cls,fmt,saveThesis,lockThesis,loadPrivate,previewFacts,confirmFacts,acknowledge,loadFacts,selectFacts}
+    return {s,status,bookName,hypothesis,percent,action,thesisStatus,editor,editorState,selectDraft,isSaved,hasChanges,resetEditor,load,preview,cls,fmt,saveThesis,lockThesis,loadPrivate,previewFacts,confirmFacts,acknowledge,loadFacts,selectFacts}
   }
 }

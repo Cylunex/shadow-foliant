@@ -88,10 +88,11 @@ def _historical_acquirer(archive):
         incoming, detail = historical_execution_session(day, symbols)
         records = {}
         gaps = {}
+        coverage_by_key = archive.repo.get_many("corporate_coverage", (f"{day}:{s}" for s in incoming))
         for symbol in sorted(symbols):
             fact = incoming.get(symbol)
             if fact:
-                coverage = archive.repo.get("corporate_coverage", f"{day}:{symbol}")
+                coverage = coverage_by_key.get(f"{day}:{symbol}")
                 if coverage:
                     fact["corporate_coverage"] = coverage
                     fact["corporate_action_unresolved"] = any(
@@ -185,13 +186,16 @@ def daily_decision_loop(store=None):
     except Exception as exc:
         corporate = {"status": "failed", "error_category": type(exc).__name__}
         errors.append({"component": "corporate_evidence", **corporate})
-    for key, fact in list(facts.items()):
-        coverage = archive.repo.get("corporate_coverage", f"{key[1]}:{key[0]}")
+    coverage_by_key = archive.repo.get_many("corporate_coverage", (f"{d}:{s}" for s, d in facts))
+    enriched = {}
+    for key, fact in facts.items():
+        coverage = coverage_by_key.get(f"{key[1]}:{key[0]}")
         if coverage:
             fact = {k: v for k, v in fact.items() if k not in {"object_id", "revision", "fact_hash", "symbol"}}
             fact = {**fact, "corporate_coverage": coverage,
                     "corporate_action_unresolved": bool(coverage.get("gaps"))}
-            facts[key] = archive.record(key[0], key[1], fact)
+            enriched[key] = fact
+    facts.update(archive.record_many(enriched))
     settled = service.settle_models(facts, now=now.isoformat())
     model_books = portfolios.advance(facts, now=now.isoformat(),
                                      report_existing_formal=True,
@@ -209,8 +213,10 @@ def daily_decision_loop(store=None):
         reliability = {"status": "failed", "error_category": type(exc).__name__}
         errors.append({"component": "research_reviews", **reliability})
     remaining, calendar_unresolved = archive.pending_sessions(day)
-    pending_day = min(remaining, default=None)
-    waiting_books = sum(row.get("status") == "waiting_data" for row in model_books.values())
+    waiting = [row.get("blocker") or {} for row in model_books.values() if row.get("status") == "waiting_data"]
+    # A book may lack a closing mark even after all its orders are settled.
+    pending_day = min([*remaining, *(b["trade_date"] for b in waiting if b.get("trade_date"))], default=None)
+    waiting_books = len(waiting)
     formal_nav = {book: {key: model_books[book][key] for key in (
         "trade_date", "status", "first_unverified_action_date", "first_unverified_action", "missing_action_symbols")
         if key in model_books[book]} for book in FORMAL_BOOKS if book in model_books}

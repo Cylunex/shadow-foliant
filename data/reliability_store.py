@@ -70,6 +70,29 @@ class ReliabilityStore:
         finally:
             conn.close()
 
+    def get_many(self, kind, identities, owner="research"):
+        """Read the latest revision per identity, respecting the same scope as get()."""
+        keys = sorted(set(identities))
+        if not keys:
+            return {}
+        result = {}
+        conn = self.store.connect()
+        try:
+            cur = conn.cursor()
+            for offset in range(0, len(keys), 500):
+                batch = keys[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur.execute("SELECT object_id,payload,revision FROM research_reliability_records "
+                            "WHERE kind=? AND owner_id=? "
+                            f"AND object_id IN ({placeholders}) ORDER BY revision DESC",
+                            (kind, owner, *batch))
+                for identity, raw, revision in cur.fetchall():
+                    if identity not in result:
+                        result[identity] = {**json.loads(raw), "revision": revision}
+            return result
+        finally:
+            conn.close()
+
     @staticmethod
     def append(cur, kind, identity, owner, value, previous=None):
         if not owner or not identity:

@@ -16,6 +16,38 @@ def browser_errors(fn):
     return checked
 
 
+def compact_dashboard(data):
+    """Project only the columns rendered in the browser, leaving the full contract intact."""
+    def fields(row, names):
+        return {name: row[name] for name in names.split() if name in row}
+
+    cases = data.get("research_cases") or {}
+    compact = fields(data, "schema_version scope context_diff policy_timeline research_budget model_orders books")
+    compact["research_cases"] = {
+        section: [fields(item, names) for item in cases.get(section) or []]
+        for section, names in (
+            ("cases", "symbol name questions"),
+            ("attention_top5", "object_id review symbol title event_id"),
+            ("investigations", "object_id symbol status summary missing"),
+        )
+    }
+    compact["capsule"] = fields(data["capsule"], "capsule_id market_as_of published_at "
+                                "earliest_execution_at recording_mode") if data.get("capsule") else None
+    compact["experiments"] = [
+        {**fields(item, "trial_id hypothesis_id state"),
+         "evidence": fields(item.get("evidence") or {}, "effective_samples conservative_lower_bound_pct")}
+        for item in data.get("experiments") or []
+    ]
+    compact["model_books"] = [
+        {**fields(book, "baseline blocker pending_targets"),
+         "latest": fields(book.get("latest") or {}, "trade_date status data_class"),
+         "period_performance": fields(book.get("period_performance") or {},
+                                      "latest_verified_date net_return_pct max_drawdown_pct")}
+        for book in data.get("model_books") or []
+    ]
+    return compact
+
+
 def register_decision_loop_routes(app, *, agent_result, agent_error, browser_ok):
     def result(value, summary, resource):
         from application.results import provenance, tool_result
@@ -25,9 +57,10 @@ def register_decision_loop_routes(app, *, agent_result, agent_error, browser_ok)
                             data=value, model_payload=value), max_bytes=131072)
 
     @app.get("/api/research/decision-loop")
-    def browser_loop():
+    def browser_loop(compact: bool = False):
         from application.decision_loop import DecisionLoopService
-        return browser_ok(DecisionLoopService().dashboard())
+        data = DecisionLoopService().dashboard()
+        return browser_ok(compact_dashboard(data) if compact else data)
 
     @app.get("/api/research/weekly-contribution")
     @browser_errors
