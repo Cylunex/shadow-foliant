@@ -79,16 +79,24 @@ class ReliabilityStore:
         conn = self.store.connect()
         try:
             cur = conn.cursor()
+            # Seek backwards in the (kind, object_id, owner_id, revision) primary
+            # key for each requested object. SQLite lacks LATERAL, so look up
+            # just the winning rowid in its covering index before reading payload.
+            latest = ("FROM research_reliability_records WHERE kind=? "
+                      "AND object_id=w.object_id AND owner_id=? ORDER BY revision DESC LIMIT 1")
+            if self.store._is_postgres:
+                query = ("SELECT w.object_id,r.payload,r.revision FROM wanted w "
+                         f"CROSS JOIN LATERAL (SELECT payload,revision {latest}) r")
+            else:
+                query = ("SELECT r.object_id,r.payload,r.revision FROM wanted w "
+                         "JOIN research_reliability_records r "
+                         f"ON r.rowid=(SELECT rowid {latest})")
             for offset in range(0, len(keys), 500):
                 batch = keys[offset:offset + 500]
-                placeholders = ",".join("?" for _ in batch)
-                cur.execute("SELECT object_id,payload,revision FROM research_reliability_records "
-                            "WHERE kind=? AND owner_id=? "
-                            f"AND object_id IN ({placeholders}) ORDER BY revision DESC",
-                            (kind, owner, *batch))
+                values = ",".join("(?)" for _ in batch)
+                cur.execute(f"WITH wanted(object_id) AS (VALUES {values}) {query}", (*batch, kind, owner))
                 for identity, raw, revision in cur.fetchall():
-                    if identity not in result:
-                        result[identity] = {**json.loads(raw), "revision": revision}
+                    result[identity] = {**json.loads(raw), "revision": revision}
             return result
         finally:
             conn.close()
@@ -161,19 +169,21 @@ class ReliabilityStore:
             scope += " AND work_id=?"
             params += (work_id,)
         if symbols is not None:
+            symbols = tuple(symbols)
             if not symbols:
                 return []
             scope += f" AND {field('symbol')} IN ({','.join('?' for _ in symbols)})"
-            params += tuple(symbols)
+            params += symbols
         with self.transaction() as cur:
             cur.execute("SELECT work_id,payload,attempts FROM research_reliability_work "
                         "WHERE kind=? AND state='pending' AND available_at<=? AND attempts<?"
                         f"{scope} ORDER BY attempts,priority,updated_at,work_id LIMIT ?",
                         (*params, limit))
             rows = cur.fetchall()
-            for identity, _, _ in rows:
+            if rows:
+                placeholders = ",".join("?" for _ in rows)
                 cur.execute("UPDATE research_reliability_work SET attempts=attempts+1,available_at=?,updated_at=? "
-                            "WHERE work_id=?", (later, now, identity))
+                            f"WHERE work_id IN ({placeholders})", (later, now, *(row[0] for row in rows)))
             return [{**json.loads(p), "work_id": i, "attempt": a + 1} for i, p, a in rows]
 
     def finish(self, identity, *, state="complete"):

@@ -1,5 +1,5 @@
-import { reactive, computed, onMounted } from 'vue'
-import { api, zh, cell, useSort } from '../lib.js'
+import { reactive, computed, onMounted, onUnmounted } from 'vue'
+import { api, latestRead, zh, cell, useSort } from '../lib.js'
 
 const TABS = [
   { k: 'flash', t: '财经快讯' }, { k: 'hot', t: '热门题材' },
@@ -64,31 +64,28 @@ export default {
     const m = reactive({ data: [], code: '600519', date: '', dates: [], err: '', loading: false })
     const cur = reactive({ v: 'flash' })
     const senti = reactive({ index: null, class: '', positive: 0, negative: 0, total_news: 0 })
-    async function loadSentiment() {
-      try { const s = await api('/api/market/news-sentiment'); Object.assign(senti, s) } catch (e) {}
-    }
+    const readSentiment = latestRead(senti, {index:null}, result => result)
     const mai = reactive({ text: '', provider: '', err: '', loading: false })
-    async function runAi() {
-      mai.loading = true; mai.err = ''
-      const url = cur.v === 'inst' ? '/api/market/lhb-ai' : '/api/market/news-ai'
-      try { const r = await api(url); if (r.error) { mai.err = r.error } else { mai.text = r.analysis; mai.provider = r.provider } }
-      catch (e) { mai.err = '' + e } finally { mai.loading = false }
+    const readAi = latestRead(mai, {text:'', provider:''}, result =>
+      result.error ? {err:result.error} : {text:result.analysis, provider:result.provider})
+    function runAi() {
+      return readAi(cur.v === 'inst' ? '/api/market/lhb-ai' : '/api/market/news-ai')
     }
     const rows = computed(() => Array.isArray(m.data) ? m.data : [])
     const cols = computed(() => rows.value.length ? Object.keys(rows.value[0]) : [])
     const dated = computed(() => DATED.has(cur.v))
-    const { sortBy, arrow, sorted } = useSort(() => rows.value, '', 1)
+    const { sort, sortBy, arrow, sorted } = useSort(() => rows.value, '', 1)
 
-    async function ensureDates() {
-      if (m.dates.length) return
-      try {
-        m.dates = await api('/api/market/trade-dates') || []
-        if (m.dates.length && !m.date) m.date = m.dates[0]
-      } catch (e) {}
-    }
-    async function load(url) {
-      m.loading = true; m.err = ''; m.data = []
-      try { m.data = await api(url) || [] } catch (e) { m.err = '' + e } finally { m.loading = false }
+    const load = latestRead(m, {data:[]}, data => ({data:data || []}))
+    let dateRequest, revision = 0
+    function ensureDates() {
+      if (!dateRequest) {
+        dateRequest = api('/api/market/trade-dates').then(dates => {
+          m.dates = dates || []
+          if (m.dates.length && !m.date) m.date = m.dates[0]
+        }).catch(() => {}).finally(() => { dateRequest = null })
+      }
+      return dateRequest
     }
     function urlFor(k) {
       if (k === 'flash') return '/api/market/news'
@@ -98,15 +95,31 @@ export default {
       return null
     }
     async function go(k) {
+      if (cur.v === k && m.loading) return
+      const current = ++revision
+      if (cur.v !== k) {
+        sort.k = ''
+        readAi()
+      }
       cur.v = k
-      if (DATED.has(k)) await ensureDates()
-      const u = urlFor(k)
-      if (u) load(u); else m.data = []   // news 需输代码
-      if (k === 'flash') loadSentiment()
+      readSentiment(k === 'flash' ? '/api/market/news-sentiment' : null)
+      if (DATED.has(k) && !m.dates.length) {
+        load()
+        m.loading = true
+        await ensureDates()
+        if (current !== revision) return
+      }
+      return load(urlFor(k))
     }
-    function reload() { const u = urlFor(cur.v); if (u) load(u) }
-    function loadNews() { load('/api/market/news/' + m.code) }
-    onMounted(() => { load(urlFor('flash')); loadSentiment() })
+    function reload() { return load(urlFor(cur.v)) }
+    function loadNews() { return load('/api/market/news/' + encodeURIComponent(m.code.trim())) }
+    onMounted(() => go('flash'))
+    onUnmounted(() => {
+      ++revision
+      load()
+      readAi()
+      readSentiment()
+    })
     return { m, senti, mai, runAi, tabs: TABS, cur: computed(() => cur.v), dated, rows, cols, sorted, sortBy, arrow, go, reload, loadNews, zh, cell }
   }
 }

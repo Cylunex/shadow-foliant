@@ -61,6 +61,10 @@ def eod_model_metrics(detail: str) -> dict:
 
 
 def scheduled_outcome(run: dict) -> dict:
+    if run.get("status") == "success" and (run.get("error") or "").lower().startswith("degraded "):
+        run = {**run, "status": "degraded"}
+    if run.get("status") == "error" and (run.get("error") or "").startswith("execution_timeout:"):
+        run = {**run, "status": "timeout"}
     if run.get("job_name") == "daily_pnl_snapshot":
         # Older runs logged success whenever a row was saved, even for partial NAVs.
         match = re.search(r"\bfund=(\d+)/(\d+)/", run.get("error") or "")

@@ -112,9 +112,6 @@ def _llm_batch(summaries: List[Dict[str, Any]], names: Dict[str, str]) -> Dict[s
     return out
 
 
-_DIR_ACTION = {'强烈看多': 'buy', '看多': 'add', '中性': 'hold', '看空': 'avoid'}
-
-
 def run_research_digest(codes: List[str], days: int = 10, max_llm: int = 24,
                         record_signals: bool = True) -> Dict[str, Any]:
     """对 codes 拉近 days 天研报 → 规则摘要 + AI 解读 → 强看多写决策信号。返回 {ok, items, text, summary}。"""
@@ -150,7 +147,6 @@ def run_research_digest(codes: List[str], days: int = 10, max_llm: int = 24,
         code = s['code']
         v = llm.get(code, {})
         direction = v.get('direction', '中性')
-        action = _DIR_ACTION.get(direction, 'hold')
         it = {'code': code, 'name': names.get(code, ''), 'n_reports': s['n'],
               'direction': direction, 'logic': v.get('logic', ''),
               'implied_upside_pct': s['implied_upside_pct'], 'ratings': s['ratings']}

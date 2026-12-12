@@ -1,9 +1,67 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, call, patch
 
+import _bootstrap  # noqa: F401
 import datahub
+
+
+def test_invalid_prices_recover_only_missing_symbols_and_partial_batches_do_not_stick(monkeypatch):
+    from data.sources import sina
+
+    for source in ("fuyao", "zzshare", "eltdx", "tdx_python", "easy_tdx", "mairui", "moma"):
+        monkeypatch.setattr(datahub, f"_{source}_available", lambda: False)
+    monkeypatch.setattr("data.provider_governor.provider_slot", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(datahub, "_STATS", {})
+    monkeypatch.setattr(datahub, "_CACHE_ON", True)
+    monkeypatch.setattr(datahub, "_name_remember", lambda rows: None)
+    cache = {}
+    monkeypatch.setattr(datahub, "_cache_get", lambda key, ttl: cache.get(key))
+    monkeypatch.setattr(datahub, "_cache_put", lambda key, rows, ttl: cache.__setitem__(key, rows))
+    adapter = Mock()
+    adapter.get_quotes.return_value = {
+        "600001": {"price": 10, "quote_time": "2026-10-20T10:00:00+08:00"},
+        "600002": {"price": 0}, "600003": {"price": float("nan")},
+        "600004": {"price": True}, "600005": {"price": float("inf")}, "600006": {"name": "丙"},
+    }
+    monkeypatch.setattr(datahub, "_adapter", lambda: adapter)
+    fallback = Mock(return_value={"600001": {"price": 20}, "sh600002": {"price": 9}})
+    monkeypatch.setattr(datahub, "_quotes_tencent", fallback)
+    monkeypatch.setattr(datahub, "_quotes_eastmoney", lambda codes: {})
+    monkeypatch.setattr(sina.C, "throttle", lambda *a: None)
+    monkeypatch.setattr(sina.C, "http_get_text", lambda *a, **kw: 'var hq_str_sh600003="丙,0,9,0,0,0,0,0,0,0";')
+    adapter.get_quotes_sina.side_effect = sina.quotes
+
+    codes = ["600001", "sh600002", "600003", "600004", "600005", "600006", "600006"]
+    result = datahub.quotes(codes)
+    assert set(result) == {"600001", "600002"}
+    assert result["600001"]["price"] == 10 and result["600001"]["quote_time_source"] == "provider"
+    assert result["600002"]["source"] == "tencent"
+    assert fallback.call_args_list == [call(["600002", "600003", "600004", "600005", "600006"])]
+    assert not cache
+    adapter.get_quotes.return_value = {f"60000{i}": {"price": str(i)} for i in range(1, 7)}
+    first = datahub.quotes(codes)
+    assert len(first) == 6 and first["600001"]["price"] == 1
+    first["600001"]["price"] = 0
+    second = datahub.quotes(codes=iter(codes[:-1]))
+    assert len(second) == 6 and second["600001"]["price"] == 1
+    second["600001"]["position"] = 42
+    assert "position" not in datahub.quotes(codes)["600001"]
+    assert adapter.get_quotes.call_count == 2
+
+
+def test_quote_budget_never_rounds_remaining_time_up_to_a_second(monkeypatch):
+    for source in ("fuyao", "zzshare", "eltdx", "tdx_python", "easy_tdx", "mairui", "moma"):
+        monkeypatch.setattr(datahub, f"_{source}_available", lambda: False)
+    monkeypatch.setenv("DATAHUB_QUOTES_BUDGET_SECONDS", "5")
+    monkeypatch.setattr(datahub, "_time", Mock(monotonic=Mock(side_effect=[100, 104.75, 105])))
+    route = Mock(return_value={})
+    monkeypatch.setattr(datahub, "_route", route)
+    assert datahub.quotes(["600001"], use_cache=False) == {}
+    assert route.call_count == 1
+    assert route.call_args.kwargs["timeout"] == 0.25
 
 
 def test_partial_provider_batch_continues_for_missing_fund_and_preserves_batch_time():

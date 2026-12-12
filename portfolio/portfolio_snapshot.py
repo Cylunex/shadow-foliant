@@ -11,6 +11,7 @@ import sys
 import json
 import math
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import List, Dict, Optional
 
@@ -90,23 +91,6 @@ def _init_db_once():
         conn.close()
 
 
-def _net_trade_flow(after_date: str, upto_date: str) -> float:
-    """(after_date, upto_date] 区间真实成交净流入(买入+ / 卖出-),来自 trade_records 成交行。
-    走 portfolio_db.get_trades(两后端同构);无记录/异常返回 0(不影响快照主流程)。"""
-    try:
-        from portfolio_db import portfolio_db
-        flow = 0.0
-        for t in (portfolio_db.get_trades(limit=1000) or []):
-            d = str(t.get('trade_time') or '')[:10]
-            if not d or not (after_date < d <= upto_date):
-                continue
-            amt = float(t.get('amount') or 0)
-            flow += amt if t.get('trade_type') == '买入' else -amt
-        return round(flow, 2)
-    except Exception:
-        return 0.0
-
-
 def _as_utc(value) -> Optional[datetime]:
     """兼容 PG timestamptz、旧库 TEXT 与 SQLite CURRENT_TIMESTAMP。"""
     if value in (None, ''):
@@ -125,54 +109,67 @@ def _as_utc(value) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-def _load_trade_rows(limit: int = 10000) -> List[Dict]:
-    try:
-        from portfolio_db import portfolio_db
-        return list(portfolio_db.get_trades(limit=limit) or [])
-    except Exception:
-        return []
-
-
-def _infer_trade_watermark(trades: List[Dict], snapshot_created_at) -> Optional[int]:
-    """反推生成旧快照时数据库中已经存在的最大成交 id。"""
+def _infer_trade_watermark(cur, snapshot_created_at) -> Optional[int]:
+    """旧快照没有录入水位时，按生成时刻还原；没有时间证据再回退到成交日。"""
     cutoff = _as_utc(snapshot_created_at)
     if cutoff is None:
         return None
-    ids = []
-    saw_timestamp = False
-    for trade in trades:
-        created = _as_utc(trade.get('created_at'))
-        if created is None:
-            continue
-        saw_timestamp = True
-        try:
-            trade_id = int(trade.get('id'))
-        except (TypeError, ValueError):
-            continue
-        if created <= cutoff:
-            ids.append(trade_id)
-    return max(ids, default=0) if saw_timestamp else None
+    if is_postgres():
+        # 旧库可能仍保留 UTC 文本，新库使用 timestamptz。
+        cur.execute("SET LOCAL TIME ZONE 'UTC'")
+        before = "created_at::timestamptz <= ?"
+    else:
+        before = "julianday(created_at) <= julianday(?)"
+        cutoff = cutoff.isoformat()
+    cur.execute(f"""SELECT CASE WHEN COUNT(created_at) > 0
+                    THEN COALESCE(MAX(CASE WHEN {before} THEN id END), 0) END
+                    FROM trade_records WHERE trade_type IN ('买入', '卖出')""", (cutoff,))
+    return cur.fetchone()[0]
 
 
-def _watermarked_trade_flow(trades: List[Dict], after_id: int, upto_id: int) -> float:
-    """按录入 id 水位统计两张快照之间首次进入持仓的真实资金流。"""
-    flow = 0.0
-    for trade in trades:
-        try:
-            trade_id = int(trade.get('id'))
-        except (TypeError, ValueError):
-            continue
-        if not (int(after_id or 0) < trade_id <= int(upto_id or 0)):
-            continue
-        trade_type = trade.get('trade_type')
-        if trade_type not in ('买入', '卖出'):
-            continue
-        try:
-            amount = float(trade.get('amount') or 0)
-        except (TypeError, ValueError):
-            amount = 0.0
-        flow += amount if trade_type == '买入' else -amount
-    return round(flow, 2)
+def _snapshot_trade_flow(cur, previous, snap_date):
+    """只读成交录入水位及其增量，不按成交时间分页，避免漏掉迟到的补录。"""
+    cur.execute("SELECT COALESCE(MAX(id), 0) FROM trade_records WHERE trade_type IN ('买入', '卖出')")
+    current = cur.fetchone()[0]
+    if previous is None or previous[2] is None:
+        return current, 0.0
+    after = previous[3]
+    if after is None:
+        after = _infer_trade_watermark(cur, previous[4])
+    if after is not None:
+        if after == current:
+            return current, 0.0
+        if after > current:
+            raise ValueError('成交记录水位低于上次快照')
+        window, params = 'id > ? AND id <= ?', (after, current)
+    else:
+        day = "(trade_time AT TIME ZONE 'Asia/Shanghai')::date" if is_postgres() else "substr(trade_time, 1, 10)"
+        window, params = f'{day} > ? AND {day} <= ?', (previous[0], snap_date)
+    cur.execute(f"""SELECT COALESCE(SUM(CASE WHEN trade_type='买入' THEN amount ELSE -amount END), 0),
+                           COUNT(*) - COUNT(CASE WHEN amount > 0 THEN 1 END)
+                    FROM trade_records WHERE trade_type IN ('买入', '卖出') AND {window}""", params)
+    flow, invalid = cur.fetchone()
+    if invalid or not math.isfinite(flow):
+        raise ValueError('快照区间内存在无效成交金额')
+    return current, round(flow, 2)
+
+
+def _snapshot_inputs(snap_date):
+    """持仓与录入水位必须来自同一视图。取行情前关闭事务，期间的成交留给下一张快照。"""
+    with closing(_conn()) as conn:
+        cur = conn.cursor()
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY" if is_postgres() else "BEGIN")
+        cur.execute("""SELECT code, quantity, cost_price FROM portfolio_stocks
+                       WHERE quantity IS NULL OR quantity != 0 ORDER BY created_at DESC""")
+        stocks = cur.fetchall()
+        if not stocks:
+            return None
+        cur.execute("""SELECT snap_date, holdings_json, total_mv, trade_watermark, created_at
+                       FROM stock_portfolio_snapshots
+                       WHERE snap_date < ? ORDER BY snap_date DESC LIMIT 1""", (snap_date,))
+        previous = cur.fetchone()
+        watermark, flow = _snapshot_trade_flow(cur, previous, snap_date)
+        return stocks, previous, watermark, flow
 
 
 def _resolve_price(quote_price, previous_price: float, cost_price: float):
@@ -200,24 +197,13 @@ def _resolve_price(quote_price, previous_price: float, cost_price: float):
 
 def save_snapshot(snap_date: str) -> Optional[Dict]:
     """按当前股票持仓 + 实时价算组合市值,落一行(幂等 upsert)。无持仓返回 None。"""
-    try:
-        from portfolio_db import portfolio_db
-        stocks = portfolio_db.get_all_stocks()
-    except Exception as e:
-        print(f'[portfolio_snapshot] 读取持仓失败: {type(e).__name__}')
-        return None
-    if not stocks:
-        return None
     init_db()
+    inputs = _snapshot_inputs(snap_date)
+    if inputs is None:
+        return None
+    stocks, prev_row, current_trade_watermark, flow = inputs
 
-    # 先取上一次逐证券市值。旧快照没有 price/qty 时，在持仓数量未变的常见场景下仍可由 mv/qty 反推。
-    conn = _conn()
-    cur = conn.cursor()
-    cur.execute("""SELECT snap_date, holdings_json, total_mv, trade_watermark, created_at
-                   FROM stock_portfolio_snapshots
-                   WHERE snap_date < ? ORDER BY snap_date DESC LIMIT 1""", (snap_date,))
-    prev_row = cur.fetchone()
-    conn.close()
+    # 旧快照没有 price/qty 时，在持仓数量未变的常见场景下仍可由 mv/qty 反推。
     previous = {}
     if prev_row and prev_row[1]:
         try:
@@ -225,7 +211,7 @@ def save_snapshot(snap_date: str) -> Optional[Dict]:
         except (TypeError, ValueError, json.JSONDecodeError):
             previous = {}
 
-    codes = [str(s.get('code')) for s in stocks if s.get('code')]
+    codes = [str(code) for code, _, _ in stocks if code]
     quotes = {}
     try:
         import datahub
@@ -236,10 +222,10 @@ def save_snapshot(snap_date: str) -> Optional[Dict]:
     total_mv = total_cost = 0.0
     quote_count = fallback_count = anomaly_count = 0
     rows = []
-    for s in stocks:
-        code = str(s.get('code'))
-        qty = float(s.get('quantity') or s.get('shares') or 0)
-        cost_price = float(s.get('cost_price') or s.get('cost') or 0)
+    for code, qty, cost_price in stocks:
+        code = str(code)
+        qty = float(qty or 0)
+        cost_price = float(cost_price or 0)
         prev_item = previous.get(code) or {}
         prev_price = float(prev_item.get('price') or 0)
         if prev_price <= 0 and qty > 0:
@@ -261,45 +247,33 @@ def save_snapshot(snap_date: str) -> Optional[Dict]:
                      'mv': round(mv, 2), 'price_source': price_source})
     pnl_pct = (total_mv - total_cost) / total_cost if total_cost else None
 
-    trades = _load_trade_rows()
-    current_trade_watermark = max(
-        (int(t.get('id')) for t in trades if str(t.get('id') or '').isdigit()),
-        default=0,
-    )
-
-    conn = _conn()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM stock_portfolio_snapshots WHERE snap_date=?", (snap_date,))
-
-    # 算当日涨跌:对比上一次快照,并**剔除区间内买卖资金流**(2026-07-17 修)——
-    # 原来 daily_mv_change = 今日市值-上次市值:当天买入 10 万会被当"+10 万收益"推送、
-    # 清仓一只显示巨额假亏损(与 performance.twr 的剔 flow 口径不一致)。
-    # 净流 = (prev_date, snap_date] 内 trade_records 成交行的 买入金额-卖出金额;
-    # 上次快照缺日(任务失败)时为多日差值,flow 同窗口累计,口径仍一致。
     daily_mv_change = 0.0
     if prev_row is not None and prev_row[2] is not None:
-        previous_watermark = prev_row[3]
-        if previous_watermark is None:
-            previous_watermark = _infer_trade_watermark(trades, prev_row[4])
-        if previous_watermark is None:
-            # 极老 SQLite 没有 created_at 时保留旧口径，不因迁移破坏可用性。
-            flow = _net_trade_flow(str(prev_row[0])[:10], str(snap_date)[:10])
-        else:
-            flow = _watermarked_trade_flow(
-                trades, int(previous_watermark), current_trade_watermark)
         daily_mv_change = round(total_mv - float(prev_row[2]) - flow, 2)
 
-    cur.execute("""INSERT INTO stock_portfolio_snapshots
-        (snap_date, total_mv, total_cost, pnl_pct, n_stocks, holdings_json, daily_mv_change,
-         quote_count, fallback_count, anomaly_count, trade_watermark)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (snap_date, round(total_mv, 2), round(total_cost, 2),
-         round(pnl_pct, 4) if pnl_pct is not None else None,
-         len(stocks), json.dumps(rows, ensure_ascii=False),
-         daily_mv_change, quote_count, fallback_count, anomaly_count,
-         current_trade_watermark))
-    conn.commit()
-    conn.close()
+    # 同日重算只替换不早于已保存成交水位的结果，避免慢行情覆盖更新后的持仓。
+    with closing(_conn()) as conn:
+        cur = conn.cursor()
+        cur.execute("""INSERT INTO stock_portfolio_snapshots
+            (snap_date, total_mv, total_cost, pnl_pct, n_stocks, holdings_json, daily_mv_change,
+             quote_count, fallback_count, anomaly_count, trade_watermark)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(snap_date) DO UPDATE SET
+                total_mv=excluded.total_mv, total_cost=excluded.total_cost, pnl_pct=excluded.pnl_pct,
+                n_stocks=excluded.n_stocks, holdings_json=excluded.holdings_json,
+                daily_mv_change=excluded.daily_mv_change, quote_count=excluded.quote_count,
+                fallback_count=excluded.fallback_count, anomaly_count=excluded.anomaly_count,
+                trade_watermark=excluded.trade_watermark, created_at=CURRENT_TIMESTAMP
+            WHERE stock_portfolio_snapshots.trade_watermark IS NULL
+               OR stock_portfolio_snapshots.trade_watermark <= excluded.trade_watermark""",
+            (snap_date, round(total_mv, 2), round(total_cost, 2),
+             round(pnl_pct, 4) if pnl_pct is not None else None,
+             len(stocks), json.dumps(rows, ensure_ascii=False),
+             daily_mv_change, quote_count, fallback_count, anomaly_count,
+             current_trade_watermark))
+        if not cur.rowcount:
+            return None
+        conn.commit()
     return {'snap_date': snap_date, 'total_mv': round(total_mv, 2),
             'pnl_pct': round(pnl_pct, 4) if pnl_pct is not None else None,
             'daily_mv_change': daily_mv_change, 'quote_count': quote_count,

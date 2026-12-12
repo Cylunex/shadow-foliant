@@ -1,5 +1,9 @@
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,3 +70,14 @@ def test_static_assets_are_present_and_versioned():
     assert "!resp.redirected" in service_worker
     for asset in ("app.js", "styles.css", "manifest.webmanifest", "sw.js"):
         assert (STATIC / asset).is_file()
+
+
+def test_latest_page_reads_ignore_obsolete_responses():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required for WebUI request ordering tests")
+    result = subprocess.run(
+        [node, "--experimental-vm-modules", str(Path(__file__).with_name("webui_read_order.mjs"))],
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

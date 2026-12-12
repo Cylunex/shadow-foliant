@@ -1,5 +1,5 @@
 import { reactive, ref, computed, watch, onMounted } from 'vue'
-import { api, fmt, fmt4, pct, money, cls, lineChart, useSort, symbolHref } from '../lib.js'
+import { api, latestRead, fmt, fmt4, pct, money, cls, lineChart, useSort, symbolHref } from '../lib.js'
 
 import FundWorkspace from './fund-workspace.js'
 
@@ -236,16 +236,19 @@ export default {
     <div v-if="tab==='diag'">
       <div class="card"><div class="row" style="align-items:center">
         <h3 style="margin:0">🩺 基金组合诊断</h3>
-        <button class="ghost" :disabled="dg.loading" @click="loadDiag">{{dg.loading?'诊断中…':'↻ 刷新'}}</button>
-        <button class="ghost" :disabled="dg.olLoading" @click="loadOverlap" title="逐只穿透重仓股,较慢">{{dg.olLoading?'穿透中…':'🔍 重仓穿透'}}</button>
+        <button class="ghost" :disabled="dg.loading&&!dg.overlap" @click="loadDiag">{{dg.loading&&!dg.overlap?'诊断中…':'↻ 刷新'}}</button>
+        <button class="ghost" :disabled="dg.loading&&dg.overlap" @click="loadOverlap" title="逐只穿透重仓股,较慢">{{dg.loading&&dg.overlap?'穿透中…':'🔍 重仓穿透'}}</button>
         <span class="sub" style="margin-left:auto">净值与市值按各自日期展示，未更新部分保留状态</span>
       </div></div>
       <div v-if="dg.err" class="err">{{dg.err}}</div>
 
       <!-- 股+基 合并资产视图 -->
-      <div v-if="cv.data&&cv.data.allocation" class="card">
-        <h3>全部资产配置 <select v-model="cv.basis" @change="loadDiag"><option value="market">市值口径</option><option value="cost">成本口径</option></select> <span class="sub">(股票+基金,{{cv.data.basis}},合计 {{money(cv.data.total)}})</span></h3>
-        <div v-for="(w,k) in cv.data.allocation" :key="k" style="margin:6px 0">
+      <div class="card">
+        <h3>全部资产配置 <select v-model="cv.basis" @change="loadCombined"><option value="market">市值口径</option><option value="cost">成本口径</option></select>
+          <span v-if="cv.data?.allocation" class="sub">(股票+基金,{{cv.data.basis}},合计 {{money(cv.data.total)}})</span></h3>
+        <div v-if="cv.loading" role="status">正在读取资产配置…</div>
+        <div v-else-if="cv.err" class="err" role="alert">{{cv.err}}</div>
+        <div v-for="(w,k) in cv.data?.allocation" :key="k" style="margin:6px 0">
           <div style="display:flex;justify-content:space-between;font-size:13px"><span>{{k}}</span><span>{{pct(w)}} · {{money((cv.data.amounts||{})[k])}}</span></div>
           <div style="height:8px;background:var(--panel2);border-radius:4px;overflow:hidden"><div :style="{width:(w*100)+'%',height:'100%',background:barColor(k)}"></div></div>
         </div>
@@ -507,24 +510,20 @@ export default {
     }
 
     // —— 组合诊断 ——
-    const dg = reactive({ data:null, err:'', loading:false, olLoading:false })
-    const cv = reactive({ data:null,basis:'market' })
+    const dg = reactive({ data:null, err:'', loading:false, overlap:false })
+    const cv = reactive({ data:null, err:'', loading:false, basis:'market' })
     const BAR_COLORS = { '权益':'#e0533d', '固收':'#3da35d', '现金':'#888', '配置':'#b07ad0', '其他':'#c0a020', '未知':'#666', '股票':'#e0533d' }
     const barColor = k => { for(const key in BAR_COLORS){ if((k||'').includes(key)) return BAR_COLORS[key] } return '#6aa9ff' }
-    async function loadDiag(){
-      dg.loading=true; dg.err=''
-      try{
-        const [d, c] = await Promise.all([
-          api('/api/fund/diagnose'),
-          api('/api/fund/combined-view?basis='+cv.basis).catch(()=>null)
-        ])
-        dg.data = d; cv.data = c
-      }catch(e){ dg.err=''+e }finally{ dg.loading=false }
+    const readDiagnosis = latestRead(dg)
+    const readCombined = latestRead(cv)
+    const loadCombined = ()=>readCombined('/api/fund/combined-view?basis='+cv.basis)
+    function loadDiag(){
+      dg.overlap=false
+      return Promise.all([readDiagnosis('/api/fund/diagnose'), loadCombined()])
     }
-    async function loadOverlap(){
-      dg.olLoading=true; dg.err=''
-      try{ dg.data = await api('/api/fund/diagnose?overlap=true') }
-      catch(e){ dg.err=''+e }finally{ dg.olLoading=false }
+    function loadOverlap(){
+      dg.overlap=true
+      return readDiagnosis('/api/fund/diagnose?overlap=true')
     }
 
     // —— 基金对比 ——
@@ -605,7 +604,7 @@ export default {
              f, d, navc, dcac, load, runDca, runDcaCompare, pl, np, periodCn, stratCn, loadPlans, addPlan, setAnchor, togglePlan, delPlan,
              ap, loadPanel,
              ex, thList, basicOf, stars, feeFmt,
-             dg, cv, loadDiag, loadOverlap, barColor,
+             dg, cv, loadDiag, loadOverlap, loadCombined, barColor,
              cp, runCompare, cmpColor, cmpChart, pctv, mineCodes, addCmp,
              sc, fundTypes:FUND_TYPES, sortOpts:SORT_OPTS, scCols:SC_COLS, scZh, scCell, sortSc, arrowSc, sortedSc, runScreen,
              vl, valIndexes:VAL_INDEXES, runVal, valCls,

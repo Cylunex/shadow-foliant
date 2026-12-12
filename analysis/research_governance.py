@@ -51,11 +51,9 @@ def evidence_summary(rows, *, trials_attempted=1, block_days=5):
         (sum(wins) / len(wins)) / abs(sum(losses) / len(losses))
         if wins and losses else None
     )
-    variance = sum((v - mean) ** 2 for v in independent) / (n - 1) if n > 1 else None
     # Conservative Bonferroni-style normal threshold; never claim this establishes
     # causality or solves all dependence. Require 20 non-overlapping intervals.
     threshold = math.sqrt(2 * math.log(max(1, trials_attempted) / .025))
-    lower = mean - threshold * math.sqrt(variance / n) if variance is not None else None
     # Dependence is conservatively summarized in contiguous date blocks. This is
     # not a proof of independence; it prevents overlapping/adjacent entries from
     # being advertised as independent observations.

@@ -20,10 +20,14 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from application.sql_time import instant_sql
 from db_compat import connect as db_connect, USE_POSTGRES
+from jobs.task_health import SHANGHAI, scheduled_outcome
+from jobs.task_history import dependency_satisfied, scheduled_today, today_bounds
 
 
 _DB_PATH = _bootstrap.db_path('jobs_snapshots.db')
@@ -47,15 +51,16 @@ _INLINE_PARENT = {
 }
 
 
+def _instant(column: str) -> str:
+    return instant_sql(column, postgres=USE_POSTGRES)
+
+
+def _job_started() -> str:
+    return "started_at" if USE_POSTGRES else _instant("started_at")
+
+
 def _now() -> str:
-    return datetime.now().astimezone().isoformat(timespec='seconds')
-
-
-def _today_bounds() -> Tuple[str, str]:
-    """返回本地时区今天的半开区间，避免 SQLite DATE('now') 按 UTC 错日。"""
-    now = datetime.now().astimezone()
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start.isoformat(), (start + timedelta(days=1)).isoformat()
+    return datetime.now(SHANGHAI).isoformat(timespec='seconds')
 
 
 def _task_dependencies(task_name: str) -> Tuple[str, ...]:
@@ -79,23 +84,12 @@ def _dependency_enabled(task_name: str) -> bool:
 
 
 def _dependency_succeeded_today(task_name: str) -> bool:
-    start, end = _today_bounds()
-    conn = None
     try:
-        conn = db_connect(_DB_PATH)
-        cur = conn.cursor()
-        cur.execute('''
-            SELECT 1 FROM job_runs
-            WHERE job_name = ? AND status = 'success'
-              AND started_at >= ? AND started_at < ?
-            LIMIT 1
-        ''', (task_name, start, end))
-        return cur.fetchone() is not None
+        with closing(db_connect(_DB_PATH)) as conn:
+            run = scheduled_today(conn.cursor(), task_name, postgres=USE_POSTGRES, prefer_success=True)
+            return dependency_satisfied(run)
     except Exception:
         return False
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def _dependency_active(task_name: str) -> Optional[Dict[str, Any]]:
@@ -106,10 +100,10 @@ def _dependency_active(task_name: str) -> Optional[Dict[str, Any]]:
     try:
         conn = db_connect(_DB_PATH)
         cur = conn.cursor()
-        cur.execute('''
+        cur.execute(f'''
             SELECT run_id, status FROM manual_task_runs
             WHERE task_name = ? AND status IN ('queued', 'running')
-            ORDER BY requested_at DESC LIMIT 1
+            ORDER BY {_instant('requested_at')} DESC LIMIT 1
         ''', (task_name,))
         row = cur.fetchone()
         if row:
@@ -146,7 +140,7 @@ def _auto_submit_dependencies(task_name: str, max_attempts: int,
         run = _submit_task(
             dependency,
             requested_by='dependency',
-            idempotency_key=f'auto:{datetime.now().astimezone().date().isoformat()}:{dependency}',
+            idempotency_key=f'auto:{datetime.now(SHANGHAI).date().isoformat()}:{dependency}',
             max_attempts=max_attempts,
             seen=seen | {task_name},
         )
@@ -264,7 +258,12 @@ def _json_value(value: Any) -> Optional[str]:
     except Exception:
         text = json.dumps({'repr': repr(value)}, ensure_ascii=False)
     # 防止异常任务把大段报告重复塞进运行表；完整业务结果应进入 artifact/业务表。
-    return text[:20000]
+    if len(text) <= 20000:
+        return text
+    summary = {'truncated': True, 'length': len(text), 'preview': text[:9000]}
+    if isinstance(value, dict) and 'job_status' in value:
+        summary['job_status'] = str(value['job_status'])[:64]
+    return json.dumps(summary, ensure_ascii=False)
 
 
 def _decode_result(value: Any) -> Any:
@@ -278,13 +277,16 @@ def _decode_result(value: Any) -> Any:
         return value
 
 
+_RUN_KEYS = (
+    'run_id', 'task_name', 'requested_by', 'idempotency_key', 'status',
+    'requested_at', 'started_at', 'finished_at', 'result_json', 'error',
+    'attempts', 'max_attempts', 'worker_id', 'heartbeat_at',
+)
+_RUN_COLUMNS = ', '.join(_RUN_KEYS)
+
+
 def _row_to_dict(row) -> Dict[str, Any]:
-    keys = [
-        'run_id', 'task_name', 'requested_by', 'idempotency_key', 'status',
-        'requested_at', 'started_at', 'finished_at', 'result_json', 'error',
-        'attempts', 'max_attempts', 'worker_id', 'heartbeat_at',
-    ]
-    out = dict(zip(keys, row))
+    out = dict(zip(_RUN_KEYS, row))
     out['result'] = _decode_result(out.pop('result_json', None))
     return out
 
@@ -301,100 +303,76 @@ def recover_stale_runs(stale_after_seconds: int = 180) -> Dict[str, int]:
         now_mono = time.monotonic()
         if _LAST_STALE_CHECK and now_mono - _LAST_STALE_CHECK < 60:
             return {'requeued': 0, 'interrupted': 0}
-    cutoff = (datetime.now().astimezone() - timedelta(seconds=stale_after_seconds)).isoformat(
+    cutoff = (datetime.now(SHANGHAI) - timedelta(seconds=stale_after_seconds)).isoformat(
         timespec='seconds')
     now = _now()
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        UPDATE manual_task_runs
-        SET status = 'queued', worker_id = NULL, heartbeat_at = NULL,
-            started_at = NULL, error = 'worker 心跳超时，已自动重新入队'
-        WHERE status = 'running'
-          AND COALESCE(heartbeat_at, started_at, requested_at) < ?
-          AND attempts < max_attempts
-    ''', (cutoff,))
-    requeued = cur.rowcount
-    cur.execute('''
-        UPDATE manual_task_runs
-        SET status = 'interrupted', finished_at = ?, worker_id = NULL,
-            error = COALESCE(error, 'worker 心跳超时且已达到最大尝试次数')
-        WHERE status = 'running'
-          AND COALESCE(heartbeat_at, started_at, requested_at) < ?
-          AND attempts >= max_attempts
-    ''', (now, cutoff))
-    interrupted = cur.rowcount
-    # 兼容旧 worker/提交失败留下的“已耗尽但仍 queued”记录。
-    cur.execute('''
-        UPDATE manual_task_runs
-        SET status = 'interrupted', finished_at = ?, worker_id = NULL,
-            error = COALESCE(error, '已达到最大尝试次数')
-        WHERE status = 'queued' AND attempts >= max_attempts
-    ''', (now,))
-    interrupted += cur.rowcount
-    conn.commit()
-    conn.close()
+    heartbeat = _instant("COALESCE(heartbeat_at, started_at, requested_at)")
+    with closing(db_connect(_DB_PATH)) as conn:
+        cur = conn.cursor()
+        cur.execute(f'''
+            UPDATE manual_task_runs
+            SET status = 'queued', worker_id = NULL, heartbeat_at = NULL,
+                started_at = NULL, error = 'worker 心跳超时，已自动重新入队'
+            WHERE status = 'running'
+              AND {heartbeat} < {_instant('?')}
+              AND attempts < max_attempts
+        ''', (cutoff,))
+        requeued = cur.rowcount
+        cur.execute(f'''
+            UPDATE manual_task_runs
+            SET status = 'interrupted', finished_at = ?, worker_id = NULL,
+                error = COALESCE(error, 'worker 心跳超时且已达到最大尝试次数')
+            WHERE status = 'running'
+              AND {heartbeat} < {_instant('?')}
+              AND attempts >= max_attempts
+        ''', (now, cutoff))
+        interrupted = cur.rowcount
+        # 兼容旧 worker/提交失败留下的“已耗尽但仍 queued”记录。
+        cur.execute('''
+            UPDATE manual_task_runs
+            SET status = 'interrupted', finished_at = ?, worker_id = NULL,
+                error = COALESCE(error, '已达到最大尝试次数')
+            WHERE status = 'queued' AND attempts >= max_attempts
+        ''', (now,))
+        interrupted += cur.rowcount
+        conn.commit()
     with _STALE_CHECK_LOCK:
         _LAST_STALE_CHECK = time.monotonic()
     return {'requeued': requeued, 'interrupted': interrupted}
 
 
+def _find_run(condition: str, params: tuple) -> Optional[Dict[str, Any]]:
+    with closing(db_connect(_DB_PATH)) as conn:
+        cur = conn.cursor()
+        cur.execute(f'SELECT {_RUN_COLUMNS} FROM manual_task_runs WHERE {condition} LIMIT 1', params)
+        row = cur.fetchone()
+        return _row_to_dict(row) if row else None
+
+
 def get_task_run(run_id: str) -> Optional[Dict[str, Any]]:
     _init_db()
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        SELECT run_id, task_name, requested_by, idempotency_key, status,
-               requested_at, started_at, finished_at, result_json, error,
-               attempts, max_attempts, worker_id, heartbeat_at
-        FROM manual_task_runs WHERE run_id = ?
-    ''', (run_id,))
-    row = cur.fetchone()
-    conn.close()
-    return _row_to_dict(row) if row else None
+    return _find_run('run_id = ?', (run_id,))
 
 
 def list_task_runs(task_name: str = '', limit: int = 30) -> List[Dict[str, Any]]:
     _init_db()
     limit = max(1, min(int(limit), 200))
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    if task_name:
-        cur.execute('''
-            SELECT run_id, task_name, requested_by, idempotency_key, status,
-                   requested_at, started_at, finished_at, result_json, error,
-                   attempts, max_attempts, worker_id, heartbeat_at
-            FROM manual_task_runs
-            WHERE task_name = ?
-            ORDER BY requested_at DESC LIMIT ?
-        ''', (task_name, limit))
-    else:
-        cur.execute('''
-            SELECT run_id, task_name, requested_by, idempotency_key, status,
-                   requested_at, started_at, finished_at, result_json, error,
-                   attempts, max_attempts, worker_id, heartbeat_at
-            FROM manual_task_runs
-            ORDER BY requested_at DESC LIMIT ?
-        ''', (limit,))
-    rows = cur.fetchall()
-    conn.close()
-    return [_row_to_dict(row) for row in rows]
+    where = 'WHERE task_name = ?' if task_name else ''
+    with closing(db_connect(_DB_PATH)) as conn:
+        cur = conn.cursor()
+        cur.execute(f'''
+            SELECT {_RUN_COLUMNS} FROM manual_task_runs {where}
+            ORDER BY {_instant('requested_at')} DESC, run_id DESC LIMIT ?
+        ''', (task_name, limit) if task_name else (limit,))
+        return [_row_to_dict(row) for row in cur]
 
 
 def _existing_idempotent_run(requested_by: str, task_name: str,
                              idempotency_key: str) -> Optional[Dict[str, Any]]:
     if not idempotency_key:
         return None
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        SELECT run_id FROM manual_task_runs
-        WHERE requested_by = ? AND task_name = ? AND idempotency_key = ?
-        LIMIT 1
-    ''', (requested_by, task_name, idempotency_key))
-    row = cur.fetchone()
-    conn.close()
-    return get_task_run(row[0]) if row else None
+    return _find_run('requested_by = ? AND task_name = ? AND idempotency_key = ?',
+                     (requested_by, task_name, idempotency_key))
 
 
 def _submit_task(task_name: str, requested_by: str, idempotency_key: str,
@@ -452,76 +430,72 @@ def submit_task(task_name: str, requested_by: str = 'agent',
     return _submit_task(task_name, requested_by, idempotency_key, max_attempts, seen=set())
 
 
-def _update_run(run_id: str, *, status: str, started_at: str = None,
-                finished_at: str = None, result: Any = None, error: str = None,
-                heartbeat_at: str = None) -> None:
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        UPDATE manual_task_runs
-        SET status = ?,
-            started_at = COALESCE(?, started_at),
-            finished_at = COALESCE(?, finished_at),
-            result_json = COALESCE(?, result_json),
-            error = COALESCE(?, error),
-            heartbeat_at = COALESCE(?, heartbeat_at)
-        WHERE run_id = ?
-    ''', (status, started_at, finished_at, _json_value(result), error, heartbeat_at, run_id))
-    conn.commit()
-    conn.close()
-
-
-def _latest_job_outcome(task_name: str, started_at: str) -> Tuple[str, Optional[str]]:
-    """任务函数通常自己写 job_runs；用它识别内部捕获但未重新抛出的失败。"""
-    try:
-        conn = db_connect(_DB_PATH)
+def _write_claim(run: Dict[str, Any], changes: str, params: tuple) -> bool:
+    # 同一 worker 也可能重新领取同一个 run。旧尝试不能续期、退回或覆盖新尝试。
+    with closing(db_connect(_DB_PATH)) as conn:
         cur = conn.cursor()
-        cur.execute('''
+        cur.execute(f'''
+            UPDATE manual_task_runs SET {changes}
+            WHERE run_id = ? AND status = 'running' AND worker_id = ? AND attempts = ?
+        ''', (*params, run['run_id'], run['worker_id'], run['attempts']))
+        updated = cur.rowcount == 1
+        conn.commit()
+        return updated
+
+
+def _finish_run(run: Dict[str, Any], status: str, result: Any = None, error: str = None) -> bool:
+    now = _now()
+    return _write_claim(run, '''
+        status = ?, finished_at = ?, heartbeat_at = ?, result_json = ?, error = ?
+    ''', (status, now, now, _json_value(result), error))
+
+
+def _latest_job_outcome(task_name: str, started_at: str) -> Optional[Dict[str, Any]]:
+    with closing(db_connect(_DB_PATH)) as conn:
+        cur = conn.cursor()
+        cur.execute(f'''
             SELECT status, error FROM job_runs
-            WHERE job_name = ? AND started_at >= ?
+            WHERE job_name = ? AND {_job_started()} >= {_instant('?')}
             ORDER BY id DESC LIMIT 1
         ''', (task_name, started_at))
         row = cur.fetchone()
-        conn.close()
-        if row:
-            from jobs.task_health import scheduled_outcome
-            outcome = scheduled_outcome({'job_name': task_name, 'status': str(row[0] or 'success'), 'error': row[1]})
-            return outcome['status'], row[1]
-    except Exception:
-        pass
-    return 'success', None
+        return {'status': row[0], 'error': row[1]} if row else None
 
 
 def claim_next_task(worker_id: str) -> Optional[Dict[str, Any]]:
-    """原子领取一条依赖已满足的 queued 任务。
-
-    等上游的任务不占 worker；上游明确失败后，下游按 skipped 收尾。
-    """
+    """原子领取一条依赖已满足的任务，等待上游的任务不阻塞后续队列。"""
     _init_db()
     recover_stale_runs()
     worker_id = (worker_id or 'jobs_hub').strip()[:120]
-    now = _now()
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    try:
-        if USE_POSTGRES:
-            cur.execute('''
-                SELECT run_id, task_name FROM manual_task_runs
-                WHERE status = 'queued' AND attempts < max_attempts
-                ORDER BY requested_at
-                FOR UPDATE SKIP LOCKED LIMIT 50
-            ''')
-        else:
+    with closing(db_connect(_DB_PATH)) as conn:
+        cur = conn.cursor()
+        if not USE_POSTGRES:
             cur.execute('BEGIN IMMEDIATE')
-            cur.execute('''
-                SELECT run_id, task_name FROM manual_task_runs
-                WHERE status = 'queued' AND attempts < max_attempts
-                ORDER BY requested_at LIMIT 50
-            ''')
+        run = _claim_ready(cur, worker_id)
+        conn.commit()
+        return run
+
+
+def _claim_ready(cur, worker_id):
+    # 依赖由任务名决定。同一轮领取只检查一次等待中的任务名，
+    # 避免队首大量重复请求耗尽批次，也避免跳过刚被移出队列的行。
+    pending = set()
+    lock = 'FOR UPDATE SKIP LOCKED' if USE_POSTGRES else ''
+    while True:
+        exclude = f"AND task_name NOT IN ({','.join('?' for _ in pending)})" if pending else ''
+        cur.execute(f'''
+            SELECT run_id, task_name FROM manual_task_runs
+            WHERE status = 'queued' AND attempts < max_attempts {exclude}
+            ORDER BY {_instant('requested_at')}, run_id LIMIT 50 {lock}
+        ''', tuple(pending))
         rows = cur.fetchall()
-        selected = None
         for run_id, task_name in rows:
+            if task_name in pending:
+                continue
             decision = _queue_dependency_decision(task_name, cur)
+            if decision['state'] == 'pending':
+                pending.add(task_name)
+                continue
             if decision['state'] == 'blocked':
                 details = '; '.join(
                     f"{item['dependency']}={item.get('reason')}"
@@ -533,31 +507,18 @@ def claim_next_task(worker_id: str) -> Optional[Dict[str, Any]]:
                     WHERE run_id = ? AND status = 'queued'
                 ''', (_now(), f'dependency_failed: {details}'[:1000], run_id))
                 continue
-            if decision['state'] == 'ready':
-                selected = run_id
-                break
-        if not selected:
-            conn.commit()
-            conn.close()
+            now = _now()
+            cur.execute(f'''
+                UPDATE manual_task_runs
+                SET status = 'running', started_at = ?, heartbeat_at = ?,
+                    worker_id = ?, attempts = attempts + 1, error = NULL
+                WHERE run_id = ? AND status = 'queued'
+                RETURNING {_RUN_COLUMNS}
+            ''', (now, now, worker_id, run_id))
+            row = cur.fetchone()
+            return _row_to_dict(row) if row else None
+        if len(rows) < 50:
             return None
-        run_id = selected
-        cur.execute('''
-            UPDATE manual_task_runs
-            SET status = 'running', started_at = ?, heartbeat_at = ?,
-                worker_id = ?, attempts = attempts + 1, error = NULL
-            WHERE run_id = ? AND status = 'queued'
-        ''', (now, now, worker_id, run_id))
-        if cur.rowcount != 1:
-            conn.rollback()
-            conn.close()
-            return None
-        conn.commit()
-        conn.close()
-        return get_task_run(run_id)
-    except Exception:
-        conn.rollback()
-        conn.close()
-        raise
 
 
 def _scheduled_task_running(task_name: str) -> bool:
@@ -572,33 +533,38 @@ def _scheduled_task_running(task_name: str) -> bool:
 def _queue_dependency_decision(task_name: str, cur) -> Dict[str, Any]:
     dependencies = _task_dependencies(task_name)
     states = []
-    start, end = _today_bounds()
     for dependency in dependencies:
         if not _dependency_enabled(dependency):
             states.append({'state': 'ready', 'dependency': dependency, 'reason': 'disabled'})
             continue
-        cur.execute('''
-            SELECT status, finished_at, error FROM job_runs
-            WHERE job_name = ? AND started_at >= ? AND started_at < ?
-            ORDER BY id DESC
-        ''', (dependency, start, end))
-        scheduled = cur.fetchall()
-        if any(str(row[0]) == 'success' for row in scheduled):
+        scheduled = scheduled_today(cur, dependency, postgres=USE_POSTGRES, prefer_success=True)
+        if dependency_satisfied(scheduled):
             states.append({'state': 'ready', 'dependency': dependency, 'reason': 'success'})
             continue
         cur.execute('''
-            SELECT status FROM manual_task_runs
-            WHERE task_name = ? AND status IN ('queued', 'running')
-            ORDER BY requested_at DESC LIMIT 1
+            SELECT 1 FROM manual_task_runs
+            WHERE task_name = ? AND status IN ('queued', 'running') LIMIT 1
         ''', (dependency,))
-        active = cur.fetchone()
-        if active or _scheduled_task_running(dependency):
+        if cur.fetchone() or _scheduled_task_running(dependency):
             states.append({'state': 'pending', 'dependency': dependency, 'reason': 'active'})
             continue
+        if not scheduled:
+            # 解析任务或启动子进程时就失败，可能还来不及写入 job_runs。
+            cur.execute(f'''
+                SELECT status, error FROM manual_task_runs
+                WHERE task_name = ? AND {_instant('finished_at')} >= {_instant('?')}
+                  AND {_instant('finished_at')} < {_instant('?')}
+                ORDER BY {_instant('finished_at')} DESC, run_id DESC LIMIT 1
+            ''', (dependency, *today_bounds()))
+            row = cur.fetchone()
+            if row:
+                # 已结束但没有任务日志，不能放行依赖，也不能再等待已退出的执行器。
+                reason = 'missing_job_run' if row[0] == 'success' else row[0]
+                scheduled = {'status': reason, 'error': row[1]}
         if scheduled:
             states.append({
                 'state': 'blocked', 'dependency': dependency,
-                'reason': str(scheduled[0][0]), 'error': scheduled[0][2],
+                'reason': scheduled['status'], 'error': scheduled['error'],
             })
         else:
             states.append({'state': 'pending', 'dependency': dependency,
@@ -611,36 +577,26 @@ def _queue_dependency_decision(task_name: str, cur) -> Dict[str, Any]:
     }
 
 
-def _heartbeat_loop(run_id: str, stop: threading.Event, interval: int = 30) -> None:
+def _renew_claim(run: Dict[str, Any]) -> bool:
+    return _write_claim(run, 'heartbeat_at = ?', (_now(),))
+
+
+def _heartbeat_loop(run: Dict[str, Any], stop: threading.Event, interval: int = 30) -> None:
     while not stop.wait(interval):
         try:
-            conn = db_connect(_DB_PATH)
-            cur = conn.cursor()
-            cur.execute('''
-                UPDATE manual_task_runs SET heartbeat_at = ?
-                WHERE run_id = ? AND status = 'running'
-            ''', (_now(), run_id))
-            conn.commit()
-            conn.close()
+            if not _renew_claim(run):
+                break
         except Exception:
-            pass
+            continue
 
 
-def requeue_claimed_task(run_id: str, reason: str) -> None:
+def requeue_claimed_task(run: Dict[str, Any], reason: str) -> bool:
     """jobs_hub 领取后若提交线程池失败，释放回队列或在耗尽时终止。"""
-    _init_db()
-    conn = db_connect(_DB_PATH)
-    cur = conn.cursor()
-    cur.execute('''
-        UPDATE manual_task_runs
-        SET status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'interrupted' END,
-            worker_id = NULL, heartbeat_at = NULL,
-            started_at = NULL, error = ?
-            , finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE ? END
-        WHERE run_id = ? AND status = 'running'
-    ''', ((reason or 'worker submit failed')[:1000], _now(), run_id))
-    conn.commit()
-    conn.close()
+    return _write_claim(run, '''
+        status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'interrupted' END,
+        worker_id = NULL, heartbeat_at = NULL, started_at = NULL, error = ?,
+        finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE ? END
+    ''', ((reason or 'worker submit failed')[:1000], _now()))
 
 
 def execute_claimed_task(run: Dict[str, Any], task_runner=None) -> None:
@@ -649,13 +605,15 @@ def execute_claimed_task(run: Dict[str, Any], task_runner=None) -> None:
     task_runner 由 jobs_hub 传入 `_run_with_log`，复用任务级硬超时和告警；
     留空主要供独立测试，直接调用任务函数。
     """
+    if not _renew_claim(run):
+        return
     run_id = run['run_id']
     task_name = run['task_name']
     started_at = str(run.get('started_at') or _now())
     stop = threading.Event()
     heartbeat = threading.Thread(
         target=_heartbeat_loop,
-        args=(run_id, stop),
+        args=(run, stop),
         name=f'task-heartbeat-{run_id[:8]}',
         daemon=True,
     )
@@ -663,40 +621,28 @@ def execute_claimed_task(run: Dict[str, Any], task_runner=None) -> None:
     try:
         fn = _resolve_task(task_name)
         value = task_runner(task_name, fn) if task_runner else fn()
-        job_status, job_error = _latest_job_outcome(task_name, started_at)
+        # jobs_hub 已读取本次执行结果，避免再查一次同名任务而串入其他尝试的状态。
+        if task_runner and isinstance(value, dict) and 'status' in value:
+            outcome = value
+        else:
+            outcome = _latest_job_outcome(task_name, started_at)
+            if not outcome:
+                outcome = value if isinstance(value, dict) and 'status' in value else {'status': 'success'}
+        outcome = scheduled_outcome({**outcome, 'job_name': task_name})
+        job_status = outcome['status']
         final_status = {
-            'error': 'error',
-            'failed': 'error',
-            'timeout': 'timeout',
-            'skipped': 'skipped',
-            'degraded': 'degraded',
-            'partial': 'partial',
-        }.get(job_status, 'success')
+            'success': 'success', 'complete': 'success', 'timeout': 'timeout',
+            'skipped': 'skipped', 'degraded': 'degraded', 'partial': 'partial',
+            'interrupted': 'interrupted',
+        }.get(job_status, 'error')
         result = {'job_status': job_status}
-        if task_name == 'eod_outcomes':
-            from jobs.task_health import eod_model_metrics
-            result['metrics'] = eod_model_metrics(job_error or '')
-        if value is not None:
+        if 'metrics' in outcome:
+            result['metrics'] = outcome['metrics']
+        if value is not None and not task_runner:
             result['return_value'] = value
-        _update_run(
-            run_id,
-            status=final_status,
-            finished_at=_now(),
-            result=result,
-            error=job_error,
-            heartbeat_at=_now(),
-        )
+        _finish_run(run, final_status, result, outcome.get('error'))
     except Exception as exc:
-        try:
-            _update_run(
-                run_id,
-                status='error',
-                finished_at=_now(),
-                error=f'{type(exc).__name__}: {exc}\n{traceback.format_exc()[-4000:]}',
-                heartbeat_at=_now(),
-            )
-        except Exception:
-            pass
+        _finish_run(run, 'error', error=f'{type(exc).__name__}: {exc}\n{traceback.format_exc()[-4000:]}')
     finally:
         stop.set()
 
@@ -713,7 +659,6 @@ def recent_scheduled_runs(limit: int = 200) -> List[Dict[str, Any]]:
         ''', (limit,))
         rows = cur.fetchall()
         conn.close()
-        from jobs.task_health import scheduled_outcome
         return [
             scheduled_outcome({
                 'job_name': row[0], 'started_at': row[1], 'finished_at': row[2],
@@ -727,24 +672,12 @@ def recent_scheduled_runs(limit: int = 200) -> List[Dict[str, Any]]:
 
 def _catalog_runs():
     """One scheduled and manual result per task, independent of other jobs' frequency."""
-    from jobs.task_health import scheduled_outcome
-
     _init_db()
     conn = db_connect(_DB_PATH)
     try:
         cur = conn.cursor()
-        # Scheduled timestamps are native TIMESTAMPTZ in PostgreSQL. Manual
-        # timestamps are ISO text; legacy timestamps are Shanghai wall time.
-        if USE_POSTGRES:
-            cur.execute("SET LOCAL TIME ZONE 'Asia/Shanghai'")
-            manual_time = "CAST(requested_at AS TIMESTAMPTZ)"
-            scheduled_time = "started_at"
-        else:
-            # Only the isolated SQLite fixtures use this branch.
-            from jobs.task_health import run_timestamp
-            conn.create_function("task_time", 1, lambda t: run_timestamp({"started_at": t}))
-            manual_time = "task_time(requested_at)"
-            scheduled_time = "task_time(started_at)"
+        manual_time = _instant("requested_at")
+        scheduled_time = _job_started()
         cur.execute(f"""
             SELECT job_name, started_at, finished_at, status, error FROM (
                 SELECT job_name, started_at, finished_at, status, error,
@@ -758,10 +691,7 @@ def _catalog_runs():
             }) for row in cur.fetchall()
         }
         cur.execute(f"""
-            SELECT run_id, task_name, requested_by, idempotency_key, status,
-                   requested_at, started_at, finished_at, result_json, error,
-                   attempts, max_attempts, worker_id, heartbeat_at
-            FROM manual_task_runs WHERE run_id IN (
+            SELECT {_RUN_COLUMNS} FROM manual_task_runs WHERE run_id IN (
                 SELECT run_id FROM (
                     SELECT run_id, ROW_NUMBER() OVER (PARTITION BY task_name
                         ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END,
@@ -895,7 +825,7 @@ def latest_selection_artifact() -> Dict[str, Any]:
     if missing:
         warnings.append('正式产物不完整: ' + ','.join(missing))
     snapshot_date = str(formal.get('selection_date') or '')
-    today_date = datetime.now().astimezone().date()
+    today_date = datetime.now(SHANGHAI).date()
     expected_weekend_snapshot = False
     try:
         snapshot_day = datetime.strptime(snapshot_date[:10], '%Y-%m-%d').date()
@@ -1004,7 +934,7 @@ def agent_cockpit(recent_limit: int = 5, compact: bool = True, *, include_jobs: 
         from portfolio_policy import status as portfolio_policy_status
         data['portfolio_policy'] = portfolio_policy_status()
         if (data['portfolio_policy'].get('fail_closed')
-                and datetime.now().astimezone().weekday() < 5):
+                and datetime.now(SHANGHAI).weekday() < 5):
             warn('高仓位模式下尚无今日加仓判断，自动买入已按保守规则关闭',
                  'fresh_market_add_signal_missing')
             _market_signal = data['portfolio_policy'].get('market_add_signal') or {}

@@ -1,5 +1,5 @@
-import { reactive, ref, onMounted } from 'vue'
-import { api, symbolHref } from '../lib.js'
+import { reactive, ref, computed, onMounted } from 'vue'
+import { api, latestRead, symbolHref } from '../lib.js'
 
 const RATINGS = ['', '买入', '持有', '卖出']
 const RATING_LABELS = { '': '全部评级', '买入': '买入', '持有': '持有', '卖出': '卖出' }
@@ -39,7 +39,7 @@ export default {
             <tr v-for="it in r.list" :key="it.id">
               <td v-if="r.mode==='all'"><a class="link" :href="symbolHref('stock',it.symbol)">{{it.symbol||'—'}}</a></td>
               <td>{{it.date}}</td>
-              <td>{{it.stock_name||it.symbol}}({{r.mode==='all'?it.symbol:r.code}})</td>
+              <td>{{it.stock_name||it.symbol}}({{it.symbol||r.queriedCode}})</td>
               <td><b :class="{red:it.rating==='买入',green:it.rating==='卖出'}">{{it.rating||'—'}}</b></td>
               <td>{{it.target_price||'—'}}</td>
               <td :title="it.stop_loss" style="max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{it.stop_loss||'—'}}</td>
@@ -69,7 +69,7 @@ export default {
           <div class="metric"><div class="k">综合得分</div><div class="v">{{h.data.overall.score}}</div></div>
           <div class="metric"><div class="k">等级</div><div class="v"><span class="grade">{{h.data.overall.grade}}</span></div></div>
         </div>
-        <pre style="white-space:pre-wrap;color:var(--muted);margin-top:14px;font:13px/1.6 inherit">{{h.dimReport||h.data.report}}</pre>
+        <pre style="white-space:pre-wrap;color:var(--muted);margin-top:14px;font:13px/1.6 inherit">{{h.dim==='source'?h.data.report:dimReport}}</pre>
       </div>
     </div>
 
@@ -122,10 +122,10 @@ export default {
     </div>
   </div>`,
   setup(){
-    const r = reactive({ code:'', list:[], err:'', loading:false, searched:false, mode:'all',
+    const r = reactive({ code:'', queriedCode:'', list:[], err:'', loading:false, searched:false, mode:'all',
                          date_from:'', date_to:'', rating:'' })
     const tab = ref('records')
-    const h = reactive({ data:null, err:'', loading:false, dim:'source', dimReport:'' })
+    const h = reactive({ data:null, err:'', loading:false, dim:'source' })
     const u = reactive({ data:null, err:'', loading:false, days:30 })
 
     function fmt(n){ n = Number(n)||0; return n>=1000 ? n.toLocaleString('en-US') : ''+n }
@@ -141,10 +141,11 @@ export default {
     async function doSearch(){
       r.loading=true; r.err=''; r.list=[]; r.searched=false
       try{
-        const base = r.code
-          ? '/api/stock/'+r.code+'/deep-analysis/history'
+        r.queriedCode = r.code.trim()
+        const base = r.queriedCode
+          ? '/api/stock/'+encodeURIComponent(r.queriedCode)+'/deep-analysis/history'
           : '/api/deep-analysis/history/all'
-        r.mode = r.code ? 'code' : 'all'
+        r.mode = r.queriedCode ? 'code' : 'all'
         const data = await api(base+'?'+_buildParams())
         r.list = Array.isArray(data) ? data : []
         r.searched = true
@@ -159,13 +160,11 @@ export default {
       }
     }
 
-    async function loadDim(){
-      h.dimReport=''
-      if(h.dim==='source') return  // 默认报告即按来源,直接复用 h.data.report
-      try{
-        const d = await api('/api/history/eval/by?dim='+h.dim+'&days=90')
-        h.dimReport = d.report || ''
-      }catch(e){ h.dimReport = '加载失败: '+e }
+    const dimension = reactive({loading:false, err:'', data:null})
+    const readDimension = latestRead(dimension)
+    const dimReport = computed(()=>dimension.loading ? '加载中…' : dimension.err || dimension.data?.report || '暂无记录')
+    function loadDim(){
+      return readDimension(h.dim==='source' ? null : '/api/history/eval/by?dim='+h.dim+'&days=90')
     }
 
     async function switchUsage(){
@@ -173,14 +172,11 @@ export default {
       if(!u.data && !u.loading) loadUsage()
     }
 
-    async function loadUsage(){
-      u.loading=true; u.err=''
-      try{ u.data = await api('/api/llm/usage?days='+u.days) }
-      catch(e){ u.err=''+e }finally{ u.loading=false }
-    }
+    const readUsage = latestRead(u)
+    const loadUsage = ()=>readUsage('/api/llm/usage?days='+u.days)
 
     onMounted(doSearch)
-    return { symbolHref, tab, r, h, u, doSearch, switchEval, switchUsage, loadDim, loadUsage, fmt,
+    return { symbolHref, tab, r, h, u, doSearch, switchEval, switchUsage, loadDim, dimReport, loadUsage, fmt,
              RATINGS, RATING_LABELS, DIMS }
   }
 }

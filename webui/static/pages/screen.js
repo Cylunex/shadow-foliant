@@ -1,5 +1,5 @@
-import { reactive, ref, computed, onMounted } from 'vue'
-import { api, fmt, zh, cls, useSort, loadHeldStockCodes, symbolHref } from '../lib.js'
+import { reactive, ref, computed, onMounted, watch } from 'vue'
+import { api, latestRead, fmt, zh, cls, useSort, loadHeldStockCodes, symbolHref } from '../lib.js'
 import { referenceGroups } from '../selection-view.js'
 
 const INDEXES = [
@@ -120,7 +120,7 @@ export default {
         </div>
       </div>
       <p v-if="review.loading" role="status">正在读取历史批次…</p>
-      <p v-else-if="review.error" class="err" role="alert">{{review.error}}</p>
+      <p v-else-if="review.err" class="err" role="alert">{{review.err}}</p>
       <template v-else-if="review.data">
         <div class="stat-grid">
           <div class="stat-card"><div class="stat-label">完整配对</div><div class="stat-value">{{review.data.rows.length}} 批</div>
@@ -231,25 +231,15 @@ export default {
     const genomeRows = computed(()=>latest.data?.genome_nominations?.rows||[])
     const genomeStatus = computed(()=>({ready:'可用',empty:'无命中',unavailable:'不可用'}[latest.data?.genome_nominations?.status]||'未知'))
     const externalReferences = computed(()=>referenceGroups(latest.data))
-    const review=reactive({days:30,horizon:5,loading:false,error:'',data:null})
-    let reviewVersion=0
+    const review=reactive({days:30,horizon:5,loading:false,err:'',data:null})
     const points=value=>value==null?'—':(value>0?'+':'')+value.toFixed(2)
-    async function loadReview(){
-      const version=++reviewVersion
-      Object.assign(review,{loading:true,data:null,error:''})
-      try{
-        const report=await api('/api/screen/performance?days='+review.days+'&horizon='+review.horizon)
-        if(version===reviewVersion)review.data=report
-      }catch(error){
-        if(version===reviewVersion)review.error=error.message
-      }finally{
-        if(version===reviewVersion)review.loading=false
-      }
-    }
+    const readReview=latestRead(review)
+    const loadReview=()=>readReview('/api/screen/performance?days='+review.days+'&horizon='+review.horizon)
     async function loadLatest(){
+      if(latest.loading)return
       latest.loading=true;latest.err=''
       try{const r=await api('/api/screen/latest');latest.status=r.status;latest.data=r.data||{};latest.meta=r.meta||{};latest.warnings=r.warnings||r.meta?.warnings||[]}
-      catch(e){latest.status='failed';latest.err=''+e}finally{latest.loading=false}
+      catch(e){Object.assign(latest,{status:'failed',data:null,meta:null,warnings:[],err:''+e})}finally{latest.loading=false}
     }
     const statusCn=v=>({success:'快照可用',stale:'快照已过期',missing:'尚无快照',failed:'读取失败'}[v]||v||'未知')
     const debateClass=v=>String(v||'').includes('否决')?'danger':String(v||'').includes('谨慎')?'warning':'success'
@@ -259,18 +249,22 @@ export default {
     const laneText=v=>({core:'PIT核心',satellite:'本地策略',timing:'技术基因组'}[v]||v||'本地')
     function openStock(code){const href=symbolHref('stock',code);if(href)location.hash=href}
     const s = reactive({ index:'000300', n:15, style:'balanced', res:null, err:'', loading:false })
-    const mcols = reactive([])
+    const mcols = computed(()=>s.res?.factors_used||[])
     const w = reactive({ strat:'', rows:null, msg:'', err:'', loading:false })
     const wcols = computed(()=> (w.rows && w.rows.length) ? Object.keys(w.rows[0]).slice(0,9) : [])
     const { sortBy:sortMf, arrow:arrowMf, sorted:sortedTop } = useSort(()=> s.res ? s.res.top : [], 'rank', 1)
     const { sortBy:sortWc, arrow:arrowWc, sorted:sortedWc } = useSort(()=> w.rows, '', 1)
     const disp = v => v==null?'—':(typeof v==='object'?JSON.stringify(v).slice(0,40):''+v)
-    async function runMf(refresh){
-      s.loading=true; s.err=''; if(refresh) s.res=null
-      try{ const r = await api('/api/screen/multifactor?index='+s.index+'&n='+s.n+'&style='+s.style+(refresh?'&refresh=1':'')); mcols.length=0; (r.factors_used||[]).forEach(f=>mcols.push(f)); s.res=r }
-      catch(e){ s.err=''+e }finally{ s.loading=false }
+    const readFactors = latestRead(s, {res:null}, res=>({res}))
+    function runMf(refresh){
+      return readFactors('/api/screen/multifactor?index='+s.index+'&n='+s.n+'&style='+s.style+(refresh?'&refresh=1':''))
     }
-    function setStyle(k){ s.style=k; if(s.res) runMf(false) }   // 切风格即重算(复用缓存,秒回)
+    function setStyle(k){
+      if(s.style===k)return
+      s.style=k
+      if(s.loading || s.res)return runMf(false)
+    }
+    watch([()=>s.index,()=>s.n],()=>readFactors(),{flush:'sync'})
     // 配方选股
     const rp = reactive({ recipe:'低估值蓝筹', codesText:'', res:null, err:'', loading:false })
     const rpParse = () => (rp.codesText.match(/\d{6}/g) || [])
@@ -291,10 +285,10 @@ export default {
       try{ const m = await api('/api/screen/multifactor?index=000300&n=30'); rp.codesText=(m.top||[]).map(x=>x.symbol).join(' ') }
       catch(e){ rp.err='取多因子失败: '+e }
     }
-    async function runWc(k){
-      w.strat=k; w.loading=true; w.err=''; w.rows=null
-      try{ const r = await api('/api/screen/strategy/'+k+'?top_n=10'); w.rows=r.rows; w.msg=r.msg }
-      catch(e){ w.err=''+e }finally{ w.loading=false }
+    const readStrategy = latestRead(w, {rows:null, msg:''}, ({rows,msg})=>({rows,msg}))
+    function runWc(k){
+      w.strat=k
+      return readStrategy('/api/screen/strategy/'+k+'?top_n=10')
     }
     onMounted(loadLatest)
     return { tab, review, loadReview, points, latest, policy, latestFinal, latestRows, laneCounts, localStrategies, genomeRows,

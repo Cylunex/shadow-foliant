@@ -57,8 +57,8 @@ def quotes(codes: List[str]) -> Dict[str, dict]:
             high = float(f[4]); low = float(f[5]); amount = float(f[9])
         except (ValueError, IndexError):
             continue
-        if price <= 0:                     # 停牌/集合竞价前现价 0 → 用昨收兜
-            price = last
+        if price <= 0:  # 停牌或集合竞价前，不能把昨收作为本批实时成交价。
+            continue
         chg = price - last
         pct = (chg / last * 100) if last else 0.0
         result[m.group(1)[2:]] = {

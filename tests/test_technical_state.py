@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from analysis.pattern_recognition import PatternDetector
+from analysis.chan_theory import _pick_ohlc
 from analysis.technical_state import (
     analyze_donchian,
     analyze_risk_quality,
@@ -23,6 +24,13 @@ def _frame(close, volume=None, high=None, low=None):
         "Open": close - 0.05, "High": high, "Low": low,
         "Close": close, "Volume": volume,
     }, index=dates)
+
+
+def test_chan_dates_survive_reset_index():
+    bars = _frame([10, 11, 12])
+    dates = _pick_ohlc(bars)["dt"]
+    assert _pick_ohlc(bars.rename_axis("Date").reset_index())["dt"] == dates
+    assert _pick_ohlc(bars.reset_index(drop=True))["dt"] == ["0", "1", "2"]
 
 
 class PatternFallbackTests(unittest.TestCase):

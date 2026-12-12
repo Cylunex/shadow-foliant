@@ -29,9 +29,12 @@ import time
 import concurrent.futures
 
 # PostgreSQL runtime storage.
-from db_compat import connect as db_connect
+from db_compat import USE_POSTGRES, connect as db_connect
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
+from jobs.isolated_runtime import record_outcome
+from jobs.task_health import scheduled_outcome
+from jobs.task_history import dependency_satisfied, scheduled_today
 from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES
 from jobs.schedule_policy import DAILY_BACKTEST_RETRY_TIMES, EVENING_TIMES, MARKET_DATA_TIMES, REVISION_REPLAY_TIMES, WEEKEND_TIMES
 
@@ -227,6 +230,7 @@ def get_market_snapshot(date: str = None) -> Optional[Dict]:
 
 def _log_run(job_name: str, status: str, error: str = None,
              started_at: str = None, finished_at: str = None, notify: bool = True):
+    record_outcome(job_name, status, error)
     # 整个 jobs_hub 的可观测性靠这一个 DB 写入点,它被成功/失败/跳过三条路径调用。
     # 必须设防：遥测连接失效时，写失败不能击穿任务执行/调度。
     # (尤其 except 路径与 _skip_if_not_trading 内的调用,二次抛出会丢日志/让静默跳过变异常)。
@@ -521,30 +525,13 @@ def task_portfolio_indicator_snapshot():
                  finished_at=datetime.now().isoformat())
 
 
-def _latest_job_run_today(job_name: str, success_only: bool = False) -> Optional[Dict]:
-    """读取任务今天最近一次运行；依赖调度与任务内 barrier 共用同一判定口径。"""
-    conn = None
+def _latest_job_run_today(job_name: str, *, prefer_success: bool = False) -> Optional[Dict]:
+    """依赖调度、任务内等待及手动队列共用上海业务日和任务完成判定。"""
+    conn = db_connect(_SNAPSHOT_DB_PATH)
     try:
-        local_now = datetime.now().astimezone()
-        day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        day_end = day_start + timedelta(days=1)
-        conn = db_connect(_SNAPSHOT_DB_PATH)
-        cur = conn.cursor()
-        status_sql = " AND status='success'" if success_only else ''
-        cur.execute(f"""SELECT started_at, finished_at, status, error FROM job_runs
-                        WHERE job_name=? AND started_at >= ? AND started_at < ?{status_sql}
-                        ORDER BY id DESC LIMIT 1""",
-                    (job_name, day_start.isoformat(), day_end.isoformat()))
-        row = cur.fetchone()
-        if not row:
-            return None
-        return {
-            'started_at': row[0], 'finished_at': row[1],
-            'status': str(row[2]), 'error': row[3],
-        }
+        return scheduled_today(conn.cursor(), job_name, postgres=USE_POSTGRES, prefer_success=prefer_success)
     finally:
-        if conn is not None:
-            conn.close()
+        conn.close()
 
 
 def _latest_job_run_since(job_name: str, started_at: str) -> Optional[Dict]:
@@ -601,9 +588,9 @@ def _wait_task_dependency(job: str, dependency: str,
             try:
                 # 任意一次成功已足以说明今日缓存可用；之后的手动重跑即使失败，也不应
                 # 抹掉此前成功产物、误阻塞所有下游。
-                if _latest_job_run_today(dependency, success_only=True):
+                row = _latest_job_run_today(dependency, prefer_success=True)
+                if dependency_satisfied(row):
                     return True
-                row = _latest_job_run_today(dependency)
                 with _TASK_LOCK:
                     dependency_running = dependency in _TASK_START_TS
             except Exception:
@@ -688,8 +675,7 @@ def task_daily_backtest(*, retry_only=False):
             get_variants_for_eval, save_strategy_score,
             update_variant_fitness, update_stock_affinity,
             evolve_generation, compute_strategy_score,
-            build_evolution_report, default_params,
-            coerce_params, STRATEGY_PARAM_SPACE,
+            build_evolution_report, STRATEGY_PARAM_SPACE,
             FIXED_STRATEGIES, evolve_composed, ensure_composed_population,
             cull_variants,
         )
@@ -1378,7 +1364,7 @@ def task_fund_dca_reminder():
         return
     started = datetime.now(ZoneInfo('Asia/Shanghai')).isoformat()
     try:
-        import fund_db, fund_dca
+        import fund_db
         fund_db.init_db()
         today = datetime.now(ZoneInfo('Asia/Shanghai'))
         from fund.fund_service import process_due_plans, render_due
@@ -1895,7 +1881,7 @@ def _run_with_log(name, func, *a, **kw):
     cancel_event = threading.Event()
     with _TASK_LOCK:
         if name in {'daily_backtest', 'losna_research'} and name in _TASK_START_TS:
-            return
+            return {'status': 'skipped', 'error': 'already_running'}
         _TASK_START_TS[name] = t0
         _TASK_CANCEL_EVENTS[name] = cancel_event
         _TASK_WAITING_ON.pop(name, None)
@@ -1916,7 +1902,7 @@ def _run_with_log(name, func, *a, **kw):
                          started_at=datetime.fromtimestamp(t0).astimezone().isoformat(),
                          finished_at=datetime.now().astimezone().isoformat(), notify=False)
                 _notify_dependency_wait(name, waiting_on, msg)
-                return
+                return {'status': 'skipped', 'error': msg}
             msg = f'execution_timeout: exceeded {timeout}s; child_terminated=true'
             print(f'[jobs_hub] ⏱️ {name} 执行阶段超时 '
                   f'(耗时 {elapsed:.1f}s, 阈值 {timeout}s)', flush=True)
@@ -1924,24 +1910,26 @@ def _run_with_log(name, func, *a, **kw):
                      started_at=datetime.fromtimestamp(t0).astimezone().isoformat(),
                      finished_at=datetime.now().astimezone().isoformat(), notify=False)
             _notify_execution_timeout(name, elapsed, timeout)
-            return
+            return {'status': 'timeout', 'error': msg}
         if isolated.get('status') == 'error':
             category = str(isolated.get('error_category') or 'execution_failed')[:80]
             reason = str(isolated.get('error_message') or '')[:240]
             suffix = f':{reason}' if reason else ''
             print(f'[jobs_hub] ❌ {name} 失败 (耗时 {elapsed:.1f}s): '
                   f'{category}{suffix}', flush=True)
-            _log_run(name, 'error', error=f'isolated_task_failed:{category}{suffix}',
+            msg = f'isolated_task_failed:{category}{suffix}'
+            _log_run(name, 'error', error=msg,
                      started_at=datetime.fromtimestamp(t0).astimezone().isoformat(),
                      finished_at=datetime.now().astimezone().isoformat(), notify=False)
             _notify_task_error(name)
-            return
-        outcome = _latest_job_run_since(
+            return {'status': 'error', 'error': msg}
+        outcome = isolated.get('outcome') or _latest_job_run_since(
             name, datetime.fromtimestamp(t0).astimezone().isoformat()
         )
-        status = str((outcome or {}).get('status') or 'success')
-        detail = str((outcome or {}).get('error') or '')
-        if status == 'error':
+        outcome = scheduled_outcome({'job_name': name, **(outcome or {'status': 'success'})})
+        status = outcome['status']
+        detail = str(outcome.get('error') or '')
+        if status in {'error', 'failed', 'timeout', 'interrupted'}:
             print(f'[jobs_hub] ⚠️ {name} 已降级收尾 (耗时 {elapsed:.1f}s): '
                   f'{detail[:120]}', flush=True)
         elif status == 'skipped':
@@ -1952,14 +1940,17 @@ def _run_with_log(name, func, *a, **kw):
                   f'{detail[:120]}', flush=True)
         else:
             print(f'[jobs_hub] ✅ {name} 完成 (耗时 {elapsed:.1f}s)', flush=True)
+        return outcome
     except Exception as e:
         elapsed = time.time() - t0
         print(f'[jobs_hub] ❌ {name} 失败 (耗时 {elapsed:.1f}s): '
               f'{type(e).__name__}: {str(e)[:120]}', flush=True)
-        _log_run(name, 'error', error=f'task_runtime_failed:{type(e).__name__}',
+        msg = f'task_runtime_failed:{type(e).__name__}'
+        _log_run(name, 'error', error=msg,
                  started_at=datetime.fromtimestamp(t0).astimezone().isoformat(),
                  finished_at=datetime.now().astimezone().isoformat(), notify=False)
         _notify_task_error(name)
+        return {'status': 'error', 'error': msg}
     finally:
         with _TASK_LOCK:
             _TASK_START_TS.pop(name, None)
@@ -1989,14 +1980,13 @@ def _dependency_state(dependency: str) -> Dict:
     except Exception:
         pass
     try:
-        success = _latest_job_run_today(dependency, success_only=True)
-        if success and success.get('finished_at'):
-            return {'state': 'ready', 'dependency': dependency, 'run': success}
+        latest = _latest_job_run_today(dependency, prefer_success=True)
+        if dependency_satisfied(latest):
+            return {'state': 'ready', 'dependency': dependency, 'run': latest}
         with _TASK_LOCK:
             running = dependency in _TASK_START_TS
         if running:
             return {'state': 'pending', 'dependency': dependency, 'reason': 'running'}
-        latest = _latest_job_run_today(dependency)
         if latest:
             return {
                 'state': 'blocked', 'dependency': dependency,
@@ -2169,7 +2159,7 @@ class _JobsHub:
                 print(f'[jobs_hub] ▶ 手动任务已领取: {run["task_name"]} '
                       f'run_id={run["run_id"][:8]} attempt={run.get("attempts")}', flush=True)
             except Exception as exc:
-                requeue_claimed_task(run['run_id'], f'提交 worker 失败: {exc}')
+                requeue_claimed_task(run, f'提交 worker 失败: {exc}')
                 raise
 
     def _poll_deferred_tasks(self):
@@ -2758,13 +2748,12 @@ def task_morning_strategy():
 
         # ─── 1. 龙虎榜数据（昨日） — 增强版 ───
         dragon_tiger_summary = '（无数据）'
-        dragon_tiger_detailed = ''
         try:
             dt_data = datahub.dragon_tiger_detail(lookback_date)
             if dt_data:
                 # AI prompt 用简版摘要
                 lines = []
-                for i, row in enumerate(dt_data[:15], 1):
+                for row in dt_data[:15]:
                     code = row.get('SECURITY_CODE', '')
                     name = row.get('SECURITY_NAME_ABBR', '')[:8]
                     net = (row.get('BILLBOARD_NET_AMT') or 0) / 10000
@@ -2773,31 +2762,6 @@ def task_morning_strategy():
                         lines.append(f'  {code} {name} 净{net:.0f}万 涨{chg}%')
                 dragon_tiger_summary = '\n'.join(lines) if lines else '（无数据）'
 
-                # 详细版（替换独立龙虎榜日报）
-                dt_lines = [f'🐉 龙虎榜 ({len(dt_data)}条)', '']
-                dt_lines.append('🏆 净买入 TOP 10')
-                for i, row in enumerate(dt_data[:10], 1):
-                    code = row.get('SECURITY_CODE', '')
-                    name = row.get('SECURITY_NAME_ABBR', '')
-                    net = (row.get('BILLBOARD_NET_AMT') or 0) / 10000
-                    buy = (row.get('BILLBOARD_BUY_AMT') or 0) / 10000
-                    sell = (row.get('BILLBOARD_SELL_AMT') or 0) / 10000
-                    chg = round(float(row.get('CHANGE_RATE') or 0), 2)
-                    reason = (row.get('EXPLANATION') or '')[:20]
-                    # A 股惯例:红涨绿跌, 净流入大额 → 红(利好), 净流出 → 绿
-                    emoji = '🔴' if net > 5000 else ('⚪' if net > 0 else '🟢')
-                    dt_lines.append(f'  {i}. {code} {name} {emoji}净{net:.0f}万 涨{chg}% — {reason}')
-                # 净卖出 TOP 5
-                sorted_sell = sorted(dt_data, key=lambda x: (x.get('BILLBOARD_NET_AMT') or 0))
-                dt_lines.append('')
-                dt_lines.append('📉 净卖出 TOP 5')
-                for i, row in enumerate(sorted_sell[:5], 1):
-                    code = row.get('SECURITY_CODE', '')
-                    name = row.get('SECURITY_NAME_ABBR', '')
-                    net = (row.get('BILLBOARD_NET_AMT') or 0) / 10000
-                    # A 股惯例:净卖出 = 利空 = 绿
-                    dt_lines.append(f'  {i}. {code} {name} 🟢净卖{abs(net):.0f}万')
-                dragon_tiger_detailed = '\n'.join(dt_lines)
         except Exception as e:
             dragon_tiger_summary = f'(拉取失败: {e})'
 
@@ -5966,7 +5930,6 @@ def task_morning_portfolio():
         if not scans:
             intraday = _run_fixed_intraday('10:05')
             if intraday.get('data_quality'):
-                from jobs.intraday_decision_monitor import format_fixed_summary
                 _publish_morning_intraday(intraday)
             _log_run(job, _intraday_job_log_status(intraday),
                      error=(f"decision_status={intraday.get('status')}; "
@@ -6087,7 +6050,6 @@ def task_morning_portfolio():
         )
         intraday = _run_fixed_intraday('10:05')
         if intraday.get('data_quality'):
-            from jobs.intraday_decision_monitor import format_fixed_summary
             _publish_morning_intraday(intraday)
         else:
             _push_daily(_title, _body)
@@ -6204,7 +6166,6 @@ def task_afternoon_portfolio():
     started = datetime.now().isoformat()
     try:
         _refresh_market_gate('14:35')
-        import os as _os6
         from application.portfolio_daily import LIMIT
         target = LIMIT
         from eod_review import run_eod_review

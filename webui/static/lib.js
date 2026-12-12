@@ -70,6 +70,33 @@ export async function api(path, opts){
   return j.data
 }
 
+// 每个结果区独立管理 GET。重复点击复用在途请求，传空路径清空并取消。
+export function latestRead(state, empty = {data:null}, project = data => ({data})){
+  let active
+  return function read(path){
+    if(path && active?.path === path) return active.promise
+    active?.controller.abort()
+    active = null
+    Object.assign(state, empty, {loading:Boolean(path), err:''})
+    if(!path) return
+
+    const request = {path, controller:new AbortController()}
+    active = request
+    // 即使响应在取消之前已到达，旧请求也不能写数据、报错或熄灭新请求的加载状态。
+    request.promise = api(path, {signal:request.controller.signal}).then(data=>{
+      if(active === request) Object.assign(state, project(data))
+    }).catch(error=>{
+      if(active === request) state.err = error.message || String(error)
+    }).finally(()=>{
+      if(active === request){
+        state.loading = false
+        active = null
+      }
+    })
+    return request.promise
+  }
+}
+
 export function symbolHref(page, code){
   const value=String(code??'')
   return /^[0-9]{6}$/.test(value)?`#${page}?code=${value}`:undefined

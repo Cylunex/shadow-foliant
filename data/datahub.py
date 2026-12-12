@@ -40,9 +40,11 @@
 """
 from __future__ import annotations
 
+import math
 import time as _time
 import unicodedata
 from typing import Any, Callable, Dict, List, Tuple
+from zoneinfo import ZoneInfo
 
 import _bootstrap  # noqa: F401
 
@@ -175,7 +177,7 @@ _ROUTE_INFLIGHT_LOCK = _route_threading.Lock()
 
 
 def _route(capability: str, sources: List[Tuple[str, Callable[[], Any]]], empty=None,
-           timeout: int = None, *, accept: Callable[[Any], bool] | None = None):
+           timeout: float | None = None, *, accept: Callable[[Any], bool] | None = None):
     """稳定等级优先，同等级按健康度排序，返回第一个非空结果。
     sources: [(源名, 无参thunk), ...]。与缓存共用有效结果判定，结构性空字典也触发降级。
     有限等待和整条路由预算；底层超时线程不能强制取消，保留 inflight 防重入。"""
@@ -230,7 +232,7 @@ def _route(capability: str, sources: List[Tuple[str, Callable[[], Any]]], empty=
             fut = _ROUTE_POOL.submit(invoke)
             v = fut.result(timeout=min(to, remaining))
         except _cf.TimeoutError:
-            if fut.cancel():
+            if fut is None or fut.cancel():
                 with _ROUTE_INFLIGHT_LOCK:
                     _ROUTE_INFLIGHT.discard(key)
             _record(key, False, _time.time() - t0,
@@ -241,7 +243,8 @@ def _route(capability: str, sources: List[Tuple[str, Callable[[], Any]]], empty=
                 print(f"[datahub] ⏱️ {key} 源超时 {to}s, 切下一个源(60s 内同源仅提示一次)", flush=True)
             continue
         except Exception:
-            if fut is None or fut.done():
+            # 已执行的任务在 invoke 的 finally 中释放；此时同名槽可能已由另一请求占用。
+            if fut is None or fut.cancelled():
                 with _ROUTE_INFLIGHT_LOCK:
                     _ROUTE_INFLIGHT.discard(key)
             _record(key, False, _time.time() - t0,
@@ -306,6 +309,7 @@ import os as _os
 import functools as _ft
 import hashlib as _hashlib
 import pickle as _pickle
+import tempfile as _tempfile
 import threading as _threading
 
 _CACHE_ON = _os.getenv("DATAHUB_CACHE", "true").lower() not in ("false", "0", "no")
@@ -369,7 +373,7 @@ def _is_trading_hours() -> bool:
     """工作日 09:15–15:05 视为盘中(用于挑选实时域的短 TTL)。异常按非盘中。"""
     try:
         from datetime import datetime as _dt
-        n = _dt.now()
+        n = _dt.fromtimestamp(_time.time(), ZoneInfo("Asia/Shanghai"))
         if n.weekday() >= 5:
             return False
         m = n.hour * 60 + n.minute
@@ -415,6 +419,15 @@ def _cache_file(key: str) -> str:
     return _os.path.join(_CACHE_DIR, domain, name + ".pkl")
 
 
+def _remember(key: str, written_at: float, value):
+    """L1/L2 回读和新数据使用相同的容量上限，不延长原始有效期。"""
+    with _MEM_LOCK:
+        if key not in _MEM and len(_MEM) >= _MEM_MAX:
+            for old in sorted(_MEM, key=lambda k: _MEM[k][0])[:max(1, _MEM_MAX // 4)]:
+                del _MEM[old]
+        _MEM[key] = (written_at, value)
+
+
 def _cache_get(key: str, ttl: int):
     now = _time.time()
     # L0 内存
@@ -423,48 +436,56 @@ def _cache_get(key: str, ttl: int):
     if ent and (now - ent[0]) < ttl:
         v = ent[1]
         return v.copy() if isinstance(v, pd.DataFrame) else v
-    # L1 Redis(JSON 友好值;DataFrame 不走 Redis)
+    # L1 保存写入时刻。开盘后按盘中 TTL 重新判断，不能沿用盘外 30 分钟。
     try:
         from core import cache as _rc
-        v = _rc.cache_get("dh:" + key)
-        if v is not None:
-            with _MEM_LOCK:
-                _MEM[key] = (now, v)
+        entry = _rc.cache_get("dh:" + key + ":v2")
+        if entry is not None and _time.time() - entry[0] < ttl:
+            written_at, v = entry
+            _remember(key, written_at, v)
             return v
     except Exception:
         pass
     # L2 本地文件(pickle,含 DataFrame;按 mtime 判 TTL)
     try:
-        f = _cache_file(key)
-        if _os.path.isfile(f) and (now - _os.path.getmtime(f)) < ttl:
-            with open(f, "rb") as fh:
+        with open(_cache_file(key), "rb") as fh:
+            written_at = _os.fstat(fh.fileno()).st_mtime
+            if _time.time() - written_at < ttl:
                 v = _pickle.load(fh)
-            with _MEM_LOCK:
-                _MEM[key] = (now, v)
-            return v
+                _remember(key, written_at, v)
+                return v.copy() if isinstance(v, pd.DataFrame) else v
     except Exception:
         pass
     return None
 
 
+def _atomic_pickle(path: str, value, *, written_at: float | None = None) -> None:
+    """同目录写完后再替换，防止跨进程读取半份行情或写入失败损坏旧缓存。"""
+    folder = _os.path.dirname(path)
+    _os.makedirs(folder, exist_ok=True)
+    tmp = _tempfile.NamedTemporaryFile(dir=folder, delete=False)
+    try:
+        with tmp:
+            _pickle.dump(value, tmp, protocol=_pickle.HIGHEST_PROTOCOL)
+        if written_at is not None:
+            _os.utime(tmp.name, (written_at, written_at))
+        _os.replace(tmp.name, path)
+    finally:
+        if _os.path.exists(tmp.name):
+            _os.unlink(tmp.name)
+
+
 def _cache_put(key: str, val, ttl: int):
     now = _time.time()
-    with _MEM_LOCK:
-        if len(_MEM) >= _MEM_MAX:   # 软上限:淘汰最旧 1/4
-            for k in sorted(_MEM, key=lambda k: _MEM[k][0])[: _MEM_MAX // 4]:
-                _MEM.pop(k, None)
-        _MEM[key] = (now, val)
+    _remember(key, now, val)
     if not isinstance(val, pd.DataFrame):   # DataFrame 只落文件
         try:
             from core import cache as _rc
-            _rc.cache_set("dh:" + key, val, ttl)
+            _rc.cache_set("dh:" + key + ":v2", [now, val], ttl)
         except Exception:
             pass
     try:
-        f = _cache_file(key)
-        _os.makedirs(_os.path.dirname(f), exist_ok=True)
-        with open(f, "wb") as fh:
-            _pickle.dump(val, fh)
+        _atomic_pickle(_cache_file(key), val, written_at=now)
     except Exception:
         pass
 
@@ -478,37 +499,68 @@ def _dh_cache(domain: str):
                 kwargs.pop("use_cache", None)
                 return fn(*args, **kwargs)
             ttl = _ttl_for(domain)
-            key = _mk_key(domain, args, kwargs)
+            if domain == "quotes":
+                # 同样的代码只查一次。旧批次可能把停牌昨收记作现价，不能沿用。
+                codes = _quote_codes(*args, **kwargs)
+                args, kwargs = (codes,), {}
+                key = _mk_key(domain, ("v2", codes), {})
+            else:
+                key = _mk_key(domain, args, kwargs)
             hit = _cache_get(key, ttl)
+            if domain == "quotes" and hit is not None and len(hit) != len(codes):
+                hit = None
             if hit is not None and (domain != "sector_ranking" or hit.get("status") == "ok"):
                 _CACHE_HITS[domain] = _CACHE_HITS.get(domain, 0) + 1
+                if domain == "quotes":
+                    return {code: row.copy() for code, row in hit.items()}
                 return hit
             _CACHE_MISS[domain] = _CACHE_MISS.get(domain, 0) + 1
             val = fn(*args, **kwargs)
-            if _nonempty(val) and not (domain=='fund_nav' and isinstance(val,pd.DataFrame) and (val.attrs.get('quality') or {}).get('status')!='ready'):
-                _cache_put(key, val, ttl)
+            if domain == "quotes" and len(val) != len(codes):
+                return val  # 本次保留可用行，缺失标的下次重试。
+            if domain == "fund_nav" and isinstance(val, pd.DataFrame):
+                if (val.attrs.get("quality") or {}).get("status") != "ready":
+                    return val
+            if _nonempty(val):
+                # 调用方会在报价行上补充持仓等展示字段，不能污染后续读取。
+                cached = {code: row.copy() for code, row in val.items()} if domain == "quotes" else val
+                _cache_put(key, cached, ttl)
             return val
         return wrap
     return deco
 
 
+def _clear_cache_files(root: str) -> int:
+    removed = 0
+    try:
+        with _os.scandir(root) as files:
+            for entry in files:
+                if entry.name.endswith(".pkl") and entry.is_file(follow_symlinks=False):
+                    try:
+                        _os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return removed
+
+
 def cache_clear(domain: str = None) -> dict:
-    """清缓存。domain=None 清全部域;否则只清该域。返回 {mem_cleared, file_cleared}。"""
+    """按域清理缓存，仅移除域目录下的普通 .pkl 文件。"""
+    if domain is not None and (not isinstance(domain, str) or not domain.isidentifier()):
+        raise ValueError("无效缓存域")
     n_mem = n_file = 0
     with _MEM_LOCK:
         for k in [k for k in _MEM if domain is None or k.startswith(domain + ":")]:
             _MEM.pop(k, None)
             n_mem += 1
     try:
-        import shutil
-        roots = ([_os.path.join(_CACHE_DIR, d) for d in _os.listdir(_CACHE_DIR)]
-                 if domain is None and _os.path.isdir(_CACHE_DIR)
-                 else [_os.path.join(_CACHE_DIR, domain)])
-        for p in roots:
-            if _os.path.isdir(p):
-                n_file += len([x for x in _os.listdir(p) if x.endswith(".pkl")])
-                shutil.rmtree(p, ignore_errors=True)
-    except Exception:
+        with _os.scandir(_CACHE_DIR) as entries:
+            roots = [entry.path for entry in entries
+                     if (domain is None or entry.name == domain) and entry.is_dir(follow_symlinks=False)]
+        n_file = sum(_clear_cache_files(root) for root in roots)
+    except OSError:
         pass
     try:
         from core import cache as _rc
@@ -681,6 +733,21 @@ def _fuyao_priority_tier() -> int:
         return 0
 
 
+def _quote_codes(codes) -> List[str]:
+    normalized = (_norm_code(raw) for raw in (codes or []) if raw is not None)
+    return list(dict.fromkeys(code for code in normalized if code))
+
+
+def _quote_price(row) -> float | None:
+    if not isinstance(row, dict) or isinstance(row.get("price"), bool):
+        return None
+    try:
+        price = float(row.get("price"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
 def quotes(codes: List[str]) -> Dict[str, dict]:
     """批量实时行情。返回 {code(6位): 标准quote dict}。
     datahub 级多源链(2026-08 增补正式 API 与 TDX 协议源):
@@ -692,7 +759,7 @@ def quotes(codes: List[str]) -> Dict[str, dict]:
       - tdx-python:Python 3.12+ 环境的增强 TDX 兜底
       - easy-tdx:仅在显式启用时加入旧协议兼容链
     _route 按健康度排序:某源连续卡死会降级,其余自动上位,不再让单点拖垮取数。"""
-    codes = list(dict.fromkeys(_norm_code(c) for c in (codes or []) if _norm_code(c)))
+    codes = _quote_codes(codes)
     if not codes:
         return {}
     sources = [
@@ -741,14 +808,20 @@ def quotes(codes: List[str]) -> Dict[str, dict]:
             break
         raw = _route(
             "quotes", [(name, lambda wanted=missing, call=fetch: call(wanted))],
-            empty={}, timeout=max(1, min(_SOURCE_TIMEOUT, int(remaining))),
-        ) or {}
+            empty={}, timeout=min(_SOURCE_TIMEOUT, remaining),
+        )
+        if not isinstance(raw, dict):
+            continue
         retrieved_at = pd.Timestamp.now(tz="Asia/Shanghai").isoformat()
+        wanted = set(missing)
         for raw_code, raw_quote in raw.items():
             code = _norm_code(raw_code)
-            if code not in missing or not isinstance(raw_quote, dict):
+            if code not in wanted:
                 continue
-            quote_row = dict(raw_quote)
+            price = _quote_price(raw_quote)
+            if price is None:
+                continue
+            quote_row = dict(raw_quote, price=price)
             quote_row.setdefault("source", name)
             # Provider timestamps win. For live endpoints without a row time,
             # retain the bounded batch receipt time instead of dropping as-of.
@@ -1430,7 +1503,7 @@ def _tag_kline(df: pd.DataFrame, source: str, *, stale: bool = False,
         df.attrs.update({
             'datahub_source': actual_source or source,
             'datahub_stale': bool(stale),
-            'datahub_cache_age_days': round(float(cache_age_days or 0), 2),
+            'datahub_cache_age_days': float(cache_age_days or 0),
             'datahub_interval': interval,
         })
         if cache_written_at is not None:
@@ -1453,10 +1526,32 @@ def kline_quality(df: pd.DataFrame, max_stale_days: float = 3.0) -> dict:
     allowed_age_days = max_stale_days
     if _is_intraday_interval(interval):
         allowed_age_days = min(max_stale_days, 10 / 1440)
-    actionable = not (stale and age > allowed_age_days)
+    actionable = age <= allowed_age_days
+    stale = stale or not actionable
     return {'usable': True, 'actionable': actionable, 'stale': stale,
             'cache_age_days': age, 'source': df.attrs.get('datahub_source', 'unknown'),
             'reason': '' if actionable else f'stale_cache_{age:.1f}d'}
+
+
+def _read_kline_cache(path: str, interval: str, *, allow_stale: bool) -> pd.DataFrame:
+    """只读、常规和降级取数统一以实际打开的文件为准，保留精确年龄。"""
+    try:
+        with open(path, 'rb') as cached:
+            written_at = _os.fstat(cached.fileno()).st_mtime
+            age = _time.time() - written_at
+            stale = age >= _kline_ttl(interval)
+            if stale and not allow_stale:
+                return pd.DataFrame()
+            frame = pd.read_pickle(cached)
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
+            return _tag_kline(
+                frame, 'stale_cache' if stale else 'fresh_cache',
+                stale=stale, cache_age_days=age / 86400, interval=interval,
+                cache_written_at=written_at,
+            )
+    except Exception:
+        pass
+    return pd.DataFrame()
 
 
 def kline(code: str, period: str = "1y", interval: str = "1d", use_cache: bool = True,
@@ -1475,38 +1570,10 @@ def kline(code: str, period: str = "1y", interval: str = "1d", use_cache: bool =
     suffix = '_qfq' if adjust == 'qfq' else ''
     cache_f = _os.path.join(_KLINE_DIR, f"{_norm_code(code)}_{period}_{interval}{suffix}.pkl")
     if use_cache:
-        try:
-            if (_os.path.isfile(cache_f)
-                    and (_time.time() - _os.path.getmtime(cache_f)) < _kline_ttl(interval)):
-                with open(cache_f, 'rb') as cached_file:
-                    df = pd.read_pickle(cached_file)
-                    written_at = _os.fstat(cached_file.fileno()).st_mtime
-                if isinstance(df, pd.DataFrame) and not df.empty:
-                    age = (_time.time() - written_at) / 86400
-                    return _tag_kline(df, 'fresh_cache', cache_age_days=age, interval=interval,
-                                      cache_written_at=written_at)
-        except Exception:
-            pass
-
-    if cache_only:
-        if not use_cache:
-            return pd.DataFrame()
-        try:
-            if _os.path.isfile(cache_f):
-                with open(cache_f, 'rb') as cached_file:
-                    cached = pd.read_pickle(cached_file)
-                    written_at = _os.fstat(cached_file.fileno()).st_mtime
-                if isinstance(cached, pd.DataFrame) and not cached.empty:
-                    age_seconds = _time.time() - written_at
-                    age = age_seconds / 86400
-                    stale = age_seconds >= _kline_ttl(interval)
-                    return _tag_kline(
-                        cached, 'stale_cache' if stale else 'fresh_cache',
-                        stale=stale, cache_age_days=age, interval=interval,
-                        cache_written_at=written_at,
-                    )
-        except Exception:
-            pass
+        cached = _read_kline_cache(cache_f, interval, allow_stale=cache_only)
+        if not cached.empty or cache_only:
+            return cached
+    elif cache_only:
         return pd.DataFrame()
 
     # 分钟线使用 zzshare → Python 3.10+ eltdx → Python 3.12+ tdx-python → 旧协议兼容链。
@@ -1544,23 +1611,9 @@ def kline(code: str, period: str = "1y", interval: str = "1d", use_cache: bool =
         df = _sanitize_kline(df)
         if isinstance(df, pd.DataFrame) and not df.empty:
             if use_cache:
-                try:
-                    _os.makedirs(_KLINE_DIR, exist_ok=True)
-                    df.to_pickle(cache_f)
-                except Exception:
-                    pass
+                _write_kline_cache(code, period, interval, df, adjust)
             return _tag_kline(df, 'live', interval=interval)
-        if use_cache:
-            try:
-                if _os.path.isfile(cache_f):
-                    stale = pd.read_pickle(cache_f)
-                    if isinstance(stale, pd.DataFrame) and not stale.empty:
-                        age = (_time.time() - _os.path.getmtime(cache_f)) / 86400
-                        return _tag_kline(stale, 'stale_cache', stale=True,
-                                          cache_age_days=age, interval=interval)
-            except Exception:
-                pass
-        return pd.DataFrame()
+        return _read_kline_cache(cache_f, interval, allow_stale=True) if use_cache else pd.DataFrame()
 
     # baostock(证券宝)免费全历史(1990至今)+ 稳定(不像东财常被反爬封):
     #   · 长周期(≥2y)居首拿全历史(解新浪~365根回测深度限制);
@@ -1584,11 +1637,7 @@ def kline(code: str, period: str = "1y", interval: str = "1d", use_cache: bool =
             pass
         if isinstance(_bl, pd.DataFrame) and not _bl.empty:
             if use_cache:
-                try:
-                    _os.makedirs(_KLINE_DIR, exist_ok=True)
-                    _bl.to_pickle(cache_f)
-                except Exception:
-                    pass
+                _write_kline_cache(code, period, interval, _bl, adjust)
             return _tag_kline(_bl, 'live', interval=interval)
 
     if adjust == 'raw':
@@ -1664,27 +1713,16 @@ def kline(code: str, period: str = "1y", interval: str = "1d", use_cache: bool =
     # 取数成功 → 写缓存(刷新 mtime)返回
     if isinstance(df, pd.DataFrame) and not df.empty:
         if use_cache:
-            try:
-                _os.makedirs(_KLINE_DIR, exist_ok=True)
-                df.to_pickle(cache_f)
-            except Exception:
-                pass
+            _write_kline_cache(code, period, interval, df, adjust)
         return _tag_kline(df, 'live', interval=interval)
-    # —— 取数失败(空 DF)——
-    # ① 历史缓存兜底(即使已过 TTL):缓存不主动过期删除,源全挂时永远有历史 K线可用(2026-06-26)。
-    #    回测/因子/技术分析宁可用几天前的历史序列,也好过空 DF 直接断流。
+    # ① 外部源不可用时可回读历史缓存，决策侧仍须遵守 kline_quality 年龄门槛。
     if use_cache:
-        try:
-            if _os.path.isfile(cache_f):
-                stale = pd.read_pickle(cache_f)
-                if isinstance(stale, pd.DataFrame) and not stale.empty:
-                    _age_d = int((_time.time() - _os.path.getmtime(cache_f)) / 86400)
-                    print(f'[datahub.kline] {_norm_code(code)} {period}{suffix} 取数失败,'
-                          f'回退历史缓存(age {_age_d}d)', flush=True)
-                    return _tag_kline(stale, 'stale_cache', stale=True,
-                                      cache_age_days=_age_d, interval=interval)
-        except Exception:
-            pass
+        cached = _read_kline_cache(cache_f, interval, allow_stale=True)
+        if not cached.empty:
+            age = cached.attrs['datahub_cache_age_days']
+            print(f'[datahub.kline] {_norm_code(code)} {period}{suffix} 取数失败,'
+                  f'回退历史缓存(age {age:.2f}d)', flush=True)
+            return cached
     # ② qfq 且无历史缓存可兜 → 退回 raw(技术分析有数据胜过无;raw 自身也走①历史兜底)。绝不写 qfq 缓存防污染。
     if adjust == 'qfq':
         return kline(code, period, interval, use_cache=use_cache, adjust='raw')
@@ -1720,9 +1758,8 @@ def _write_kline_cache(code: str, period: str, interval: str, df: pd.DataFrame,
     if not isinstance(df, pd.DataFrame) or df.empty:
         return False
     try:
-        _os.makedirs(_KLINE_DIR, exist_ok=True)
         suffix = '_qfq' if adjust == 'qfq' else ''
-        df.to_pickle(_os.path.join(_KLINE_DIR, f"{_norm_code(code)}_{period}_{interval}{suffix}.pkl"))
+        _atomic_pickle(_os.path.join(_KLINE_DIR, f"{_norm_code(code)}_{period}_{interval}{suffix}.pkl"), df)
         return True
     except Exception:
         return False
@@ -1843,17 +1880,8 @@ def index_kline(code: str, period: str = "3y", use_cache: bool = True, *,
     if not _covers_index_sessions(df, required_dates):
         return pd.DataFrame()
     if isinstance(df, pd.DataFrame) and not df.empty and use_cache:
-        import tempfile
         try:
-            _os.makedirs(_KLINE_DIR, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=_KLINE_DIR, delete=False) as tmp:
-                pass
-            try:
-                df.to_pickle(tmp.name)
-                _os.replace(tmp.name, cache_f)
-            finally:
-                if _os.path.exists(tmp.name):
-                    _os.unlink(tmp.name)
+            _atomic_pickle(cache_f, df)
         except OSError:
             if required_dates:
                 raise

@@ -1,10 +1,11 @@
+import sqlite3
 import unittest
 from unittest import mock
 
 from portfolio import portfolio_snapshot
 from portfolio.portfolio_snapshot import (
     _infer_trade_watermark,
-    _watermarked_trade_flow,
+    _snapshot_trade_flow,
 )
 
 
@@ -42,35 +43,36 @@ class PortfolioSnapshotCashflowTests(unittest.TestCase):
         conn.commit.assert_called_once()
         conn.close.assert_called_once()
 
-    def test_late_backfilled_trade_enters_next_snapshot_as_cashflow(self):
-        trades = [
-            {
-                'id': 10,
-                'trade_type': '买入',
-                'amount': 1000,
-                'trade_time': '2026-08-01 10:00:00+00:00',
-                'created_at': '2026-08-20 08:50:00',
-            },
-            {
-                'id': 11,
-                'trade_type': '买入',
-                'amount': 500,
-                # 成交日期早于快照也无妨；录入时间才决定它首次进入哪张快照。
-                'trade_time': '2026-08-10 10:00:00+00:00',
-                'created_at': '2026-08-20 09:10:00',
-            },
-        ]
+    def trade_cursor(self):
+        conn = sqlite3.connect(':memory:')
+        self.addCleanup(conn.close)
+        cur = conn.cursor()
+        cur.execute("""CREATE TABLE trade_records(
+            id INTEGER, trade_type TEXT, amount REAL, trade_time TEXT, created_at TEXT)""")
+        return cur
 
-        previous = _infer_trade_watermark(trades, '2026-08-20T09:00:00+00:00')
-        self.assertEqual(previous, 10)
-        self.assertEqual(_watermarked_trade_flow(trades, previous, 11), 500.0)
+    @mock.patch.object(portfolio_snapshot, 'is_postgres', lambda: False)
+    def test_late_backfilled_trade_enters_next_snapshot_as_cashflow(self):
+        cur = self.trade_cursor()
+        cur.execute("""INSERT INTO trade_records VALUES
+            (10, '买入', 1000, '2026-08-01 10:00:00+00:00', '2026-08-20 08:50:00'),
+            (11, '买入', 500, '2026-08-10 10:00:00+00:00', '2026-08-20 09:10:00')""")
+        previous = ('2026-08-20', None, 1000, None, '2026-08-20T09:00:00+00:00')
+        self.assertEqual(_infer_trade_watermark(cur, previous[4]), 10)
+        self.assertEqual(_snapshot_trade_flow(cur, previous, '2026-08-21'), (11, 500.0))
 
     def test_sell_is_negative_cashflow(self):
-        trades = [
-            {'id': 20, 'trade_type': '卖出', 'amount': 300},
-            {'id': 21, 'trade_type': '调整', 'amount': 999},
-        ]
-        self.assertEqual(_watermarked_trade_flow(trades, 19, 21), -300.0)
+        cur = self.trade_cursor()
+        cur.execute("""INSERT INTO trade_records(id, trade_type, amount) VALUES
+            (20, '卖出', 300), (21, '调整', 999)""")
+        self.assertEqual(_snapshot_trade_flow(cur, ('2026-08-20', None, 1000, 19, None),
+                                             '2026-08-21'), (20, -300.0))
+
+    def test_missing_trade_amount_is_not_treated_as_zero(self):
+        cur = self.trade_cursor()
+        cur.execute("INSERT INTO trade_records(id, trade_type) VALUES(20, '卖出')")
+        with self.assertRaisesRegex(ValueError, '无效成交金额'):
+            _snapshot_trade_flow(cur, ('2026-08-20', None, 1000, 19, None), '2026-08-21')
 
 
 if __name__ == '__main__':

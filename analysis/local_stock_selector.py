@@ -506,7 +506,6 @@ class LocalStockSelector:
                     **pit,
                 },
             )
-        financial_cutoff = context.financial_cutoff_at[:10]
         fundamentals = self._fundamentals(context)
         financial_revision_set_id = str(
             fundamentals.attrs.get("revision_set_id") or hashlib.sha256(b"").hexdigest()

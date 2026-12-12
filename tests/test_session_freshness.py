@@ -170,16 +170,16 @@ def test_benchmark_rejects_stale_and_incomplete_frames_and_reads_back(store, mon
 def test_snapshot_replacement_bypasses_both_cache_tiers(tmp_path, monkeypatch):
     import portfolio_snapshot as snapshots
     import cache
-    import portfolio_db
     from webui import api_server, read_cache
 
     path = tmp_path / "snapshots.db"
     monkeypatch.setattr(snapshots, "_conn", lambda: sqlite3.connect(path))
     monkeypatch.setattr(snapshots, "is_postgres", lambda: False)
     monkeypatch.setattr(snapshots, "_INITIALIZED", False)
-    monkeypatch.setattr(snapshots, "_load_trade_rows", lambda: [])
-    monkeypatch.setattr(portfolio_db.portfolio_db, "get_all_stocks",
-                        lambda: [{"code": "000001", "quantity": 10, "cost_price": 10}])
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE portfolio_stocks(code TEXT, quantity INTEGER, cost_price REAL, created_at TEXT)")
+        conn.execute("INSERT INTO portfolio_stocks VALUES('000001',10,10,CURRENT_TIMESTAMP)")
+        conn.execute("CREATE TABLE trade_records(id INTEGER, trade_type TEXT, amount REAL)")
     price = [10]
     monkeypatch.setattr("datahub.quotes", lambda codes: {"000001": {"price": price[0]}})
     redis = {}

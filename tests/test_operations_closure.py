@@ -1,6 +1,7 @@
 """Cross-layer checks for recurring operations failures, without live notifications."""
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import os
@@ -395,20 +396,29 @@ def test_release_gate_requires_exact_revision_and_real_health():
     assert "private-invalid-response" not in result.stdout
 
 
-def test_task_catalog_retains_sparse_runs_and_orders_by_actual_instant(report_store, monkeypatch):
+@pytest.fixture
+def manual_queue(report_store, monkeypatch):
     from jobs import task_control
 
     monkeypatch.setattr(task_control, "db_connect", lambda _: report_store.connect())
     monkeypatch.setattr(task_control, "USE_POSTGRES", report_store._is_postgres)
     monkeypatch.setattr(task_control, "_INITIALIZED", False)
+    monkeypatch.setattr(task_control, "_LAST_STALE_CHECK", 0.0)
     task_control._init_db()
+    if report_store._is_postgres:
+        with closing(report_store.connect()) as conn:
+            conn.cursor().execute("""CREATE TABLE job_runs (
+                id BIGSERIAL PRIMARY KEY, job_name TEXT, started_at TIMESTAMPTZ,
+                finished_at TIMESTAMPTZ, status TEXT, error TEXT)""")
+            conn.commit()
+    return task_control
+
+
+def test_task_catalog_retains_sparse_runs_and_orders_by_actual_instant(report_store, manual_queue):
+    task_control = manual_queue
     conn = report_store.connect()
     try:
         cur = conn.cursor()
-        if report_store._is_postgres:
-            cur.execute("""CREATE TABLE job_runs (
-                id BIGSERIAL PRIMARY KEY, job_name TEXT, started_at TIMESTAMPTZ,
-                finished_at TIMESTAMPTZ, status TEXT, error TEXT)""")
         cur.executemany("INSERT INTO job_runs (job_name,started_at,status) VALUES (?,?,?)", [
             ("sparse", "2026-10-21T01:30:00Z", "partial"),
             *[("frequent", "2026-10-22T03:00:00Z", "success")] * 250,
@@ -427,3 +437,129 @@ def test_task_catalog_retains_sparse_runs_and_orders_by_actual_instant(report_st
     assert sparse["last_run"]["status"] == "partial"
     assert sparse[sparse["effective_source"]]["status"] == "timeout"
     assert frequent[frequent["effective_source"]]["run_id"] == "active"
+    assert task_control.list_task_runs("sparse", limit=1)[0]["run_id"] == "newer"
+
+
+def test_claim_reaches_ready_work_behind_waiting_queue(report_store, manual_queue, monkeypatch):
+    checks = []
+
+    def dependencies(name):
+        checks.append(name)
+        return ("upstream",) if name == "child" else ()
+
+    monkeypatch.setattr(manual_queue, "_task_dependencies", dependencies)
+    monkeypatch.setattr(manual_queue, "_dependency_enabled", lambda _: True)
+    with closing(report_store.connect()) as conn:
+        conn.cursor().executemany("""INSERT INTO manual_task_runs
+            (run_id,task_name,requested_by,status,requested_at) VALUES (?,?,'fixture','queued',?)""", [
+            *[(str(i), "child", "2026-10-21T01:00:00Z") for i in range(55)],
+            ("parent", "upstream", "2026-10-21T01:01:00Z"),
+        ])
+        conn.commit()
+    assert manual_queue.claim_next_task("worker")["run_id"] == "parent"
+    assert checks.count("child") == 1
+
+
+def test_reclaimed_attempt_rejects_late_worker_writes(report_store, manual_queue, monkeypatch):
+    queue = manual_queue
+    calls = []
+    monkeypatch.setattr(queue, "_resolve_task", lambda _: lambda: calls.append("stale"))
+    submission = queue.submit_task("fixture")
+    first = queue.claim_next_task("same-worker")
+
+    def reclaim(*args):
+        now = datetime.now(timezone.utc)
+        stale = (now - timedelta(minutes=10)).astimezone(timezone(timedelta(hours=14)))
+        with closing(report_store.connect()) as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE manual_task_runs SET heartbeat_at=?", (stale.isoformat(),))
+            cur.execute("""INSERT INTO manual_task_runs
+                (run_id,task_name,requested_by,status,requested_at)
+                VALUES ('fresh','fixture','fixture','running',?)""", (now.isoformat(),))
+            conn.commit()
+        queue._LAST_STALE_CHECK = 0.0
+        assert queue.recover_stale_runs()["requeued"] == 1
+        current = queue.claim_next_task("same-worker")
+        calls.append(current["run_id"])
+        return {"status": "success"}
+
+    queue.execute_claimed_task(first, reclaim)
+    assert calls == [submission["run_id"]]
+    queue.execute_claimed_task(first)
+    assert not queue.requeue_claimed_task(first, "late submit failure")
+    row = queue.get_task_run(first["run_id"])
+    assert (row["status"], row["attempts"], row["result"]) == ("running", 2, None)
+    assert calls == [submission["run_id"]]
+    assert queue.get_task_run("fresh")["status"] == "running"
+
+
+@pytest.mark.parametrize("status, reason", [("interrupted", "interrupted"), ("success", "missing_job_run")])
+def test_unlogged_upstream_result_closes_downstream(manual_queue, monkeypatch, status, reason):
+    queue = manual_queue
+    monkeypatch.setattr(queue, "_resolve_task", lambda _: lambda: None)
+    monkeypatch.setattr(queue, "_dependency_enabled", lambda _: True)
+    monkeypatch.setattr(queue, "_task_dependencies", lambda name: ("parent",) if name == "child" else ())
+    child = queue.submit_task("child")
+    parent = queue.claim_next_task("worker")
+    queue.execute_claimed_task(parent, lambda *_: {"status": status})
+    assert queue.get_task_run(parent["run_id"])["status"] == status
+    assert queue.claim_next_task("worker") is None
+    downstream = queue.get_task_run(child["run_id"])
+    assert downstream["status"] == "skipped"
+    assert reason in downstream["error"]
+
+
+def test_dependencies_require_complete_result_in_shanghai_business_day(manual_queue, report_store):
+    from jobs.task_history import today_bounds
+
+    start = datetime.fromisoformat(today_bounds()[0])
+    name = "daily_pnl_snapshot"
+
+    def add(minutes, status, detail):
+        when = (start + timedelta(minutes=minutes)).astimezone(timezone.utc).isoformat()
+        with closing(report_store.connect()) as conn:
+            conn.cursor().execute("""INSERT INTO job_runs
+                (job_name, started_at, finished_at, status, error) VALUES (?,?,?,?,?)""",
+                (name, when, when, status, detail))
+            conn.commit()
+
+    add(-1, "success", "fund=3/3/")
+    add(1, "success", "fund=2/3/")
+    assert not manual_queue._dependency_succeeded_today(name)
+    add(2, "success", "fund=3/3/")
+    add(3, "error", "retry failed")
+    assert manual_queue._dependency_succeeded_today(name)
+
+
+def test_runner_does_not_reuse_another_attempt_log(monkeypatch):
+    from jobs import isolated_runtime, jobs_hub
+
+    monkeypatch.setenv("FOLIANT_ALLOW_INLINE_TASKS", "1")
+    monkeypatch.setattr(jobs_hub, "_latest_job_run_since", lambda *_: pytest.fail("read twice"))
+
+    def partial_task():
+        isolated_runtime.record_outcome("daily_pnl_snapshot", "success", "fund=1/2/")
+
+    run = jobs_hub._run_with_log("daily_pnl_snapshot", partial_task)
+    assert run["status"] == "partial"
+    assert run["metrics"]["fund_pending_count"] == 1
+    monkeypatch.setitem(jobs_hub._TASK_START_TS, "daily_backtest", 1)
+    assert jobs_hub._run_with_log("daily_backtest", lambda: pytest.fail())["status"] == "skipped"
+
+
+def test_legacy_timeout_and_degraded_logs_are_not_successes():
+    from jobs.task_health import scheduled_outcome
+
+    assert scheduled_outcome({"status": "error", "error": "execution_timeout: 10s"})["status"] == "timeout"
+    outcome = scheduled_outcome({"status": "success", "error": "degraded closing_plans=degraded"})
+    assert outcome["status"] == "degraded"
+
+
+def test_large_manual_result_is_still_valid_json():
+    import json
+    from jobs.task_control import _json_value
+
+    encoded = _json_value({"job_status": "partial", "payload": '"\\' * 20000})
+    assert len(encoded) <= 20000
+    assert json.loads(encoded)["job_status"] == "partial"
+    assert json.loads(encoded)["truncated"] is True

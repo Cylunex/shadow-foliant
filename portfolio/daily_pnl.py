@@ -123,7 +123,6 @@ def merge_save(snap_date: str) -> Optional[Dict]:
     _init_stock_snapshot_db()
     init_db()
     conn = _conn()
-    cur = conn.cursor()
 
     # ─── 股票：从本轮 snapshot 取 daily_mv_change ───
     stock_count = stock_mv = stock_daily_pnl = stock_daily_pct = 0
@@ -139,6 +138,7 @@ def merge_save(snap_date: str) -> Optional[Dict]:
         return cur.fetchone()
 
     try:
+        cur = conn.cursor()
         row = _read_today_snapshot()
         # ⭐ 2026-06-18 兜底:portfolio_indicator_snapshot(15:45) 卡死被杀时, stock_portfolio_snapshots
         # 不会写当日 row → 这里读到 None → 推送显示"股票 +0(0只)"虚假数据。
@@ -148,18 +148,16 @@ def merge_save(snap_date: str) -> Optional[Dict]:
             # 会用另一个连接执行幂等 ALTER TABLE 迁移，需要 AccessExclusiveLock。如果这里
             # 不先结束当前读事务，两条连接会被同一个任务自锁，继而让后续整库备份也排队。
             conn.close()
-            try:
-                from portfolio.portfolio_snapshot import save_snapshot as _save_snap
-                print(f'[daily_pnl] 当日 stock_portfolio_snapshots 缺失, 兜底现场算({snap_date})')
-                _save_snap(snap_date)
-            except Exception as e:
-                print(f'[daily_pnl] 兜底 save_snapshot 失败: {type(e).__name__}: {str(e)[:80]}')
-            finally:
-                # 无论兜底成功与否，后续基金合并都使用新事务，且重新读取股票快照。
-                conn = _conn()
-                cur = conn.cursor()
+            conn = None
+            from portfolio.portfolio_snapshot import save_snapshot as _save_snap
+            print(f'[daily_pnl] 当日 stock_portfolio_snapshots 缺失, 兜底现场算({snap_date})')
+            _save_snap(snap_date)
+            conn = _conn()
+            cur = conn.cursor()
             row = _read_today_snapshot()
-        if row and row[3] is not None:
+        if row:
+            if row[3] is None:
+                raise ValueError('股票快照缺少收益金额')
             stock_mv = float(row[1])
             stock_count = int(row[2] or 0)
             stock_daily_pnl = float(row[3])
@@ -168,7 +166,10 @@ def merge_save(snap_date: str) -> Optional[Dict]:
             prev_mv = stock_mv - stock_daily_pnl
             stock_daily_pct = (stock_daily_pnl / prev_mv * 100) if prev_mv > 0 else 0
     except Exception:
-        pass
+        # 读取或计算失败不能当作空仓，否则合并写入会用零覆盖原有收益。
+        if conn is not None:
+            conn.close()
+        raise
 
     # ─── 基金：读已有记录（fund_nav_refresh 22:00 写入） ───
     fund_count = fund_total_count = fund_fresh_count = 0
@@ -450,22 +451,26 @@ def get_recent(days: int = 30) -> List[Dict]:
 
 def get_summary(days: int = 60) -> Dict:
     """日收益汇总:最新一日 + 本月累计 + 区间累计 + 胜率 + 最佳/最差日。无数据返回 {}。"""
+    days = max(1, int(days))
     init_db()
     conn = _conn()
-    cur = conn.cursor()
-    cur.execute(
-        """SELECT snap_date, total_daily_pnl, total_daily_pct, stock_mv, fund_mv
-           FROM daily_pnl_snapshots ORDER BY snap_date DESC LIMIT ?""",
-        (max(int(days), 31),),
-    )
-    rows = cur.fetchall()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT snap_date, total_daily_pnl, total_daily_pct, stock_mv, fund_mv
+               FROM daily_pnl_snapshots ORDER BY snap_date DESC LIMIT ?""",
+            (max(days, 31),),
+        )
+        rows = cur.fetchall()
+    finally:
+        conn.close()
     if not rows:
         return {}
     latest = {"snap_date": str(rows[0][0]), "total_daily_pnl": _f(rows[0][1]),
               "total_daily_pct": _f(rows[0][2]), "total_mv": round(_f(rows[0][3]) + _f(rows[0][4]), 2)}
     ym = str(rows[0][0])[:7]
-    pnls = [_f(r[1]) for r in rows]
+    # 额外读取的行仅用于补齐当月累计，不扩张用户请求的区间。
+    pnls = [_f(r[1]) for r in rows[:days]]
     mtd = sum(_f(r[1]) for r in rows if str(r[0]).startswith(ym))
     win = sum(1 for x in pnls if x > 0)
     return {

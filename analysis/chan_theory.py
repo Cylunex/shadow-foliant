@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 from typing import List, Dict, Any, Optional
-import math
 
 
 # =============================================================================
@@ -39,12 +38,11 @@ def _pick_ohlc(df) -> Optional[Dict[str, list]]:
     high = [float(x) for x in df[need['high']].tolist()]
     low = [float(x) for x in df[need['low']].tolist()]
     close = [float(x) for x in df[need['close']].tolist()]
-    # 日期：优先 index，否则找 date 列
-    try:
-        dt = [str(getattr(d, 'date', lambda: d)()) if hasattr(d, 'date') else str(d)
-              for d in df.index.tolist()]
-    except Exception:
-        dt = [str(i) for i in range(len(close))]
+    # 数字序号没有交易日期信息，优先使用显式日期列。
+    dates = df.index
+    if 'date' in cols and dates.dtype.kind in 'iu':
+        dates = df[cols['date']]
+    dt = [str(d.date() if callable(getattr(d, 'date', None)) else d) for d in dates]
     return {'dt': dt, 'high': high, 'low': low, 'close': close}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import multiprocessing
 import os
 import pickle
@@ -15,6 +16,7 @@ from typing import Any, Callable
 _SECRET_NAME_SUFFIXES = (
     "api_key", "key", "token", "secret", "password", "licence", "license",
 )
+_CURRENT_OUTCOME: ContextVar[dict | None] = ContextVar("job_outcome", default=None)
 
 
 def _safe_error_message(exc: BaseException, *, limit: int = 240) -> str:
@@ -37,6 +39,31 @@ def _safe_error_message(exc: BaseException, *, limit: int = 240) -> str:
     return message[: max(0, int(limit))]
 
 
+def record_outcome(name: str, status: str, detail: str | None) -> None:
+    """Keep this invocation's own log, excluding nested jobs and concurrent attempts."""
+    current = _CURRENT_OUTCOME.get()
+    if current is not None and current["name"] == name:
+        current.update(status=status, error=detail)
+
+
+def _invoke(name, func, args, kwargs):
+    current = {"name": name}
+    token = _CURRENT_OUTCOME.set(current)
+    try:
+        value = func(*args, **kwargs)
+    finally:
+        _CURRENT_OUTCOME.reset(token)
+    # Only the bounded outcome crosses the process boundary, never a business payload.
+    source = current if "status" in current else value
+    if not isinstance(source, dict) or source.get("status") not in (
+        "success", "partial", "degraded", "skipped", "error", "failed", "interrupted", "timeout"
+    ):
+        return None
+    detail = source.get("error")
+    return {"status": source["status"],
+            "error": _safe_error_message(RuntimeError(detail), limit=4000) if detail else None}
+
+
 def _child_entry(name: str, func: Callable[..., Any], args: tuple[Any, ...],
                  kwargs: dict[str, Any], cancel_event, result_queue) -> None:
     module = sys.modules.get(getattr(func, "__module__", ""))
@@ -45,9 +72,10 @@ def _child_entry(name: str, func: Callable[..., Any], args: tuple[Any, ...],
     if isinstance(cancel_map, dict):
         cancel_map[name] = cancel_event
     try:
-        func(*args, **kwargs)
+        outcome = _invoke(name, func, args, kwargs)
         result_queue.put({
             "status": "complete",
+            "outcome": outcome,
             "waiting_on": (
                 str(waiting_map.get(name)) if isinstance(waiting_map, dict)
                 and waiting_map.get(name) else None
@@ -93,8 +121,8 @@ def run_isolated_task(name: str, func: Callable[..., Any], args: tuple[Any, ...]
         # Tests and explicitly enabled legacy callbacks retain an observable compatibility path.
         started = time.monotonic()
         try:
-            func(*args, **kwargs)
-            return {"status": "complete", "elapsed": time.monotonic() - started,
+            outcome = _invoke(name, func, args, kwargs)
+            return {"status": "complete", "outcome": outcome, "elapsed": time.monotonic() - started,
                     "isolation": "compatibility-inline"}
         except BaseException as exc:
             return {"status": "error", "error_category": type(exc).__name__[:80],

@@ -1,6 +1,3 @@
-import os, sys  # noqa: E401
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import _bootstrap  # noqa: F401  路径引导（搬入子目录后定位项目根）
 #!/usr/bin/env python3
 """
 因子采集脚本 — 每日收盘后拉取 OHLCV + 估值因子，计算技术指标并存入快照表
@@ -10,51 +7,47 @@ import _bootstrap  # noqa: F401  路径引导（搬入子目录后定位项目�
   python3 factor_collector.py --score   # 采集 + 打分 + 排名
 """
 
+import math
 import sys
-import os
+import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-
-PROJECT_ROOT = Path(_bootstrap.ROOT)
-sys.path.insert(0, str(PROJECT_ROOT))
+from typing import Dict, List, Optional
 
 import numpy as np
+import pandas as pd
 import psycopg2
-import time
-from typing import Dict, List, Optional
+from psycopg2.extras import execute_batch, execute_values
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+import _bootstrap  # noqa: E402,F401
+
+from core.database_settings import DatabaseSettings  # noqa: E402
+
+
+def _connect():
+    return psycopg2.connect(**DatabaseSettings.from_env().connect_kwargs())
 
 
 def _native(val):
     """numpy/pandas → Python原生类型"""
     if val is None:
         return None
-    if isinstance(val, (np.floating,)):
-        return float(val)
-    if isinstance(val, (np.integer,)):
+    if isinstance(val, (float, np.floating)):
+        return float(val) if math.isfinite(val) else None
+    if isinstance(val, np.integer):
         return int(val)
-    import pandas as pd
     if pd.isna(val):
         return None
     return val
-
-import os as _os
-DB = dict(
-    host=_os.getenv('PG_HOST', '127.0.0.1'), port=int(_os.getenv('PG_PORT', '55432')),
-    user=_os.getenv('PG_USER', 'aiagents_stock'), password=_os.getenv('PG_PASSWORD', ''),
-    dbname=_os.getenv('PG_DATABASE', 'aiagents_stock')
-)
 
 
 # ═══════════════════════════════════════════════════
 #  OHLCV 采集
 # ═══════════════════════════════════════════════════
-
-def _yfinance_symbol(code: str) -> str:
-    """转成 yfinance 格式：6开头→SS，其他→SZ"""
-    if code.startswith('6'):
-        return f'{code}.SS'
-    return f'{code}.SZ'
-
 
 def _days_to_period(days: int) -> str:
     for p, d in (('1mo', 30), ('3mo', 90), ('6mo', 180), ('1y', 365), ('2y', 730), ('3y', 1095)):
@@ -75,13 +68,13 @@ def fetch_kline(symbol: str, days: int = 120) -> List[Dict]:
         if df is not None and not getattr(df, 'empty', True):
             recs = []
             for d, row in df.iterrows():
-                c = row.get('Close')
-                if c != c:   # NaN 跳过
+                c = _native(row.get('Close'))
+                if c is None:
                     continue
                 recs.append({
                     'trade_date': str(d)[:10],
                     'open': _native(row.get('Open')), 'high': _native(row.get('High')),
-                    'low': _native(row.get('Low')), 'close': _native(c),
+                    'low': _native(row.get('Low')), 'close': c,
                     'volume': int(_native(row.get('Volume')) or 0),
                 })
             if recs:
@@ -143,61 +136,83 @@ def fetch_kline(symbol: str, days: int = 120) -> List[Dict]:
 
 
 def save_kline(cur, code: str, records: List[Dict]):
-    for r in records:
-        cur.execute("""
-            INSERT INTO kline_daily (stock_code, trade_date, open, high, low, close, volume)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (stock_code, trade_date) DO UPDATE SET
-                open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
-                close=EXCLUDED.close, volume=EXCLUDED.volume
-        """, (code, _native(r['trade_date']), _native(r['open']),
-                _native(r['high']), _native(r['low']), _native(r['close']),
-                _native(r['volume'])))
+    # 同一 INSERT 内相同主键不能冲突两次。与逐行更新一致，保留最后一条。
+    by_date = {r['trade_date']: r for r in records}
+    fields = ('trade_date', 'open', 'high', 'low', 'close', 'volume')
+    execute_values(cur, """
+        INSERT INTO kline_daily (stock_code, trade_date, open, high, low, close, volume)
+        VALUES %s
+        ON CONFLICT (stock_code, trade_date) DO UPDATE SET
+            open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
+            close=EXCLUDED.close, volume=EXCLUDED.volume
+    """, [(code, *(_native(r[key]) for key in fields)) for r in by_date.values()], page_size=500)
+
+
+def _write_snapshots(cur, snapshots, *, do_score):
+    fields = list(snapshots[0])
+    keep = {'stock_code', 'snapshot_date'}
+    if not do_score:
+        # 只采集时保留当日已完成的评分。
+        keep.update(('total_score', 'rank_pos', 'signal'))
+    updates = ', '.join(f'{f}=EXCLUDED.{f}' for f in fields if f not in keep)
+    execute_values(cur, f"""
+        INSERT INTO factor_snapshots ({', '.join(fields)}) VALUES %s
+        ON CONFLICT (stock_code, snapshot_date) DO UPDATE SET {updates}
+    """, [tuple(_native(s[k]) for k in fields) for s in snapshots])
 
 
 # ═══════════════════════════════════════════════════
 #  技术指标计算
 # ═══════════════════════════════════════════════════
 
-def calc_ma(closes: np.ndarray, n: int) -> float:
-    if len(closes) < n:
-        return float(closes[-1])
-    return float(np.mean(closes[-n:]))
+def _price_window(closes: np.ndarray, size: int) -> Optional[np.ndarray]:
+    """只使用完整的有效收盘价窗口，避免将缺口当成零收益。"""
+    if size <= 0 or len(closes) < size:
+        return None
+    try:
+        prices = np.asarray(closes[-size:], dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(prices).all() or (prices <= 0).any():
+        return None
+    return prices
 
 
-def calc_rsi(closes: np.ndarray, n: int = 14) -> float:
-    if len(closes) < n + 1:
-        return 50.0
-    deltas = np.diff(closes[-n-1:])
+def calc_ma(closes: np.ndarray, n: int) -> Optional[float]:
+    prices = _price_window(closes, n)
+    return float(prices.mean()) if prices is not None else None
+
+
+def calc_rsi(closes: np.ndarray, n: int = 14) -> Optional[float]:
+    prices = _price_window(closes, n + 1)
+    if prices is None:
+        return None
+    deltas = np.diff(prices)
     gains = np.sum(deltas[deltas > 0])
     losses = -np.sum(deltas[deltas < 0])
     if losses == 0:
-        return 100.0
+        return 100.0 if gains else None
     rs = gains / losses
     return 100.0 - 100.0 / (1.0 + rs)
 
 
 def calc_macd(closes: np.ndarray):
+    """首价初始化 EMA，沿用 35 个观察值门槛与双倍柱口径。"""
     if len(closes) < 35:
         return None, None, None
-    ema12 = _ema(closes, 12)
-    ema26 = _ema(closes, 26)
-    if len(ema12) < 9:
+    prices = _price_window(closes, len(closes))
+    if prices is None:
         return None, None, None
-    dif = ema12[-1] - ema26[-1]
-    dea = _ema(np.array([dif] * 9 + [None]), 9)  # not great but works
-    # better approach
-    difs = np.array(ema12) - np.array(ema26)
-    dea_line = _ema(difs, 9)
-    if len(dea_line) == 0:
-        return None, None, None
-    hist = 2 * (difs[-1] - dea_line[-1])
-    return difs[-1], dea_line[-1], hist
+    difs = _ema(prices, 12) - _ema(prices, 26)
+    dif, dea = float(difs[-1]), float(_ema(difs, 9)[-1])
+    return dif, dea, 2 * (dif - dea)
 
 
 def _ema(data: np.ndarray, n: int) -> np.ndarray:
     alpha = 2.0 / (n + 1)
-    result = np.zeros_like(data)
+    result = np.empty_like(data, dtype=float)
+    if not len(data):
+        return result
     result[0] = data[0]
     for i in range(1, len(data)):
         result[i] = alpha * data[i] + (1 - alpha) * result[i - 1]
@@ -205,37 +220,40 @@ def _ema(data: np.ndarray, n: int) -> np.ndarray:
 
 
 def calc_max_dd(closes: np.ndarray, window: int = 60):
-    if len(closes) < window:
-        closes = closes
-    else:
-        closes = closes[-window:]
-    cumulative_max = np.maximum.accumulate(closes)
-    drawdowns = (closes - cumulative_max) / cumulative_max * 100
+    prices = _price_window(closes, window)
+    if prices is None:
+        return None
+    cumulative_max = np.maximum.accumulate(prices)
+    drawdowns = (prices - cumulative_max) / cumulative_max * 100
     return float(drawdowns.min())  # most negative value
 
 
 def calc_interval_return(closes: np.ndarray, days: int) -> Optional[float]:
-    if len(closes) <= days:
+    prices = _price_window(closes, days + 1)
+    if prices is None:
         return None
-    return float((closes[-1] - closes[-days-1]) / closes[-days-1] * 100)
+    return float((prices[-1] - prices[0]) / prices[0] * 100)
 
 
 def calc_volatility(closes: np.ndarray, n: int = 20) -> Optional[float]:
-    if len(closes) < n + 1:
+    prices = _price_window(closes, n + 1)
+    if prices is None:
         return None
-    daily_rets = np.diff(closes[-n-1:]) / closes[-n-1:-1]
+    daily_rets = np.diff(prices) / prices[:-1]
     return float(np.std(daily_rets) * np.sqrt(252) * 100)
 
 
 def compute_technical(closes: np.ndarray) -> Dict:
+    ma20 = calc_ma(closes, 20)
+    dif, dea, hist = calc_macd(closes)
     result = {
-        'ma_20': calc_ma(closes, 20),
-        'ma_60': calc_ma(closes, 60) if len(closes) >= 60 else None,
-        'ma_deviation_20': (closes[-1] - calc_ma(closes, 20)) / calc_ma(closes, 20) * 100,
+        'ma_20': ma20,
+        'ma_60': calc_ma(closes, 60),
+        'ma_deviation_20': (float(closes[-1]) - ma20) / ma20 * 100 if ma20 is not None else None,
         'rsi_14': calc_rsi(closes),
-        'macd_dif': None,
-        'macd_dea': None,
-        'macd_hist': None,
+        'macd_dif': dif,
+        'macd_dea': dea,
+        'macd_hist': hist,
         'ret_5d': calc_interval_return(closes, 5),
         'ret_20d': calc_interval_return(closes, 20),
         'ret_60d': calc_interval_return(closes, 60),
@@ -243,8 +261,7 @@ def compute_technical(closes: np.ndarray) -> Dict:
         'max_dd_60': calc_max_dd(closes, 60),
     }
     # numpy → Python 原生类型（PG不接受np.float64）
-    return {k: (float(v) if isinstance(v, (np.floating, np.integer)) else v)
-            for k, v in result.items()}
+    return {k: _native(v) for k, v in result.items()}
 
 
 # ═══════════════════════════════════════════════════
@@ -260,12 +277,10 @@ def collect(do_score: bool = False):
     import datahub  # 统一数据层:行情/估值走 datahub(熔断+超时+多源兜底+缓存),不再裸调 adapter
     from portfolio_db_pg import portfolio_db
 
-    conn = psycopg2.connect(**DB)
-    cur = conn.cursor()
     today = _snapshot_date()
 
     stocks = portfolio_db.get_all_stocks()
-    codes = [s.get('code', '') for s in stocks if s.get('code')]
+    codes = list(dict.fromkeys(s['code'] for s in stocks if s.get('code')))
     print(f'📊 采集 {len(codes)} 只股票因子数据 ({today})')
 
     # 批量行情
@@ -274,7 +289,7 @@ def collect(do_score: bool = False):
 
     # 逐只处理
     snapshots = []
-    kline_count = 0
+    history = {}
 
     for i, code in enumerate(codes):
         q = quotes.get(code, {})
@@ -283,17 +298,12 @@ def collect(do_score: bool = False):
 
         # —— OHLCV采集 ——
         time.sleep(0.3)  # 限流保护
-        klines = fetch_kline(code)
+        klines = fetch_kline(code) or []
         if klines:
-            save_kline(cur, code, klines)
-            kline_count += len(klines)
+            history[code] = klines
 
         # —— 技术指标 ——
-        if klines:
-            closes = np.array([r['close'] for r in klines])
-            tech = compute_technical(closes)
-        else:
-            tech = {}
+        tech = compute_technical(np.asarray([r['close'] for r in klines]))
 
         # —— 估值因子 ——
         val = {}
@@ -318,10 +328,7 @@ def collect(do_score: bool = False):
             'vol_ratio': q.get('vol_ratio'),
             'amplitude_pct': q.get('amplitude_pct'),
             'mcap_yi': q.get('mcap_yi'),
-            **{k: tech.get(k) for k in ['ma_20', 'ma_60', 'ma_deviation_20',
-                                         'rsi_14', 'macd_dif', 'macd_dea',
-                                         'macd_hist', 'ret_5d', 'ret_20d',
-                                         'ret_60d', 'volatility_20', 'max_dd_60']},
+            **tech,
             'total_score': None,
             'rank_pos': None,
             'signal': None,
@@ -331,19 +338,14 @@ def collect(do_score: bool = False):
         if (i + 1) % 10 == 0:
             print(f'  进度: {i+1}/{len(codes)}')
 
-    # 写入快照
-    for s in snapshots:
-        fields = list(s.keys())
-        placeholders = ', '.join(['%s'] * len(fields))
-        cols = ', '.join(fields)
-        cur.execute(f"""
-            INSERT INTO factor_snapshots ({cols})
-            VALUES ({placeholders})
-            ON CONFLICT (stock_code, snapshot_date) DO UPDATE SET
-                {', '.join(f'{f}=EXCLUDED.{f}' for f in fields if f not in ('stock_code','snapshot_date'))}
-        """, [_native(s[k]) for k in fields])
-
-    conn.commit()
+    # 完成外部取数后再打开事务，避免在限流、网络超时和估值查询期间占用连接。
+    if snapshots:
+        with closing(_connect()) as conn, conn.cursor() as cur:
+            for code, records in history.items():
+                save_kline(cur, code, records)
+            _write_snapshots(cur, snapshots, do_score=do_score)
+            conn.commit()
+    kline_count = sum(map(len, history.values()))
     print(f'  ✅ 快照: {len(snapshots)}只  |  K线: {kline_count}条')
 
     # —— 打分 ——
@@ -376,24 +378,24 @@ def collect(do_score: bool = False):
         scores = _calc_stock_scores(quotes, portfolio_data)
         rank_map = {r['code']: r for r in scores}
 
+        updates = []
         for s in snapshots:
             r = rank_map.get(s['stock_code'])
             if r:
-                cur.execute("""
-                    UPDATE factor_snapshots
-                    SET total_score=%s, rank_pos=%s, signal=%s
+                updates.append((float(r['total_score']), int(r['rank']), str(r['signal']),
+                                s['stock_code'], s['snapshot_date']))
+        if updates:
+            with closing(_connect()) as conn, conn.cursor() as cur:
+                execute_batch(cur, """
+                    UPDATE factor_snapshots SET total_score=%s, rank_pos=%s, signal=%s
                     WHERE stock_code=%s AND snapshot_date=%s
-                """, (float(r['total_score']), int(r['rank']), str(r['signal']),
-                      s['stock_code'], s['snapshot_date']))
-
-        conn.commit()
+                """, updates)
+                conn.commit()
         buy = len([r for r in scores if r['signal'] == 'BUY'])
         sell = len([r for r in scores if r['signal'] == 'SELL'])
         hold = len([r for r in scores if r['signal'] == 'HOLD'])
         print(f'  ✅ BUY:{buy} HOLD:{hold} SELL:{sell}')
 
-    cur.close()
-    conn.close()
     print('\n✅ 采集完成')
 
 

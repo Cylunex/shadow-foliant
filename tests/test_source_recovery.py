@@ -1,4 +1,5 @@
 """Protocol failures must fall through without fabricating classification or news."""
+from concurrent.futures import Future
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,34 @@ import pytest
 from analysis.market_structure import build_market_structure
 from data import datahub
 from data.sources import cls, eastmoney
+
+
+def test_failed_caller_cannot_release_another_requests_inflight_slot(monkeypatch):
+    key = "recovery_test:isolated"
+    active = set()
+    monkeypatch.setattr(datahub, "_STATS", {})
+    monkeypatch.setattr(datahub, "_ROUTE_INFLIGHT", active)
+
+    def submit(invoke):
+        future = Future()
+        try:
+            invoke()
+        except ValueError as exc:
+            future.set_exception(exc)
+        # The worker released its own key, and another call acquired it before
+        # the first caller observed the future's exception.
+        assert key not in active
+        active.add(key)
+        return future
+
+    pool = Mock()
+    pool.submit.side_effect = submit
+    monkeypatch.setattr(datahub, "_ROUTE_POOL", pool)
+    sources = [("isolated", Mock(side_effect=ValueError("bad response")))]
+    assert datahub._route("recovery_test", sources) is None
+    assert key in active
+    assert datahub._route("recovery_test", sources) is None
+    pool.submit.assert_called_once()
 
 
 @pytest.mark.parametrize("empty", [

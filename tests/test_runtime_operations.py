@@ -57,8 +57,7 @@ class ManualDependencyQueueTests(unittest.TestCase):
 
             first = task_control.claim_next_task('worker-1')
             self.assertEqual(first['task_name'], 'upstream')
-            task_control._update_run(
-                first['run_id'], status='success', finished_at=task_control._now())
+            task_control._finish_run(first, 'success')
             self._mark_scheduled('upstream', 'success')
 
             second = task_control.claim_next_task('worker-1')
@@ -70,9 +69,7 @@ class ManualDependencyQueueTests(unittest.TestCase):
                 patch.object(task_control, '_dependency_enabled', return_value=True):
             submitted = task_control.submit_task('downstream', idempotency_key='intent-2')
             upstream = task_control.claim_next_task('worker-1')
-            task_control._update_run(
-                upstream['run_id'], status='error', finished_at=task_control._now(),
-                error='boom')
+            task_control._finish_run(upstream, 'error', error='boom')
             self._mark_scheduled('upstream', 'error')
 
             self.assertIsNone(task_control.claim_next_task('worker-1'))

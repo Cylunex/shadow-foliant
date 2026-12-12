@@ -72,6 +72,19 @@ class DailyPnlFallbackTests(unittest.TestCase):
         second_conn.commit.assert_called_once()
         second_conn.close.assert_called_once()
 
+    def test_failed_stock_fallback_does_not_overwrite_pnl_with_zero(self):
+        conn = mock.Mock()
+        conn.cursor.return_value.fetchone.return_value = None
+        with mock.patch.object(daily_pnl, '_conn', return_value=conn), \
+                mock.patch.object(daily_pnl, 'init_db'), \
+                mock.patch('portfolio.portfolio_snapshot.init_db'), \
+                mock.patch('portfolio.portfolio_snapshot.save_snapshot',
+                           side_effect=ValueError('无效成交金额')):
+            with self.assertRaisesRegex(ValueError, '无效成交金额'):
+                daily_pnl.merge_save('2026-08-17')
+        conn.commit.assert_not_called()
+        self.assertTrue(conn.close.called)
+
     def test_fund_pnl_uses_nav_difference_and_reports_coverage(self):
         result = daily_pnl.calculate_fund_pnl(
             [
@@ -96,6 +109,25 @@ class DailyPnlFallbackTests(unittest.TestCase):
         self.assertEqual(result['fund_fresh_count'], 1)
         self.assertEqual(result['fund_total_count'], 3)
         self.assertEqual(result['fund_mv'], 210.0)
+
+
+def test_short_summary_keeps_month_to_date_separate_from_requested_period(tmp_path, monkeypatch):
+    import sqlite3
+
+    path = tmp_path / 'daily.db'
+    monkeypatch.setattr(daily_pnl, "_conn", lambda: sqlite3.connect(path))
+    monkeypatch.setattr(daily_pnl, "_INITIALIZED", False)
+    monkeypatch.setattr(daily_pnl, "is_postgres", lambda: False)
+    daily_pnl.init_db()
+    with sqlite3.connect(path) as conn:
+        conn.executemany("INSERT INTO daily_pnl_snapshots(snap_date,total_daily_pnl) VALUES (?,?)",
+                         [('2025-02-28', -100), ('2025-03-03', 80), ('2025-03-04', -5), ('2025-03-05', 20)])
+    summary = daily_pnl.get_summary(2)
+    assert summary['mtd_pnl'] == 95
+    assert summary['period_days'] == 2
+    assert summary['period_pnl'] == 15
+    assert summary['win_rate'] == 50
+    assert summary['best_day'] == 20 and summary['worst_day'] == -5
 
 
 if __name__ == '__main__':

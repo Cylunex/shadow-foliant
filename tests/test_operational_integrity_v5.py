@@ -20,7 +20,11 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _quick_task():
-    return None
+    from jobs.isolated_runtime import record_outcome
+
+    record_outcome("quick-example", "partial", "insufficient data")
+    record_outcome("nested", "success", None)
+    return {"status": "success", "payload": lambda: None}
 
 
 def _slow_task():
@@ -190,6 +194,7 @@ def test_isolated_runtime_completes_and_terminates_timeout() -> None:
         "quick-example", _quick_task, (), {}, timeout_seconds=5, cancel_grace_seconds=1
     )
     assert complete["status"] == "complete"
+    assert complete["outcome"] == {"status": "partial", "error": "insufficient data"}
     timed_out = run_isolated_task(
         "slow-example", _slow_task, (), {}, timeout_seconds=1, cancel_grace_seconds=1
     )
