@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import sqlite3
@@ -65,6 +65,115 @@ def report_store(request, tmp_path):
         admin._conn.cursor().execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
         admin.commit()
         admin.close()
+
+
+@pytest.fixture
+def runs(report_store):
+    from application.run_repository import RunRepository
+
+    return RunRepository(connect_fn=lambda _: report_store.connect(),
+                         is_postgres=report_store._is_postgres)
+
+
+def _queue_run(runs, key):
+    return runs.create_or_get(
+        actor_id="owner", capability="foliant.selection.preview", run_kind="selection",
+        idempotency_key=key, request_payload={}, resource_uri_factory=lambda identity: identity,
+    ).run["run_id"]
+
+
+def test_legacy_timestamps_and_compact_offsets_share_one_instant(runs):
+    instant = runs._instant("stamp")
+    with runs.connect() as conn:
+        for stamp in ("2026-01-05 08:00:00", "2026-01-05 00:00:00+00",
+                      "2026-01-05 01:00:00+0100", "2026-01-04T19:00:00-05:00 "):
+            row = conn.execute(
+                f"SELECT {instant}={runs._instant('?')} FROM (SELECT CAST(? AS TEXT) AS stamp) t",
+                ("2026-01-05T00:00:00Z", stamp),
+            ).fetchone()
+            assert row[0], stamp
+
+
+def test_run_recovery_uses_actual_instants_and_closes_only_the_expired_attempt(runs):
+    identity = _queue_run(runs, "retry")
+    now = datetime.now(timezone.utc)
+    future = (now + timedelta(minutes=20)).astimezone(timezone(timedelta(hours=-10))).isoformat()
+    past = (now - timedelta(minutes=20)).astimezone(timezone(timedelta(hours=14))).isoformat()
+    shanghai = (now - timedelta(minutes=20)).astimezone(timezone(timedelta(hours=8)))
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_runs SET next_attempt_at=?", (future,))
+    assert runs.claim_next("worker") is None
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_runs SET next_attempt_at=?", (past,))
+    first = runs.claim_next("worker")
+    assert first["attempt"] == 1
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_runs SET lease_until=?", (future,))
+    assert runs.claim_next("other") is None
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_runs SET lease_until=?", (shanghai.replace(tzinfo=None).isoformat(),))
+    assert runs.count_active("owner") == 1
+    assert runs.count_active("other") == 0
+    with runs.connect() as conn:
+        assert conn.execute("SELECT status FROM foliant_run_attempts").fetchone()[0] == "running"
+    second = runs.claim_next("other")
+    assert second["run_id"] == identity and second["attempt"] == 2
+    with runs.connect() as conn:
+        rows = conn.execute("SELECT status,error_code FROM foliant_run_attempts ORDER BY attempt")
+        assert [tuple(row) for row in rows] == [("expired", "worker_lease_expired"), ("running", None)]
+        conn.execute("UPDATE foliant_runs SET lease_until=?", (past,))
+    assert runs.claim_next("worker") is None
+    assert runs.get(identity)["status"] == "failed"
+    assert runs.count_active("owner") == 0
+    with runs.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM foliant_run_attempts WHERE status='expired' "
+                            "AND completed_at IS NOT NULL").fetchone()[0] == 2
+
+
+def test_cancel_prevents_late_writes_and_child_startup(runs, monkeypatch):
+    from application import run_worker
+
+    identity = _queue_run(runs, "cancel")
+    claimed = runs.claim_next("worker")
+    owner = {"worker_id": "worker", "fencing_token": claimed["fencing_token"]}
+    assert runs.cancel(identity, "owner")
+    monkeypatch.setattr(run_worker, "RunRepository", lambda **_: runs)
+    monkeypatch.setattr(run_worker, "execute_run_payload", lambda _: pytest.fail("cancelled run executed"))
+    run_worker._execute_claimed(claimed, **owner)
+    assert not runs.progress(identity)
+    assert not runs.complete(identity, {}, event_type="preview.completed", **owner)
+    assert not runs.fail(identity, "late_error", **owner)
+    assert not runs.pending_outbox()
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_runs SET lease_until='2000-01-01T00:00:00Z'")
+    assert runs.claim_next("other") is None
+    assert runs.get(identity)["status"] == "cancelled"
+
+
+def test_outbox_failure_keeps_retry_budget_and_allows_next_event(runs):
+    from application.outbox import OutboxPublisher
+
+    for key in ("retry", "other"):
+        identity = _queue_run(runs, key)
+        assert runs.mark_running(identity)
+        assert runs.complete(identity, {}, event_type=key)
+    calls = []
+
+    def publish(event, _payload):
+        calls.append(event)
+        if event == "retry":
+            raise RuntimeError("temporary failure")
+
+    publisher = OutboxPublisher(runs, publish)
+    assert publisher.publish_once() == 1
+    assert sorted(calls) == ["other", "retry"]
+    pending, = runs.pending_outbox()
+    assert pending["attempts"] == 1
+    assert runs.claim_outbox("other") is None
+    with runs.connect() as conn:
+        conn.execute("UPDATE foliant_domain_outbox SET lease_until='2000-01-01T00:00:00Z' "
+                     "WHERE published_at IS NULL")
+    assert runs.claim_outbox("other")["event_id"] == pending["event_id"]
 
 
 def test_rendered_full_report_claims_through_real_http_route_and_deduplicates(report_store, monkeypatch):

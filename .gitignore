@@ -4,7 +4,9 @@
 /test_pdf_export.py
 /test_pe_pb.py
 /venv
-__pycache__/
+.DS_Store
+.pytest_cache/
+.ruff_cache/
 # 环境变量文件
 .env
 /.cursor

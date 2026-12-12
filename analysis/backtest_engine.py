@@ -12,7 +12,7 @@
 可入库：results 字段是 list[dict]，可序列化存 PG 的 backtest_results 表
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
 
 import numpy as np
@@ -79,6 +79,21 @@ def _trigger_dates(df: pd.DataFrame, strategy_id: str,
 DEFAULT_COST_PCT = 0.2
 
 
+def _price_exit(opening, low, high, stop, target):
+    """先判断可观察的开盘价，盘中双触发仍按保守的止损价处理。"""
+    if stop is not None and opening <= stop:
+        return 'stop', opening
+    if target is not None and opening >= target:
+        return 'target', opening
+    stop_hit = stop is not None and low <= stop
+    target_hit = target is not None and high >= target
+    if stop_hit:
+        return ('ambiguous' if target_hit else 'stop'), stop
+    if target_hit:
+        return 'target', target
+    return None, None
+
+
 def _forward_return(df: pd.DataFrame, trigger_date: str, hold_days: int,
                     cost_pct: float = DEFAULT_COST_PCT,
                     stop_pct: Optional[float] = None,
@@ -88,29 +103,33 @@ def _forward_return(df: pd.DataFrame, trigger_date: str, hold_days: int,
     返回: {entry_price, exit_price, max_high, min_low, ret_pct(毛), ret_pct_net(扣成本), max_dd_pct,
            [若给了 stop_pct/target_pct] ret_pct_disciplined(纪律收益), first_hit, first_hit_day}
     - ret_pct: 持有到期(窗口末 close)的实际收益(无纪律)。
-    - ret_pct_disciplined: 逐根K线检测先触止损还是止盈 → 在触发处了结的收益;同根都触发记 ambiguous(保守取止损)。
+    - ret_pct_disciplined: 跳空越过阈值按开盘价退出，盘中先触发的按阈值退出。
+      开盘未触发且同根都触发记 ambiguous(保守取止损)。
       未给 stop_pct/target_pct 时等于 ret_pct。
     stop_pct/target_pct 为相对入场价的百分比(如 stop_pct=8 表示 -8% 止损,target_pct=15 表示 +15% 止盈)。
     """
-    idx = df.index[df['date'] == trigger_date]
-    if len(idx) == 0:
+    # 归一化后的交易日有序且唯一。按位置截取窗口，不为每个信号扫描全部历史。
+    dates = df['date']
+    i = int(dates.searchsorted(trigger_date))
+    end = i + 1 + hold_days
+    if hold_days <= 0 or end > len(df) or dates.iat[i] != trigger_date:
         return None
-    i = idx[0]
-    if i + 1 + hold_days > len(df):
+    opens, lows, highs, closes = (
+        df[column].to_numpy()[i + 1:end] for column in ('open', 'low', 'high', 'close')
+    )
+    if any(not np.isfinite(values).all() or (values <= 0).any()
+           for values in (opens, lows, highs, closes)):
         return None
-    window = df.iloc[i + 1: i + 1 + hold_days]
-    if len(window) == 0:
-        return None
-    entry = float(window.iloc[0]['open'])
-    exit_p = float(window.iloc[-1]['close'])
-    max_h = float(window['high'].max())
-    min_l = float(window['low'].min())
+    entry = float(opens[0])
+    exit_p = float(closes[-1])
+    max_h = float(highs.max())
+    min_l = float(lows.min())
     ret = (exit_p - entry) / entry * 100
-    cum_max = np.maximum.accumulate(window['close'].values)
-    drawdown = (window['close'].values - cum_max) / cum_max * 100
+    cum_max = np.maximum.accumulate(closes)
+    drawdown = (closes - cum_max) / cum_max * 100
     max_dd = float(drawdown.min())
     out = {
-        'exit_date': str(window.iloc[-1]['date']),
+        'exit_date': str(dates.iat[end - 1]),
         'entry_price': round(entry, 2),
         'exit_price': round(exit_p, 2),
         'max_high': round(max_h, 2),
@@ -122,27 +141,14 @@ def _forward_return(df: pd.DataFrame, trigger_date: str, hold_days: int,
     # —— 双收益:带止损/止盈纪律的逐K线模拟退出 ——
     sl = entry * (1 - stop_pct / 100) if stop_pct else None
     tp = entry * (1 + target_pct / 100) if target_pct else None
-    if sl or tp:
-        first_hit, sim_exit, hit_day = 'hold', exit_p, len(window)
-        for d, (_, bar) in enumerate(window.iterrows(), start=1):
-            stop_hit = sl is not None and float(bar['low']) <= sl
-            tp_hit = tp is not None and float(bar['high']) >= tp
-            if stop_hit and tp_hit:
-                first_hit, sim_exit, hit_day = 'ambiguous', sl, d  # 同根K线无法判先后,保守取止损
+    out.update(first_hit='hold', first_hit_day=hold_days, ret_pct_disciplined=out['ret_pct_net'])
+    if sl is not None or tp is not None:
+        for day, (opening, low, high) in enumerate(zip(opens, lows, highs), start=1):
+            reason, price = _price_exit(opening, low, high, sl, tp)
+            if reason is not None:
+                out.update(first_hit=reason, first_hit_day=day,
+                           ret_pct_disciplined=round((float(price) - entry) / entry * 100 - cost_pct, 2))
                 break
-            if stop_hit:
-                first_hit, sim_exit, hit_day = 'stop', sl, d
-                break
-            if tp_hit:
-                first_hit, sim_exit, hit_day = 'target', tp, d
-                break
-        out['ret_pct_disciplined'] = round((sim_exit - entry) / entry * 100 - cost_pct, 2)
-        out['first_hit'] = first_hit
-        out['first_hit_day'] = hit_day
-    else:
-        out['ret_pct_disciplined'] = out['ret_pct_net']
-        out['first_hit'] = 'hold'
-        out['first_hit_day'] = len(window)
     return out
 
 
@@ -168,6 +174,24 @@ def _discipline_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _trade_summary(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rets = [t['ret_pct'] for t in trades]
+    rets_net = [t.get('ret_pct_net', t['ret_pct']) for t in trades]
+    summary = {
+        'count': len(trades),
+        'win_rate': round(sum(r > 0 for r in rets) / len(trades) * 100, 1),
+        'win_rate_net': round(sum(r > 0 for r in rets_net) / len(trades) * 100, 1),
+        'avg_ret_pct': round(float(np.mean(rets)), 2),
+        'avg_ret_net_pct': round(float(np.mean(rets_net)), 2),
+        'median_ret_pct': round(float(np.median(rets)), 2),
+        'max_win_pct': round(max(rets), 2),
+        'max_loss_pct': round(min(rets), 2),
+        'avg_max_dd_pct': round(float(np.mean([t['max_dd_pct'] for t in trades])), 2),
+    }
+    summary.update(_discipline_stats(trades))
+    return summary
+
+
 def backtest_one(symbol: str, strategy_id: str, df: pd.DataFrame,
                  start: str, end: str, hold_days: int = 10,
                  name: str = '', stop_pct: Optional[float] = None,
@@ -187,6 +211,9 @@ def backtest_one(symbol: str, strategy_id: str, df: pd.DataFrame,
     if len(norm) == 0:
         return {'symbol': symbol, 'strategy': strategy_id, 'error': 'empty_dataframe',
                 'triggers': [], 'summary': {}}
+    if 'date' not in norm or norm['date'].isna().any() or norm['date'].duplicated().any():
+        return {'symbol': symbol, 'strategy': strategy_id, 'error': 'invalid_trading_dates',
+                'triggers': [], 'summary': {}}
 
     triggers = _trigger_dates(norm, strategy_id, start, end, params=params)
     trades = []
@@ -203,26 +230,10 @@ def backtest_one(symbol: str, strategy_id: str, df: pd.DataFrame,
             'summary': {'count': 0},
         }
 
-    rets = [t['ret_pct'] for t in trades]
-    rets_net = [t.get('ret_pct_net', t['ret_pct']) for t in trades]
-    win = [r for r in rets if r > 0]
-    win_net = [r for r in rets_net if r > 0]
-    summary = {
-        'count': len(trades),
-        'win_rate': round(len(win) / len(trades) * 100, 1),
-        'win_rate_net': round(len(win_net) / len(trades) * 100, 1),
-        'avg_ret_pct': round(float(np.mean(rets)), 2),
-        'avg_ret_net_pct': round(float(np.mean(rets_net)), 2),
-        'median_ret_pct': round(float(np.median(rets)), 2),
-        'max_win_pct': round(max(rets), 2),
-        'max_loss_pct': round(min(rets), 2),
-        'avg_max_dd_pct': round(float(np.mean([t['max_dd_pct'] for t in trades])), 2),
-    }
-    summary.update(_discipline_stats(trades))
     return {
         'symbol': symbol, 'name': name, 'strategy': strategy_id,
         'hold_days': hold_days, 'period': f'{start} ~ {end}',
-        'triggers': triggers, 'trades': trades, 'summary': summary,
+        'triggers': triggers, 'trades': trades, 'summary': _trade_summary(trades),
     }
 
 
@@ -254,27 +265,11 @@ def backtest_batch(stocks: List[Tuple[str, str]], strategy_id: str,
         return {'strategy': strategy_id, 'stocks_count': len(stocks),
                 'summary': {'count': 0}, 'per_stock': per_stock}
 
-    rets = [t['ret_pct'] for t in all_trades]
-    rets_net = [t.get('ret_pct_net', t['ret_pct']) for t in all_trades]
-    win = [r for r in rets if r > 0]
-    win_net = [r for r in rets_net if r > 0]
-    summary = {
-        'count': len(all_trades),
-        'win_rate': round(len(win) / len(all_trades) * 100, 1),
-        'win_rate_net': round(len(win_net) / len(all_trades) * 100, 1),
-        'avg_ret_pct': round(float(np.mean(rets)), 2),
-        'avg_ret_net_pct': round(float(np.mean(rets_net)), 2),
-        'median_ret_pct': round(float(np.median(rets)), 2),
-        'max_win_pct': round(max(rets), 2),
-        'max_loss_pct': round(min(rets), 2),
-        'avg_max_dd_pct': round(float(np.mean([t['max_dd_pct'] for t in all_trades])), 2),
-    }
-    summary.update(_discipline_stats(all_trades))
     return {
         'strategy': strategy_id, 'strategy_cn': STRATEGIES.get(strategy_id, {}).get('cn', '?'),
         'hold_days': hold_days, 'period': f'{start} ~ {end}',
         'stocks_count': len(stocks),
-        'summary': summary, 'per_stock': per_stock,
+        'summary': _trade_summary(all_trades), 'per_stock': per_stock,
     }
 
 

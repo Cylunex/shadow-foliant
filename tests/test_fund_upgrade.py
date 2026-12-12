@@ -1,7 +1,6 @@
 """Fund v2 acceptance tests: independent cash arithmetic and transactional replays."""
 
 import concurrent.futures
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -11,7 +10,7 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import pytest
-import _bootstrap
+import _bootstrap  # noqa: F401 - initialize project imports
 import fund_db
 import fund_data
 import fund_dca
@@ -139,6 +138,60 @@ def test_dividend_split_returns_and_contribution_drawdown():
     assert r["max_drawdown"] == pytest.approx(0.5)
     assert r["total_invested"] == 200
     assert r["annualized_irr"] < 0
+
+
+def test_comparison_uses_actual_shared_dates_and_skips_invalid_history(monkeypatch):
+    dates = pd.bdate_range("2024-01-01", periods=40)
+    frame = nav(np.linspace(1, 2, 40), dates=list(dates), cash_dividend=0.)
+    frames = {
+        "000001": frame.drop([1, 39]),
+        "000002": frame.drop([0, 38]),
+        "000003": pd.concat([frame, frame.iloc[[0]]]),
+        "000004": frame.assign(split_ratio=0.),
+    }
+    monkeypatch.setattr(fund_data, "get_nav_history", frames.get)
+    monkeypatch.setattr(fund_data, "fund_name", lambda c: c)
+    comparison = fund_analysis.compare_funds(frames)
+    start, end = dates[2], dates[37]
+    assert comparison["skipped"] == ["000003", "000004"]
+    assert comparison["common_observations"] == 36
+    assert comparison["common_start"] == str(start.date())
+    assert comparison["common_end"] == str(end.date())
+    assert comparison["n_days"] == (end - start).days
+    assert len(comparison["funds"]) == 2
+    for item in comparison["funds"]:
+        assert item["curve"][0]["date"] == comparison["common_start"]
+        assert item["curve"][-1]["date"] == comparison["common_end"]
+
+
+def test_score_uses_one_total_return_series_per_input(monkeypatch):
+    from fund import fund_returns
+
+    dates = list(pd.bdate_range("2023-01-02", periods=320))
+    frame = nav(np.linspace(1, 1.5, 320), dates=dates, cash_dividend=0.)
+    benchmark = nav(np.linspace(1, 1.25, 320), dates=dates, cash_dividend=0.)
+    profile = contracts.product("000001", "指数", benchmark="000002", currency="CNY")
+    expected_metrics = fund_metrics.evaluate(frame)
+    spy = Mock(wraps=return_frame)
+    monkeypatch.setattr(fund_returns, "return_frame", spy)
+    result = fund_analysis.score_fund("000001", frame, profile=profile, benchmark_df=benchmark)
+    assert result["status"] == "ready"
+    assert result["metrics"] == expected_metrics
+    assert result["benchmark_metrics"]["total_excess"] == pytest.approx(0.25)
+    assert result["rolling"]["60"] == {"observations": 260, "positive_rate": 1.}
+    assert spy.call_count == 2
+
+
+def test_money_fund_uses_latest_dated_income_and_preserves_missing_values():
+    frame = nav([1., 1.], dates=["2024-01-02", "2024-01-01"],
+                income_per_10000=[0.6, 0.5], yield_7d=[None, 1.8])
+    profile = contracts.product("000001", "货币")
+    result = fund_analysis.score_fund("000001", frame, profile=profile)
+    assert result["income"] == {"date": "2024-01-02", "per_10000": 0.6, "yield_7d": None}
+    frame.loc[0, "income_per_10000"] = None
+    result = fund_analysis.score_fund("000001", frame, profile=profile)
+    assert result["status"] == "partial"
+    assert result["income"]["per_10000"] is None
 
 
 def test_plan_calendar_holidays_cross_year_and_month_end():
@@ -325,7 +378,7 @@ def test_distribution_split_reinvestment_and_fee_cash(db):
 
 
 def test_due_is_pending_and_repeat_has_no_new_holdings(db, monkeypatch):
-    pid = fund_db.add_plan(
+    fund_db.add_plan(
         "000001",
         100,
         period="biweekly",
@@ -689,7 +742,7 @@ def test_class_specific_scores_and_research_changes(db, monkeypatch):
     monkeypatch.setattr(
         fund_data, "top_holdings", lambda c: {"quarter": "2026Q2", "holdings": []}
     )
-    first = service.research_context("000001")
+    service.research_context("000001")
     state["manager"] = "经理乙"
     second = service.research_context("000001", refresh=True)
     assert second["profile"]["changes"][0]["before"] == "经理甲"

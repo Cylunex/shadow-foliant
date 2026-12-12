@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from application.results import canonical_json, clean_json, now_iso, payload_hash
+from application.sql_time import instant_sql
 
 
 class IdempotencyConflict(ValueError):
@@ -48,6 +49,9 @@ class RunRepository:
 
     def connect(self):
         return self._connect_fn("foliant_runs")
+
+    def _instant(self, column: str) -> str:
+        return instant_sql(column, postgres=self._is_postgres)
 
     def ensure_schema(self) -> None:
         statements = [
@@ -263,26 +267,18 @@ class RunRepository:
         finally:
             conn.close()
 
+    @staticmethod
+    def _count_active(cur: Any, actor_id: str) -> int:
+        cur.execute(
+            "SELECT COUNT(*) FROM foliant_runs WHERE actor_id=? AND status IN ('queued','running')",
+            (actor_id,),
+        )
+        return int(cur.fetchone()[0])
+
     def count_active(self, actor_id: str) -> int:
         conn = self.connect()
         try:
-            cur = conn.cursor()
-            cur.execute(
-                """UPDATE foliant_run_attempts SET status='expired',completed_at=?,
-                   error_code='worker_lease_expired'
-                   WHERE status='running' AND EXISTS (
-                     SELECT 1 FROM foliant_runs r
-                     WHERE r.run_id=foliant_run_attempts.run_id
-                       AND r.fencing_token=foliant_run_attempts.fencing_token
-                       AND r.status='running' AND r.lease_until IS NOT NULL AND r.lease_until<?
-                   )""",
-                (now_value, now_value),
-            )
-            cur.execute(
-                "SELECT COUNT(*) FROM foliant_runs WHERE actor_id=? AND status IN ('queued','running')",
-                (actor_id,),
-            )
-            return int((cur.fetchone() or [0])[0] or 0)
+            return self._count_active(conn.cursor(), actor_id)
         finally:
             conn.close()
 
@@ -319,14 +315,8 @@ class RunRepository:
                     raise IdempotencyConflict("idempotency key conflicts with a different request")
                 conn.rollback()
                 return CreateRunResult(existing, False)
-            if max_active is not None:
-                cur.execute(
-                    "SELECT COUNT(*) FROM foliant_runs WHERE actor_id=? "
-                    "AND status IN ('queued','running')",
-                    (actor_id,),
-                )
-                if int((cur.fetchone() or [0])[0] or 0) >= max(1, int(max_active)):
-                    raise RunQuotaExceeded("active preview Run quota exceeded")
+            if max_active is not None and self._count_active(cur, actor_id) >= max(1, int(max_active)):
+                raise RunQuotaExceeded("active preview Run quota exceeded")
             cur.execute(
                 """INSERT INTO foliant_runs
                    (run_id,actor_id,capability,run_kind,mode,idempotency_key,request_hash,
@@ -357,6 +347,33 @@ class RunRepository:
             conn.close()
         return CreateRunResult(self.get(run_id) or {}, True)
 
+    def _recover_expired(self, cur: Any, now: str) -> None:
+        """Transition expired leases and their exact attempts in the same transaction."""
+        cur.execute(
+            f"""UPDATE foliant_runs
+                SET status=CASE WHEN cancel_requested=1 THEN 'cancelled'
+                                WHEN attempt>=max_attempts THEN 'failed' ELSE 'queued' END,
+                    cancellable=0, worker_id=NULL, fencing_token=NULL, lease_until=NULL,
+                    heartbeat_at=NULL, updated_at=?,
+                    completed_at=CASE WHEN cancel_requested=1 THEN ? END,
+                    failed_at=CASE WHEN cancel_requested=0 AND attempt>=max_attempts THEN ? END,
+                    error_code=CASE WHEN cancel_requested=0 AND attempt>=max_attempts
+                                    THEN 'worker_lease_expired' END,
+                    next_attempt_at=CASE WHEN cancel_requested=0 AND attempt<max_attempts THEN ? END
+                WHERE status='running' AND lease_until IS NOT NULL
+                  AND {self._instant('lease_until')}<={self._instant('?')}
+                RETURNING run_id,attempt""",
+            (now,) * 5,
+        )
+        expired = cur.fetchall()
+        if expired:
+            cur.executemany(
+                """UPDATE foliant_run_attempts SET status='expired',completed_at=?,
+                   error_code='worker_lease_expired'
+                   WHERE run_id=? AND attempt=? AND status='running'""",
+                [(now, run_id, attempt) for run_id, attempt in expired],
+            )
+
     def claim_next(self, worker_id: str, *, lease_seconds: int = 120) -> dict[str, Any] | None:
         """Atomically lease one queued Run; expired leases are retried or failed first."""
         now = datetime.now().astimezone()
@@ -367,32 +384,12 @@ class RunRepository:
         conn = self.connect()
         try:
             cur = conn.cursor()
-            cur.execute(
-                """UPDATE foliant_runs SET status='queued',worker_id=NULL,fencing_token=NULL,lease_until=NULL,
-                   heartbeat_at=NULL,next_attempt_at=?,updated_at=?
-                   WHERE status='running' AND lease_until IS NOT NULL AND lease_until<?
-                     AND cancel_requested=0 AND attempt<max_attempts""",
-                (now_value, now_value, now_value),
-            )
-            cur.execute(
-                """UPDATE foliant_runs SET status='cancelled',cancellable=0,
-                   completed_at=?,updated_at=?
-                   WHERE status='running' AND lease_until IS NOT NULL AND lease_until<?
-                     AND cancel_requested=1""",
-                (now_value, now_value, now_value),
-            )
-            cur.execute(
-                """UPDATE foliant_runs SET status='failed',cancellable=0,
-                   error_code='worker_lease_expired',failed_at=?,updated_at=?
-                   WHERE status='running' AND lease_until IS NOT NULL AND lease_until<?
-                     AND attempt>=max_attempts""",
-                (now_value, now_value, now_value),
-            )
+            self._recover_expired(cur, now_value)
             suffix = " FOR UPDATE SKIP LOCKED" if self._is_postgres else ""
             cur.execute(
                 "SELECT run_id FROM foliant_runs WHERE status='queued' AND cancel_requested=0 "
-                "AND (next_attempt_at IS NULL OR next_attempt_at<=?) "
-                f"ORDER BY created_at ASC LIMIT 1{suffix}",
+                f"AND (next_attempt_at IS NULL OR {self._instant('next_attempt_at')}<={self._instant('?')}) "
+                f"ORDER BY {self._instant('created_at')},run_id LIMIT 1{suffix}",
                 (now_value,),
             )
             row = cur.fetchone()
@@ -417,7 +414,7 @@ class RunRepository:
                    ON CONFLICT(run_id,attempt) DO NOTHING""",
                 (now_value, now_value, run_id, worker_id, fencing_token),
             )
-            claimed = self._select(cur, "run_id=? AND worker_id=?", (run_id, worker_id))
+            claimed = self._select(cur, "run_id=? AND fencing_token=?", (run_id, fencing_token))
             conn.commit()
             return claimed
         except Exception:
@@ -493,12 +490,12 @@ class RunRepository:
             cur.execute(
                 """UPDATE foliant_runs SET status='complete',cancellable=0,summary=?,
                    result_payload=?,provenance=?,warnings=?,completed_at=?,updated_at=?
-                   WHERE run_id=? AND status='running'""" + owner_clause,
+                   WHERE run_id=? AND status='running' AND cancel_requested=0""" + owner_clause,
                 params,
             )
             changed = cur.rowcount == 1
-            run = self._select(cur, "run_id=?", (run_id,))
-            if changed and run:
+            run = self._select(cur, "run_id=?", (run_id,)) if changed else None
+            if run:
                 if run.get("run_kind") == "security-research":
                     from data.reliability_store import ReliabilityStore
                     symbol = str((run.get("request_payload") or {}).get("symbol", ""))
@@ -558,9 +555,10 @@ class RunRepository:
         try:
             cur = conn.cursor()
             cur.execute(
-                """SELECT event_id,run_id,event_type,resource_uri,payload,created_at,attempts
-                   FROM foliant_domain_outbox WHERE published_at IS NULL
-                   ORDER BY created_at ASC LIMIT ?""",
+                f"""SELECT event_id,run_id,event_type,resource_uri,payload,created_at,attempts
+                    FROM foliant_domain_outbox
+                    WHERE published_at IS NULL AND dead_letter_at IS NULL AND attempts<10
+                    ORDER BY {self._instant('created_at')},event_id LIMIT ?""",
                 (max(1, min(200, int(limit))),),
             )
             rows = cur.fetchall()
@@ -590,11 +588,11 @@ class RunRepository:
         try:
             cur = conn.cursor()
             suffix = " FOR UPDATE SKIP LOCKED" if self._is_postgres else ""
+            eligible = ("published_at IS NULL AND dead_letter_at IS NULL AND attempts<10 "
+                        f"AND (lease_until IS NULL OR {self._instant('lease_until')}<={self._instant('?')})")
             cur.execute(
-                """SELECT event_id FROM foliant_domain_outbox
-                   WHERE published_at IS NULL AND dead_letter_at IS NULL AND attempts<10
-                     AND (claimed_by IS NULL OR lease_until<?)
-                   ORDER BY created_at ASC LIMIT 1""" + suffix,
+                f"SELECT event_id FROM foliant_domain_outbox WHERE {eligible} "
+                f"ORDER BY {self._instant('created_at')},event_id LIMIT 1{suffix}",
                 (now_value,),
             )
             row = cur.fetchone()
@@ -603,15 +601,10 @@ class RunRepository:
                 return None
             event_id = str(row[0])
             cur.execute(
-                """UPDATE foliant_domain_outbox SET claimed_by=?,lease_until=?
-                   WHERE event_id=? AND published_at IS NULL
-                     AND (claimed_by IS NULL OR lease_until<?)""",
+                "UPDATE foliant_domain_outbox SET claimed_by=?,lease_until=? "
+                f"WHERE event_id=? AND {eligible} "
+                "RETURNING event_id,run_id,event_type,resource_uri,payload,created_at,attempts",
                 (worker_id, lease_until, event_id, now_value),
-            )
-            cur.execute(
-                """SELECT event_id,run_id,event_type,resource_uri,payload,created_at,attempts
-                   FROM foliant_domain_outbox WHERE event_id=? AND claimed_by=?""",
-                (event_id, worker_id),
             )
             event = cur.fetchone()
             conn.commit()
@@ -648,12 +641,14 @@ class RunRepository:
 
     def record_outbox_failure(self, event_id: str, error_code: str = "publish_failed",
                               worker_id: str | None = None) -> None:
+        # Release ownership but keep the lease deadline as the earliest retry.
+        # Otherwise one failing event can exhaust all ten attempts in one poll.
         conn = self.connect()
         try:
             owner_clause = " AND claimed_by=?" if worker_id else ""
             conn.execute(
                 """UPDATE foliant_domain_outbox SET attempts=attempts+1,claimed_by=NULL,
-                   lease_until=NULL,last_error=?,
+                   last_error=?,
                    dead_letter_at=CASE WHEN attempts+1>=10 THEN ? ELSE dead_letter_at END
                    WHERE event_id=? AND published_at IS NULL""" + owner_clause,
                 (str(error_code)[:80], now_iso(), event_id)
@@ -677,7 +672,8 @@ class RunRepository:
             cur = conn.cursor()
             cur.execute(
                 """UPDATE foliant_runs SET status='failed',cancellable=0,error_code=?,
-                   failed_at=?,updated_at=? WHERE run_id=? AND status IN ('queued','running')"""
+                   failed_at=?,updated_at=? WHERE run_id=? AND status IN ('queued','running')
+                   AND cancel_requested=0"""
                 + owner_clause,
                 params,
             )
@@ -701,7 +697,8 @@ class RunRepository:
             cur = conn.cursor()
             cur.execute(
                 """UPDATE foliant_runs SET status='cancelled',cancel_requested=1,cancellable=0,
-                   completed_at=?,updated_at=? WHERE run_id=? AND actor_id=? AND status='queued'""",
+                   completed_at=?,updated_at=? WHERE run_id=? AND actor_id=?
+                   AND (status='queued' OR (status='running' AND lease_until IS NULL))""",
                 (now, now, run_id, actor_id),
             )
             changed = cur.rowcount == 1
@@ -753,9 +750,10 @@ class RunRepository:
         try:
             cur = conn.cursor()
             cur.execute(
-                """UPDATE foliant_runs SET status='failed',cancellable=0,
+                f"""UPDATE foliant_runs SET status='failed',cancellable=0,
                    error_code='worker_restarted',failed_at=?,updated_at=?
-                   WHERE status='running' AND lease_until IS NULL AND updated_at<?""",
+                   WHERE status='running' AND lease_until IS NULL
+                     AND {self._instant('updated_at')}<{self._instant('?')}""",
                 (now, now, cutoff),
             )
             changed = max(0, int(cur.rowcount or 0))
@@ -774,25 +772,19 @@ class RunRepository:
         try:
             cur = conn.cursor()
             cur.execute(
-                """SELECT attempt FROM foliant_runs WHERE run_id=? AND worker_id=?
-                   AND fencing_token=? AND status='running'""",
-                (run_id, worker_id, fencing_token),
-            )
-            row = cur.fetchone()
-            if not row:
-                conn.rollback()
-                return False
-            attempt = int(row[0] or 0)
-            cur.execute(
                 """INSERT INTO foliant_run_progress
                    (event_id,run_id,attempt,phase,current_value,total_value,message_code,created_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (uuid.uuid4().hex, run_id, attempt, safe_phase,
+                   SELECT ?,run_id,attempt,?,?,?,?,? FROM foliant_runs
+                   WHERE run_id=? AND worker_id=? AND fencing_token=?
+                     AND status='running' AND cancel_requested=0""",
+                (uuid.uuid4().hex, safe_phase,
                  None if current is None else int(current),
-                 None if total is None else max(0, int(total)), safe_message, now_iso()),
+                 None if total is None else max(0, int(total)), safe_message, now_iso(),
+                 run_id, worker_id, fencing_token),
             )
+            changed = cur.rowcount == 1
             conn.commit()
-            return True
+            return changed
         finally:
             conn.close()
 
@@ -801,9 +793,9 @@ class RunRepository:
         try:
             cur = conn.cursor()
             cur.execute(
-                """SELECT attempt,phase,current_value,total_value,message_code,created_at
+                f"""SELECT attempt,phase,current_value,total_value,message_code,created_at
                    FROM foliant_run_progress WHERE run_id=?
-                   ORDER BY created_at ASC LIMIT ?""",
+                   ORDER BY {self._instant('created_at')} LIMIT ?""",
                 (run_id, max(1, min(200, int(limit)))),
             )
             return [{
@@ -844,9 +836,9 @@ class RunRepository:
         try:
             cur = conn.cursor()
             cur.execute(
-                """DELETE FROM foliant_write_idempotency
+                f"""DELETE FROM foliant_write_idempotency
                    WHERE actor_id=? AND action=? AND idempotency_key=? AND request_hash=?
-                     AND response_payload=? AND created_at<?""",
+                     AND response_payload=? AND {self._instant('created_at')}<{self._instant('?')}""",
                 (
                     actor_id, action, idempotency_key, request_digest,
                     canonical_json({"status": "processing"}), stale_before,
@@ -897,18 +889,12 @@ class RunRepository:
             conn.execute(
                 """INSERT INTO foliant_write_idempotency
                    (actor_id,action,idempotency_key,request_hash,response_payload,created_at)
-                   VALUES (?,?,?,?,?,?) ON CONFLICT(actor_id,action,idempotency_key) DO NOTHING""",
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(actor_id,action,idempotency_key)
+                   DO UPDATE SET response_payload=excluded.response_payload
+                   WHERE foliant_write_idempotency.request_hash=excluded.request_hash""",
                 (
                     actor_id, action, idempotency_key, payload_hash(request_payload),
                     canonical_json(response_payload), now_iso(),
-                ),
-            )
-            conn.execute(
-                """UPDATE foliant_write_idempotency SET response_payload=?
-                   WHERE actor_id=? AND action=? AND idempotency_key=? AND request_hash=?""",
-                (
-                    canonical_json(response_payload), actor_id, action, idempotency_key,
-                    payload_hash(request_payload),
                 ),
             )
             conn.commit()

@@ -14,7 +14,10 @@ strategy_genome,不必 import 庞大的 jobs_hub,显著降低 7 个 worker 的�
 """
 
 import json as _json
-from typing import Any, List, Tuple
+from typing import List, Tuple
+
+# Invalidate results computed before chronological bar normalization and weekly signal fixes.
+_CHECKPOINT_VERSION = "genome-backtest-v3"
 
 
 def _agg(trades):
@@ -90,7 +93,7 @@ def portfolio_batch(tasks, load_checkpoint, save_checkpoint, *, deadline, cancel
     for task in tasks:
         code, name, frame, variants, split_date, pool_size = task
         definition = [
-            "genome-backtest-v2", name, split_date, pool_size, list(frame.columns),
+            _CHECKPOINT_VERSION, name, split_date, pool_size, list(frame.columns),
             [(v["id"], v["base_strategy"], v["params"]) for v in variants],
         ]
         identity = sha256(_json.dumps(definition, sort_keys=True, default=str).encode())

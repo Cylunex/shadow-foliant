@@ -654,7 +654,7 @@ class ExternalIndependentResearchService:
 
     def record_notification_delivery(
         self, *, idempotency_key: str, overlay_id: str,
-        notification_slot: str, sent: bool, error_code: Optional[str], actor_id: str,
+        notification_slot: str, sent: bool, error_code: str | None, actor_id: str,
     ) -> dict[str, Any]:
         """Persist the outcome of the one claimed QQ attempt for safe replay."""
         if not actor_id:

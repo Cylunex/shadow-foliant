@@ -5,7 +5,7 @@ import pandas as pd
 from analysis.genome_bt_worker import portfolio_batch
 
 
-def test_batch_reuses_only_results_with_matching_frozen_inputs():
+def test_batch_reuses_only_results_with_matching_frozen_inputs(monkeypatch):
     bars = pd.DataFrame(
         {"Open": [10.0, 11.0], "High": [11.0, 12.0], "Low": [9.0, 10.0],
          "Close": [10.5, 11.5], "Volume": [1000, 1100]},
@@ -19,9 +19,14 @@ def test_batch_reuses_only_results_with_matching_frozen_inputs():
         tasks, saved.get, saved.__setitem__, deadline=monotonic() + seconds,
         cancelled=lambda: False,
     )
-    first = run(tasks[:1], 15)
+    bad = bars.set_axis([bars.index[0], bars.index[0]])
+    first = run([("600002", "示例", bad, variants, "2026-11-17", 2), tasks[0]], 15)
     assert len(first) == 1 and len(saved) == 1
+    assert first[0][0][1]["code"] == "600001"
     assert run(tasks, -1) == first
+    with monkeypatch.context() as patch:
+        patch.setattr("analysis.genome_bt_worker._CHECKPOINT_VERSION", "genome-backtest-v2")
+        assert run(tasks, -1) == []
     changed = bars.assign(Close=[10.0, 11.0])
     assert run([("600001", "示例", changed, variants, "2026-11-17", 2)], -1) == []
     assert len(run(tasks, 15)) == len(saved) == 2

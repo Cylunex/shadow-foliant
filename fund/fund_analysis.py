@@ -35,24 +35,27 @@ def score_fund(code, nav_df=None, rf=.02, with_extras=False, profile=None, bench
     frame=fund_data.get_nav_history(code) if nav_df is None else nav_df
     if frame is None or len(frame)<2: return {'code':code,'status':'partial','error':'净值不足','grade':None}
     profile=profile or product(code,fund_data.fund_name(code),fund_data.fund_type(code))
-    m=fund_metrics.evaluate(frame,rf)
+    returns, m = fund_metrics.evaluate_frame(frame, rf)
     quality=audit_nav(frame)
-    basis=return_frame(frame).attrs['return_basis']
     category=profile['category']
     base={'code':code,'name':profile.get('name'),'ftype':profile.get('ftype'),'category':category,
           'metrics':m,'quality':quality,'score':None,'grade':None,'subscores':{},'peer_rank':None,
           'status':'partial','advice':'历史、权益事件或必要基准不足，仅展示已知区间表现。'}
     if category=='money':
-        return {**base,'status':'ready' if 'income_per_10000' in frame and quality['status']=='ready' else 'partial',
-                'income':{'date':str(frame.iloc[-1]['date'])[:10],'per_10000':float(frame.iloc[-1]['income_per_10000']) if 'income_per_10000' in frame else None,
-                          'yield_7d':float(frame.iloc[-1]['yield_7d']) if 'yield_7d' in frame else None},
+        latest = returns.iloc[-1]
+        income, yield_7d = latest.get('income_per_10000'), latest.get('yield_7d')
+        return {**base,'status':'ready' if pd.notna(income) and quality['status']=='ready' else 'partial',
+                'income':{'date':m['end'],'per_10000':float(income) if pd.notna(income) else None,
+                          'yield_7d':float(yield_7d) if pd.notna(yield_7d) else None},
                 'advice':'货币基金展示万份收益和收益结转，不套用权益评分。'}
-    if not m['long_history_ready'] or quality['status']!='ready' or basis=='unadjusted_unit_nav': return base
+    if not m['long_history_ready'] or quality['status']!='ready' or m['return_basis']=='unadjusted_unit_nav': return base
+    curve = returns['total_return_nav']
     excess=None
-    if benchmark_df is not None and audit_nav(benchmark_df)['status']=='ready' and return_frame(benchmark_df).attrs['return_basis']!='unadjusted_unit_nav':
-        fund=return_frame(frame).set_index('date').total_return_nav
-        bench=return_frame(benchmark_df).set_index('date').total_return_nav
-        pair=pd.concat([fund,bench],axis=1,join='inner').dropna()
+    benchmark = (return_frame(benchmark_df) if benchmark_df is not None
+                 and audit_nav(benchmark_df)['status'] == 'ready' else None)
+    if benchmark is not None and benchmark.attrs['return_basis'] != 'unadjusted_unit_nav':
+        bench = benchmark.set_index('date')['total_return_nav']
+        pair = pd.concat([curve, bench], axis=1, join='inner').dropna()
         if len(pair)>=200 and (pair.index[-1]-pair.index[0]).days>=365:
             active=pair.iloc[:,0].pct_change()-pair.iloc[:,1].pct_change()
             excess={'total_excess':float(pair.iloc[-1,0]/pair.iloc[0,0]-pair.iloc[-1,1]/pair.iloc[0,1]),
@@ -78,10 +81,11 @@ def score_fund(code, nav_df=None, rf=.02, with_extras=False, profile=None, bench
                    'qdii':[.3,.3,.2,.2],'allocation':[.25,.3,.25,.2]}
     weights=dict(zip(sub,model_weights[category]))
     score=sum(sub[k]*w for k,w in weights.items())
-    curve=return_frame(frame).set_index('date').total_return_nav
-    rolling={str(n): {'observations':int(curve.pct_change(n).notna().sum()),
-                     'positive_rate':float((curve.pct_change(n).dropna()>0).mean()) if len(curve)>n else None}
-             for n in (60,120,252)}
+    rolling = {}
+    for n in (60, 120, 252):
+        changes = curve.pct_change(n).dropna()
+        rolling[str(n)] = {'observations': len(changes),
+                           'positive_rate': float((changes > 0).mean()) if not changes.empty else None}
     peer=fund_data.get_peer_rank_percentile(code) if with_extras else None
     return {**base,'status':'ready','score':round(score,1) if score is not None else None,
             'grade':('A' if score>=75 else 'B' if score>=60 else 'C') if score is not None else None,
@@ -167,14 +171,16 @@ def compare_funds(codes, lookback_days: Optional[int] = None, rf: float = 0.02,
             return c, None, None
         from fund.fund_returns import return_frame
         from fund.fund_contracts import audit_nav
-        returns = return_frame(df)
-        if audit_nav(df)['status']!='ready' or returns.attrs['return_basis']=='unadjusted_unit_nav':
-            return c,None,None
-        s = returns.set_index('date')['total_return_nav']
-        s.index = pd.to_datetime(s.index)
-        s = s.sort_index()
-        if len(s) < 2:
+        try:
+            if audit_nav(df)['status'] != 'ready':
+                return c, None, None
+            returns = return_frame(df)
+        except ValueError:
+            # 净值有效也可能存在无效分红或拆分，只跳过这只基金。
             return c, None, None
+        if returns.attrs['return_basis'] == 'unadjusted_unit_nav':
+            return c, None, None
+        s = returns.set_index('date')['total_return_nav']
         return c, s, (fund_data.fund_name(c) or c)
 
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(uniq)))) as ex:
@@ -198,6 +204,7 @@ def compare_funds(codes, lookback_days: Optional[int] = None, rf: float = 0.02,
         dates=s.index[(s.index>=common_start)&(s.index<=common_end)]
         common_dates=dates if common_dates is None else common_dates.intersection(dates)
     if len(common_dates)<2: return {'error':'无足够共同观测日期','funds':[],'skipped':skipped}
+    common_start, common_end = common_dates[0], common_dates[-1]
     funds = []
     for c, s in navs.items():
         w = s.reindex(common_dates)

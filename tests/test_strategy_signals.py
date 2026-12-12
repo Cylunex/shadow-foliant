@@ -33,6 +33,29 @@ def _qualified_run():
     return prices
 
 
+def test_weekly_strategy_runs_on_sufficient_history_and_filters_daily_bars_first():
+    from instock_strategies import weekly_trend_daily_signal as weekly
+    from selection.instock_strategy_runner import run_one
+
+    prices = 10 + (np.arange(250) / 80) ** 2
+    frame = _frame(prices)
+    frame.loc[frame.index[-1], ['Open', 'Low', 'Volume']] = [prices[-1] * .98, prices[-1] * .97, 180]
+    strategy = 'weekly_trend_daily_signal'
+    result = run_one('600001', frame, strategies=[strategy])
+    assert result['errors'] == []
+    assert [row['id'] for row in result['matched']] == [strategy]
+
+    with patch.object(weekly, '_resample_weekly') as resample:
+        earlier = run_one('600001', frame, date=frame.index[-2], strategies=[strategy])
+        assert not earlier['errors'] and not earlier['matched']
+        for column, value in [('Open', np.nan), ('Volume', np.nan), ('Volume', 100)]:
+            invalid = frame.copy()
+            invalid.loc[invalid.index[-1], column] = value
+            result = run_one('600001', invalid, strategies=[strategy])
+            assert not result['errors'] and not result['matched']
+        resample.assert_not_called()
+
+
 def test_williams_flat_window_remains_undefined():
     from data.MyTT import WR
     prices = np.array([1., 1., 1., 2., 1.])

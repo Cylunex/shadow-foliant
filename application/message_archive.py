@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 
+from application.sql_time import instant_sql
+
 
 ARCHIVE_VERSION = "message-archive-v1"
 DEFAULT_KEY_FILE = Path("/data/project/shadow-foliant-ops/secrets/message-archive.key")
@@ -254,19 +256,8 @@ class MessageArchiveService:
         except ValueError:
             raise ValueError("message_archive_date_invalid")
 
-        # Preserve historical timestamps. Zone-less rows were written in Shanghai
-        # business time, while newer rows normally include their UTC offset.
-        has_offset = ("(substr(generated_at, length(generated_at), 1)='Z' OR "
-                      "(substr(generated_at, length(generated_at)-5, 1) IN ('+','-') "
-                      "AND substr(generated_at, length(generated_at)-2, 1)=':'))")
-        if self.store._is_postgres:
-            instant = (f"(CASE WHEN {has_offset} THEN CAST(generated_at AS timestamptz) "
-                       "ELSE CAST(generated_at AS timestamp) AT TIME ZONE 'Asia/Shanghai' END)")
-            parameter = "CAST(? AS timestamptz)"
-        else:
-            instant = (f"(CASE WHEN {has_offset} THEN julianday(generated_at) "
-                       "ELSE julianday(generated_at, '-8 hours') END)")
-            parameter = "julianday(?)"
+        instant = instant_sql("generated_at", postgres=self.store._is_postgres)
+        parameter = instant_sql("?", postgres=self.store._is_postgres)
         filters, bounds = [], []
         if lower != date.min:
             filters.append(f"{instant}>={parameter}")

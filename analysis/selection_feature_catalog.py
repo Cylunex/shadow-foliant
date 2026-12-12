@@ -84,6 +84,26 @@ def _numeric_column(frame: pd.DataFrame, *names: str) -> pd.Series:
     return pd.Series(np.nan, index=frame.index, dtype=float)
 
 
+def _rolling_drawdown(close: pd.Series, window: int) -> pd.Series:
+    """Compute each window's drawdown from its own peaks, masking incomplete windows."""
+    values = close.to_numpy(dtype=float, na_value=np.nan)
+    result = np.full(len(close), np.nan)
+    if len(values) >= window:
+        values = np.where(np.isfinite(values), values, np.nan)
+        windows = np.lib.stride_tricks.sliding_window_view(values, window)
+        # Bound temporary storage even for long research histories. NaNs propagate
+        # through accumulate/min until the invalid observation leaves the window.
+        block_size = 2048
+        for start in range(0, len(windows), block_size):
+            block = windows[start:start + block_size]
+            peaks = np.maximum.accumulate(block, axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                np.divide(block, peaks, out=peaks)
+            offset = start + window - 1
+            result[offset:offset + len(block)] = peaks.min(axis=1) - 1.0
+    return pd.Series(result, index=close.index, name=close.name)
+
+
 def compute_stock_feature_series(frame: pd.DataFrame) -> Dict[str, pd.Series]:
     """Compute the production price/amount features for every observation.
 
@@ -93,15 +113,9 @@ def compute_stock_feature_series(frame: pd.DataFrame) -> Dict[str, pd.Series]:
     """
     close = _numeric_column(frame, "close", "Close", "收盘")
     amount = _numeric_column(frame, "amount", "turnover", "成交额")
-    daily_return = close.pct_change()
+    daily_return = close.ffill().pct_change(fill_method=None)
     ma60 = close.rolling(60, min_periods=60).mean()
-
-    def rolling_drawdown(values: np.ndarray) -> float:
-        values = np.asarray(values, dtype=float)
-        if len(values) < 60 or not np.isfinite(values).all():
-            return np.nan
-        peaks = np.maximum.accumulate(values)
-        return float(np.min(values / peaks - 1.0))
+    amount60 = amount.rolling(60, min_periods=60).mean().replace(0, np.nan)
 
     return {
         # Internal input for market/industry residual features.  It is returned
@@ -109,18 +123,10 @@ def compute_stock_feature_series(frame: pd.DataFrame) -> Dict[str, pd.Series]:
         "ret_60": close / close.shift(60) - 1.0,
         "ma60_slope": ma60 / ma60.shift(10) - 1.0,
         "persistence_60": daily_return.gt(0).rolling(60, min_periods=60).mean(),
-        "max_drawdown_60": close.rolling(60, min_periods=60).apply(
-            rolling_drawdown, raw=True
-        ),
+        "max_drawdown_60": _rolling_drawdown(close, 60),
         "max_return_20": daily_return.rolling(20, min_periods=20).max(),
-        "amount_5_vs_60": (
-            amount.rolling(5, min_periods=5).mean()
-            / amount.rolling(60, min_periods=60).mean().replace(0, np.nan)
-        ),
-        "amount_20_vs_60": (
-            amount.rolling(20, min_periods=20).mean()
-            / amount.rolling(60, min_periods=60).mean().replace(0, np.nan)
-        ),
+        "amount_5_vs_60": amount.rolling(5, min_periods=5).mean() / amount60,
+        "amount_20_vs_60": amount.rolling(20, min_periods=20).mean() / amount60,
     }
 
 

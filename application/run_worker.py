@@ -54,10 +54,11 @@ def _execute_claimed(run: dict[str, Any], worker_id: str, fencing_token: str) ->
     repository = RunRepository(ensure_schema=False)
     run_id = str(run["run_id"])
     try:
-        repository.append_progress(
+        if not repository.append_progress(
             run_id, worker_id=worker_id, fencing_token=fencing_token,
             phase="executing", message_code=f"run.{run.get('run_kind', 'unknown')}.started",
-        )
+        ):
+            return  # Cancelled or reclaimed while the child process was starting.
         result = execute_run_payload(run)
         repository.complete(
             run_id,

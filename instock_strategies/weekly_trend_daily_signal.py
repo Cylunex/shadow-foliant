@@ -16,6 +16,8 @@
   本策略要求周线趋势多头 + 日线触发 → 双重过滤降假信号。
 """
 
+import numpy as np
+
 from instock_strategies._talib_compat import tl
 from analysis.multi_timeframe import resample_calendar_week
 
@@ -43,10 +45,28 @@ def check(code_name, data, date=None, threshold=120,
     if end_date is not None:
         mask = (data['date'] <= end_date)
         data = data.loc[mask].copy()
-    if len(data.index) < threshold:
+    if len(data.index) < max(threshold, daily_ma_period + 1, breakout_days + 1):
         return False
 
-    closes = data['close'].values
+    # 日线不满足时跳过整段历史的周线重采样。缺价、缺量不能当作突破。
+    closes = data['close'].to_numpy(dtype=float)
+    last_close = closes[-1]
+    last_open = float(data['open'].iloc[-1])
+    if not np.isfinite(last_open) or last_open <= 0 or not np.isfinite(last_close):
+        return False
+    if (last_close - last_open) / last_open * 100 < daily_ret_min:
+        return False
+    if 'volume' not in data.columns:
+        return False
+    volumes = data['volume'].to_numpy(dtype=float)[-(daily_ma_period + 1):]
+    if not np.isfinite(volumes).all() or (volumes < 0).any():
+        return False
+    ma_vol = volumes[:-1].mean()
+    if ma_vol <= 0 or volumes[-1] < ma_vol * vol_ratio_min:
+        return False
+    prior_high = closes[-(breakout_days + 1):-1].max()
+    if not np.isfinite(prior_high) or last_close <= prior_high:
+        return False
 
     # ── 周线层 ──
     weekly_closes = _resample_weekly(data)
@@ -54,8 +74,8 @@ def check(code_name, data, date=None, threshold=120,
         return False
 
     # 周线 MACD
-    w_dif, w_dea, w_hist = tl.MACD(weekly_closes, fastperiod=12,
-                                   slowperiod=26, signalperiod=9)
+    w_dif, w_dea, _ = tl.MACD(weekly_closes, fastperiod=12,
+                              slowperiod=26, signalperiod=9)
     if len(w_dif) < 2 or np.isnan(w_dif[-1]) or np.isnan(w_dea[-1]):
         return False
     if w_dif[-1] <= w_dea[-1]:
@@ -72,31 +92,5 @@ def check(code_name, data, date=None, threshold=120,
     if len(w_ma) >= 3 and not np.isnan(w_ma[-2]):
         if w_ma[-1] <= w_ma[-2]:
             return False
-
-    # ── 日线层 ──
-    # 条件1: 日线涨幅
-    last_close = float(data.iloc[-1]['close'])
-    last_open = float(data.iloc[-1]['open'])
-    if last_open <= 0:
-        return False
-    daily_ret = (last_close - last_open) / last_open * 100
-    if daily_ret < daily_ret_min:
-        return False
-
-    # 条件2: 日线放量
-    if 'volume' in data.columns:
-        volumes = data['volume'].values
-        if len(volumes) < daily_ma_period + 1:
-            return False
-        ma_vol = np.mean(volumes[-(daily_ma_period + 1):-1])
-        if volumes[-1] < ma_vol * vol_ratio_min:
-            return False
-
-    # 条件3: 突破前N日最高价（日线突破确认）
-    if len(closes) < breakout_days + 1:
-        return False
-    prev_high = max(closes[-(breakout_days + 1):-1])
-    if last_close <= prev_high:
-        return False
 
     return True

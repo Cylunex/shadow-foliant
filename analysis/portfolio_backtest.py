@@ -33,7 +33,7 @@ import pandas as pd
 
 from core.return_metrics import drawdown_details
 from portfolio.benchmark import aligned_index_nav
-from backtest_engine import _trigger_dates
+from backtest_engine import _price_exit, _trigger_dates
 from instock_strategy_runner import _normalize_df
 
 
@@ -71,7 +71,6 @@ def _load_stock(df: pd.DataFrame) -> Optional[Dict[str, Any]]:
         return None
     if norm['date'].isna().any() or norm['date'].duplicated().any() or not np.isfinite(norm['close']).all() or (norm['close'] <= 0).any():
         raise ValueError('无效或重复交易日、无效收盘价')
-    norm = norm.sort_values('date').reset_index(drop=True)
     dates = norm['date'].tolist()
     return {
         'dates': dates,
@@ -485,22 +484,10 @@ def portfolio_backtest(
             open_d = float(sd['open'][i])
             low_d, high_d, close_d = float(sd['low'][i]), float(sd['high'][i]), float(sd['close'][i])
             stop, target = pos['stop'], pos['target']
-            stop_hit = stop is not None and low_d <= stop
-            tp_hit = target is not None and high_d >= target
-            reason, raw_exit = None, None
-            if stop is not None and open_d <= stop:
-                reason, raw_exit = 'stop', open_d
-            elif target is not None and open_d >= target:
-                reason, raw_exit = 'target', open_d
-            elif stop_hit and tp_hit:
-                reason, raw_exit = 'ambiguous', stop
-            elif stop_hit:
-                reason, raw_exit = 'stop', stop
-            elif tp_hit:
-                reason, raw_exit = 'target', target
-            elif bars_held >= hold_days:
+            reason, raw_exit = _price_exit(open_d, low_d, high_d, stop, target)
+            if reason is None and bars_held >= hold_days:
                 reason, raw_exit = 'expiry', close_d
-            elif d == calendar[-1]:
+            elif reason is None and d == calendar[-1]:
                 reason, raw_exit = 'final_close', close_d
             if reason is None:
                 continue

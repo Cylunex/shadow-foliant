@@ -1,33 +1,45 @@
 # -*- coding: utf-8 -*-
-"""已实现盈亏 — 成交记录闭环(2026-06-12,5-31 会话遗留)
+"""成交记录的已实现盈亏。
 
 口径:每笔【卖出】的已实现盈亏 = (卖出价 - 卖出时持仓成本 pos_cost_price) × 数量 - 佣金 - 印花税。
 pos_cost_price 是 import_trades 写入的成交时点成本快照(移动加权),为 NULL(卖出未持有股)的算不了,跳过。
 
-  backfill()   — 把算出的盈亏回填 trade_records.profit_loss(建列时就有,从来没填过);幂等
-  summary()    — 汇总(总盈亏/胜率/单笔均值/按股票),内存计算且不依赖回填
+  backfill()   — 只回填 trade_records.profit_loss 为空的卖出记录
+  summary()    — 按卖出时间汇总，不依赖回填
   format_text()— 推送用文本
 """
 import json
-from typing import Any, Dict, List, Optional
+import math
+from contextlib import closing
+from datetime import datetime, timedelta
+from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 import _bootstrap  # noqa: F401
+from psycopg2.extras import DictCursor, execute_values
 
-def _fees(extra: Any) -> float:
-    """从 extra(JSON 字符串或 dict)取 佣金+印花税"""
-    if not extra:
-        return 0.0
+
+_PROFIT_FIELDS = """
+    trade_type, price, quantity, pos_cost_price, commission, tax,
+    CASE WHEN commission IS NULL OR tax IS NULL THEN extra END AS extra
+"""
+
+
+def _fees(extra: Any, commission=None, tax=None) -> float:
+    """分项优先使用独立列，只有缺失项才回退到旧记录的 extra。"""
     if isinstance(extra, str):
         try:
             extra = json.loads(extra)
-        except Exception:
-            return 0.0
+        except ValueError:
+            extra = None
     if not isinstance(extra, dict):
-        return 0.0
+        extra = {}
     total = 0.0
-    for k in ('commission', 'tax'):
+    for key, value in (('commission', commission), ('tax', tax)):
+        if value in (None, ''):
+            value = extra.get(key)
         try:
-            total += float(extra.get(k) or 0)
+            total += float(value or 0)
         except (TypeError, ValueError):
             pass
     return total
@@ -43,73 +55,87 @@ def _pl_of(row: Dict) -> Optional[float]:
     if cost in (None, '') or price in (None, '') or not qty:
         return None
     try:
-        return round((float(price) - float(cost)) * float(qty) - _fees(row.get('extra')), 2)
-    except (TypeError, ValueError):
+        qty = float(qty)
+        fees = _fees(row.get('extra'), row.get('commission'), row.get('tax'))
+        pl = (float(price) - float(cost)) * qty - fees
+        return round(pl, 2) if math.isfinite(pl) and qty > 0 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def backfill() -> Dict[str, int]:
     """为 profit_loss IS NULL 的卖出行回填已实现盈亏。幂等,可重复跑。"""
     from core.database_pg import get_conn
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT id, trade_type, price, quantity, pos_cost_price, extra
-        FROM trade_records
-        WHERE trade_type = '卖出' AND profit_loss IS NULL
-    """)
-    rows = cur.fetchall()
-    updated = skipped = 0
-    for rid, ttype, price, qty, cost, extra in rows:
-        pl = _pl_of({'trade_type': ttype, 'price': price, 'quantity': qty,
-                     'pos_cost_price': cost, 'extra': extra})
-        if pl is None:
-            skipped += 1
-            continue
-        cur.execute("UPDATE trade_records SET profit_loss = %s WHERE id = %s", (pl, rid))
-        updated += 1
-    conn.commit()
-    cur.close()
-    conn.close()
-    return {'updated': updated, 'skipped': skipped}
+    scanned = updated = 0
+    with closing(get_conn()) as conn, conn:
+        with conn.cursor(name='realized_pending', cursor_factory=DictCursor) as rows, conn.cursor() as writer:
+            rows.execute(f"""SELECT id, {_PROFIT_FIELDS} FROM trade_records
+                WHERE trade_type = '卖出' AND profit_loss IS NULL ORDER BY id""")
+            while batch := rows.fetchmany(1000):
+                scanned += len(batch)
+                values = [(row['id'], pl) for row in batch if (pl := _pl_of(row)) is not None]
+                if not values:
+                    continue
+                # 单批只发一次 UPDATE，保留并发回填已写入的结果。
+                execute_values(
+                    writer,
+                    """UPDATE trade_records AS t SET profit_loss = v.pl
+                        FROM (VALUES %s) AS v(id, pl)
+                        WHERE t.id = v.id AND t.trade_type = '卖出' AND t.profit_loss IS NULL""",
+                    values, page_size=len(values),
+                )
+                updated += writer.rowcount
+    return {'updated': updated, 'skipped': scanned - updated}
 
 
-def summary(days: Optional[int] = None, limit: int = 5000) -> Dict[str, Any]:
-    """已实现盈亏汇总(按卖出笔):total/笔数/胜率/盈亏比/按股票明细。
-    通过 portfolio_db.get_trades 取数。days=N 只看最近 N 天。"""
-    from portfolio_db import portfolio_db
-    rows = portfolio_db.get_trades(limit=limit) or []
+def summary(days: Optional[int] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+    """默认累计全部卖出。days=N 取上海含今天的 N 个自然日，limit 只限制卖出笔数。"""
+    from core.database_pg import get_conn
+
+    where = ["trade_type = '卖出'", "pos_cost_price IS NOT NULL", "price IS NOT NULL", "quantity > 0"]
+    params = []
     if days:
-        from datetime import datetime, timedelta
-        cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
-        rows = [r for r in rows if str(r.get('trade_time') or '')[:10] >= cutoff]
+        today = datetime.now(ZoneInfo('Asia/Shanghai')).replace(hour=0, minute=0, second=0, microsecond=0)
+        where.append("trade_time >= %s AND trade_time < %s")
+        params.extend([today - timedelta(days=days - 1), today + timedelta(days=1)])
+    with closing(get_conn()) as conn, conn.cursor(name='realized_sales', cursor_factory=DictCursor) as rows:
+        rows.execute(f"""SELECT stock_code, stock_name, {_PROFIT_FIELDS} FROM trade_records
+            WHERE {' AND '.join(where)} ORDER BY trade_time DESC, id DESC LIMIT %s""", [*params, limit])
+        return _aggregate(rows, days)
 
-    sells = []
-    for r in rows:
-        pl = _pl_of(r)
-        if pl is not None:
-            sells.append({'code': r.get('code'), 'name': r.get('name') or r.get('code'),
-                          'pl': pl, 'time': str(r.get('trade_time') or '')[:10]})
-    if not sells:
-        return {'count': 0, 'total': 0.0, 'win_rate': None, 'by_stock': [], 'days': days}
 
-    wins = [s['pl'] for s in sells if s['pl'] > 0]
-    losses = [s['pl'] for s in sells if s['pl'] < 0]
+def _aggregate(rows, days):
+    """逐笔按分累计，只保留每只股票的汇总。"""
+    count = wins = losses = won = lost = 0
     by_stock: Dict[str, Dict] = {}
-    for s in sells:
-        b = by_stock.setdefault(s['code'], {'code': s['code'], 'name': s['name'],
-                                            'pl': 0.0, 'n': 0})
-        b['pl'] = round(b['pl'] + s['pl'], 2)
+    for row in rows:
+        pl = _pl_of(row)
+        if pl is None:
+            continue
+        cents = round(pl * 100)
+        count += 1
+        if cents > 0:
+            wins += 1
+            won += cents
+        elif cents < 0:
+            losses += 1
+            lost -= cents
+        code = row['stock_code']
+        b = by_stock.setdefault(code, {'code': code, 'name': row['stock_name'] or code, 'pl': 0, 'n': 0})
+        b['pl'] += cents
         b['n'] += 1
+    if not count:
+        return {'count': 0, 'total': 0.0, 'win_rate': None, 'by_stock': [], 'days': days}
+    for b in by_stock.values():
+        b['pl'] /= 100
     ranked = sorted(by_stock.values(), key=lambda x: x['pl'], reverse=True)
 
-    avg_win = sum(wins) / len(wins) if wins else 0
-    avg_loss = abs(sum(losses) / len(losses)) if losses else 0
+    avg_win = won / 100 / wins if wins else 0
+    avg_loss = lost / 100 / losses if losses else 0
     return {
-        'count': len(sells),
-        'total': round(sum(s['pl'] for s in sells), 2),
-        'wins': len(wins), 'losses': len(losses),
-        'win_rate': round(len(wins) / len(sells) * 100, 1),
+        'count': count, 'total': (won - lost) / 100,
+        'wins': wins, 'losses': losses,
+        'win_rate': round(wins / count * 100, 1),
         'avg_win': round(avg_win, 2), 'avg_loss': round(avg_loss, 2),
         'profit_factor': round(avg_win / avg_loss, 2) if avg_loss else None,
         'by_stock': ranked, 'days': days,
@@ -136,13 +162,6 @@ def format_text(s: Dict[str, Any], top_n: int = 5) -> str:
 
 
 if __name__ == '__main__':
-    import io, sys
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(os.path.join(_bootstrap.ROOT, '.env'))
-    except Exception:
-        pass
     print('=== 已实现盈亏自检 ===')
     print('backfill:', backfill())
     s = summary()

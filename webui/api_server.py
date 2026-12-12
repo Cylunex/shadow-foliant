@@ -1306,8 +1306,10 @@ def _parse_history_rows(rows):
     for r in rows:
         fd = r.get("final_decision", {})
         if isinstance(fd, str):
-            try: fd = json.loads(fd)
-            except: pass
+            try:
+                fd = json.loads(fd)
+            except ValueError:
+                fd = {}
         summary = ""
         target = ""
         stop = ""
@@ -1329,41 +1331,44 @@ def _parse_history_rows(rows):
     return history
 
 
+def _analysis_history(code, limit, date_from, date_to, rating):
+    """按上海日期筛选。直接比较 analysis_date，保留按标的及时间范围查索引的能力。"""
+    from contextlib import closing
+    from database_pg import get_conn
+    from psycopg2.extras import RealDictCursor
+
+    where, params = [], []
+    if code is not None:
+        where.append("symbol = %s")
+        params.append(code)
+    if date_from:
+        where.append("analysis_date >= (%s::date::timestamp AT TIME ZONE 'Asia/Shanghai')")
+        params.append(date_from)
+    if date_to:
+        where.append("analysis_date < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')")
+        params.append(date_to)
+    if rating:
+        where.append("final_decision->>'rating' = %s")
+        params.append(rating)
+    clause = " AND ".join(where) if where else "TRUE"
+    with closing(get_conn()) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(f"""
+            SELECT id, symbol, stock_name, (analysis_date AT TIME ZONE 'Asia/Shanghai')::date AS date,
+                   final_decision, created_at
+            FROM analysis_records
+            WHERE {clause}
+            ORDER BY created_at DESC, id DESC LIMIT %s
+        """, [*params, limit])
+        return _parse_history_rows(cur.fetchall())
+
+
 @app.get("/api/stock/{code}/deep-analysis/history")
 def stock_deep_analysis_history(code: str, limit: int = 10,
                                  date_from: str = None, date_to: str = None,
                                  rating: str = None):
     """查看某股票的历史深度分析记录。可选筛选：date_from/date_to(YYYY-MM-DD), rating(买入/持有/卖出)"""
     try:
-        from database_pg import get_conn
-        import psycopg2.extras
-        import json
-        conn = get_conn()
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        where = ["symbol = %s"]
-        params = [code]
-        if date_from:
-            where.append("DATE(analysis_date) >= %s")
-            params.append(date_from)
-        if date_to:
-            where.append("DATE(analysis_date) <= %s")
-            params.append(date_to)
-        if rating:
-            where.append("final_decision->>'rating' = %s")
-            params.append(rating)
-        where_sql = " AND ".join(where)
-        cur.execute(f"""
-            SELECT id, symbol, stock_name, DATE(analysis_date)::text as date,
-                   final_decision, created_at
-            FROM analysis_records
-            WHERE {where_sql}
-            ORDER BY created_at DESC LIMIT %s
-        """, params + [limit])
-        rows = cur.fetchall()
-        cur.close()
-        conn.close()
-        history = _parse_history_rows(rows)
-        return _ok(history)
+        return _ok(_analysis_history(code, limit, date_from, date_to, rating))
     except Exception as e:
         return _err(e)
 
@@ -1374,35 +1379,7 @@ def deep_analysis_history_all(limit: int = 50,
                                rating: str = None):
     """查看所有股票的深度分析历史记录。可选筛选：date_from/date_to(YYYY-MM-DD), rating(买入/持有/卖出)"""
     try:
-        from database_pg import get_conn
-        import psycopg2.extras
-        import json
-        conn = get_conn()
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        where = ["1=1"]
-        params = []
-        if date_from:
-            where.append("DATE(analysis_date) >= %s")
-            params.append(date_from)
-        if date_to:
-            where.append("DATE(analysis_date) <= %s")
-            params.append(date_to)
-        if rating:
-            where.append("final_decision->>'rating' = %s")
-            params.append(rating)
-        where_sql = " AND ".join(where)
-        cur.execute(f"""
-            SELECT id, symbol, stock_name, DATE(analysis_date)::text as date,
-                   final_decision, created_at
-            FROM analysis_records
-            WHERE {where_sql}
-            ORDER BY created_at DESC LIMIT %s
-        """, params + [limit])
-        rows = cur.fetchall()
-        cur.close()
-        conn.close()
-        history = _parse_history_rows(rows)
-        return _ok(history)
+        return _ok(_analysis_history(None, limit, date_from, date_to, rating))
     except Exception as e:
         return _err(e)
 
@@ -2127,20 +2104,8 @@ def portfolio_xray():
         from portfolio_rules import evaluate
         holdings = [h for h in (portfolio_db.get_all_stocks() or [])
                     if isinstance(h, dict) and float(h.get("quantity") or h.get("shares") or 0) > 0]
-        codes = [str(h.get("code")) for h in holdings if h.get("code")]
-
-        def _fetch():
-            import datahub
-            out = {}
-            for i in range(0, len(codes), 20):
-                out.update(datahub.quotes(codes[i:i + 20]) or {})
-            return out
-
-        quotes = _cache_or(f"pf_quotes:{','.join(sorted(codes))}", 8,
-                           lambda: _with_deadline(_fetch, 8, {}),
-                           keep=lambda v: bool(v)) if codes else {}
-        return _ok(_cache_or("pf_xray", 300, lambda: evaluate(holdings, quotes),
-                             keep=lambda v: isinstance(v, dict) and v.get("n")))
+        # 复用持仓页的行情缓存。体检是纯计算，按最新持仓重算，避免成交后返回旧报告。
+        return _ok(evaluate(holdings, portfolio_quotes(holdings)))
     except Exception as e:
         return _err(e)
 
@@ -2448,12 +2413,19 @@ def market_indices():
 
 
 def _flash_news_rows(limit=60):
-    """全市场财经快讯(东财全球快讯→财联社兜底)。统一走 datahub.market_news。
-    返回 [{title,summary,time,url}](summary 兼容旧前端键)。"""
-    import datahub
-    return [{"title": n.get("title", ""), "summary": n.get("content", ""),
-             "time": n.get("time", ""), "url": n.get("url", "")}
-            for n in datahub.market_news(limit)]
+    """小页和情绪分析共用 60 条快讯，较大的请求按实际条数分开缓存。"""
+    if limit <= 0:
+        return []
+    size = max(60, limit)
+
+    def fetch():
+        import datahub
+        return [{"title": n.get("title", ""), "summary": n.get("content", ""),
+                 "time": n.get("time", ""), "url": n.get("url", "")}
+                for n in datahub.market_news(size)]
+
+    rows = _cache_or(f"market_flash:{size}", 300, fetch, keep=bool)
+    return rows[:limit]
 
 
 # 财经情绪关键词(借自 news_flow_sentiment)
@@ -2467,7 +2439,7 @@ _NEG_KW = ['利空', '大跌', '暴跌', '跌停', '新低', '破位', '熊市',
 def market_flash_news(limit: int = 60):
     """全市场财经快讯(东财全球快讯→财联社兜底)。Redis 缓存 5min。"""
     try:
-        return _ok(_cache_or("market_flash", 300, lambda: _flash_news_rows(limit), keep=lambda v: bool(v)))
+        return _ok(_flash_news_rows(limit))
     except Exception as e:
         return _err(e)
 
@@ -2477,7 +2449,7 @@ def market_news_sentiment():
     """财经快讯情绪:对快讯标题+摘要做正负面关键词计数 → 情绪指数 0-100 + 倾向。
     复用财经快讯缓存,不额外抓取。"""
     def compute():
-        news = _cache_or("market_flash", 300, lambda: _flash_news_rows(60), keep=lambda v: bool(v)) or []
+        news = _flash_news_rows()
         pos = neg = 0
         pos_hits, neg_hits = [], []
         for n in news:
@@ -2497,7 +2469,7 @@ def market_news_sentiment():
         return {"index": index, "class": cls_, "positive": pos, "negative": neg,
                 "total_news": len(news), "pos_samples": pos_hits[:5], "neg_samples": neg_hits[:5]}
     try:
-        return _ok(_cache_or("market_news_senti", 300, compute, keep=lambda v: isinstance(v, dict)))
+        return _ok(_cache_or("market_news_senti:v2", 300, compute, keep=lambda v: bool(v["total_news"])))
     except Exception as e:
         return _err(e)
 
@@ -2506,7 +2478,7 @@ def market_news_sentiment():
 def market_news_ai():
     """财经快讯 AI 研判:把快讯喂给 LLM,提炼市场情绪/热点主题/利好利空。⚠️ 需 LLM key。缓存 30min。"""
     def compute():
-        news = _cache_or("market_flash", 300, lambda: _flash_news_rows(60), keep=lambda v: bool(v)) or []
+        news = _flash_news_rows()
         if not news:
             return {"error": "快讯为空"}
         titles = [("- " + (n.get("title") or "")) for n in news[:40] if n.get("title")]
@@ -2514,7 +2486,7 @@ def market_news_ai():
                "\n\n基于以上快讯,简洁给出:① 当前市场情绪(乐观/中性/谨慎,一句话理由)② 三大热点主题/题材 ③ 受益(利好)方向 ④ 承压(利空)方向 ⑤ 一句话操作提示。用要点,别堆砌原文。"
         return _llm_analyze("你是A股财经新闻分析师,输出简洁中文要点(markdown)。", user, max_tokens=900)
     try:
-        return _ok(_cache_or("news_ai", 1800, compute, keep=lambda v: isinstance(v, dict) and v.get("analysis")))
+        return _ok(_cache_or("news_ai:v2", 1800, compute, keep=lambda v: isinstance(v, dict) and v.get("analysis")))
     except Exception as e:
         return _err(e)
 

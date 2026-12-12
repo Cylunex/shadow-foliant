@@ -84,8 +84,11 @@ def sharpe_ratio(nav, rf: float = 0.02) -> Optional[float]:
 
 def calmar_ratio(nav) -> Optional[float]:
     """卡玛比率 = 年化收益 / 最大回撤(回撤越小、收益越高越好)。"""
-    ar = annualized_return(nav)
-    mdd = max_drawdown(nav)
+    s = _to_series(nav)
+    return _calmar(annualized_return(s), max_drawdown(s))
+
+
+def _calmar(ar, mdd):
     if ar is None or not mdd:
         return None
     return float(ar / mdd)
@@ -111,33 +114,51 @@ def total_return(nav) -> Optional[float]:
 
 def evaluate(nav, rf: float = 0.02) -> dict:
     """一次性算齐全部指标 + 区间信息。给 UI / MCP / 评价卡用。"""
-    s = _to_series(nav)
+    if isinstance(nav, pd.DataFrame):
+        return evaluate_frame(nav, rf)[1]
+    return _evaluate_series(_to_series(nav), rf)
+
+
+def evaluate_frame(nav: pd.DataFrame, rf: float = 0.02) -> tuple[pd.DataFrame, dict]:
+    """同时返回按日期索引的总回报序列和指标，供评分、基准对比与滚动窗口复用。"""
+    from fund.fund_returns import return_frame
+
+    returns = return_frame(nav)
+    indexed = returns.set_index('date')
+    return indexed, _evaluate_series(indexed['total_return_nav'], rf, returns.attrs['return_basis'])
+
+
+def _evaluate_series(s, rf, basis=None):
+    span = (s.index[-1] - s.index[0]).days if len(s) > 1 else 0
+    mature = len(s) >= 200 and span >= 365
     out = {
         'n_points': int(len(s)),
         'start': s.index[0].strftime('%Y-%m-%d') if len(s) else None,
         'end': s.index[-1].strftime('%Y-%m-%d') if len(s) else None,
         'total_return': total_return(s),
-        'annualized_return': annualized_return(s),
-        'max_drawdown': max_drawdown(s),
-        'annualized_volatility': annualized_volatility(s),
-        'sharpe': sharpe_ratio(s, rf),
-        'calmar': calmar_ratio(s),
-        'downside_deviation': downside_deviation(s),
+        'annualized_return': None,
+        'max_drawdown': None,
+        'annualized_volatility': None,
+        'sharpe': None,
+        'calmar': None,
+        'downside_deviation': None,
+        'long_history_ready': mature,
     }
-    span = (s.index[-1]-s.index[0]).days if len(s)>1 else 0
-    out['long_history_ready'] = len(s)>=200 and span>=365
-    if not out['long_history_ready']:
-        for key in ('annualized_return','annualized_volatility','sharpe','calmar','downside_deviation'):
-            out[key] = None
-    if isinstance(nav,pd.DataFrame):
-        from fund.fund_returns import return_frame
-        out['return_basis'] = return_frame(nav).attrs['return_basis']
-        if out['return_basis']=='unadjusted_unit_nav':
-            out['unit_nav_change']=out['total_return']
-            for key in ('total_return','max_drawdown','annualized_return','annualized_volatility','sharpe','calmar','downside_deviation'):
-                out[key]=None
-            out['status']='partial'
-            out['reason']='权益事件及披露总回报不足，仅保留未复权净值变化'
+    if basis is not None:
+        out['return_basis'] = basis
+    if basis == 'unadjusted_unit_nav':
+        out['unit_nav_change'] = out['total_return']
+        out['total_return'] = None
+        out['status'] = 'partial'
+        out['reason'] = '权益事件及披露总回报不足，仅保留未复权净值变化'
+        return out
+    out['max_drawdown'] = dd = max_drawdown(s)
+    if mature:
+        out['annualized_return'] = ar = annualized_return(s)
+        out['annualized_volatility'] = annualized_volatility(s)
+        out['sharpe'] = sharpe_ratio(s, rf)
+        out['calmar'] = _calmar(ar, dd)
+        out['downside_deviation'] = downside_deviation(s)
     return out
 
 

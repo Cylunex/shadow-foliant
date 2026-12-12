@@ -59,6 +59,23 @@ class ResearchFeatureContractTests(unittest.TestCase):
         self.assertEqual(features["max_drawdown_60"].iloc[-1], 0)
         self.assertEqual(features["persistence_60"].iloc[-1], 1)
 
+    def test_rolling_drawdown_matches_independent_windows(self):
+        rng = np.random.default_rng(31)
+        close = pd.Series(
+            10 * np.exp(rng.normal(0, 0.02, 2300).cumsum()),
+            index=pd.bdate_range("2015-01-01", periods=2300), name="close",
+        )
+        close.iloc[[100, 300, 700, 2140]] = [np.inf, -np.inf, 0.0, np.nan]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            expected = close.rolling(60).apply(
+                lambda prices: np.min(prices / np.maximum.accumulate(prices) - 1.0),
+                raw=True,
+            )
+        for length in (0, 59, 60, len(close)):
+            frame = close.iloc[:length].to_frame()
+            actual = compute_stock_feature_series(frame)["max_drawdown_60"]
+            pd.testing.assert_series_equal(actual, expected.iloc[:length], check_exact=True)
+
     def test_cross_sectional_features_use_visible_return_window(self):
         dates = pd.date_range("2026-01-01", periods=60)
         matrix = pd.DataFrame({

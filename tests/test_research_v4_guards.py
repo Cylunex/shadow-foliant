@@ -12,6 +12,15 @@ from core.db_compat import _convert_placeholders
 
 
 class PlaceholderConversionTest(unittest.TestCase):
+    def test_native_queries_legacy_datetimes_and_large_in_lists(self):
+        native = "SELECT id FROM records WHERE symbol=%s"
+        self.assertEqual(_convert_placeholders(native), native)
+        legacy = "SELECT datetime(triggered_at) >= datetime('now', '-' || ? || ' minutes')"
+        expected = "SELECT triggered_at >= NOW() - (COALESCE(CAST(%s AS INT), 60) * INTERVAL '1 minute')"
+        self.assertEqual(_convert_placeholders(legacy), expected)
+        sql = "SELECT id FROM records WHERE id IN (" + ", ".join(["?"] * 5000) + ")"
+        self.assertEqual(_convert_placeholders(sql), sql.replace("?", "%s"))
+
     def test_quoted_comment_and_json_question_marks_are_preserved(self):
         sql = "SELECT '?' AS literal, payload ? 'key' FROM t WHERE id=? -- ?\nAND x=?"
         converted = _convert_placeholders(sql)
@@ -69,6 +78,64 @@ class PortfolioExecutionGuardTest(unittest.TestCase):
             "low": low_values, "close": close_values, "volume": 1_000_000,
         })
 
+    def test_out_of_order_bars_use_previous_close_and_next_entry(self):
+        from analysis import backtest_engine
+
+        bars = self._bars()
+        reversed_bars = bars.iloc[::-1].copy()
+        expected = pbt._load_stock(bars)
+        actual = pbt._load_stock(reversed_bars.set_index("date").rename_axis("trade_date"))
+        np.testing.assert_array_equal(actual["pchg"], expected["pchg"])
+        with patch.object(backtest_engine, "_trigger_dates", return_value=["2026-01-06"]):
+            result = backtest_engine.backtest_one(
+                "600001", "enter", reversed_bars, "2026-01-05", "2026-01-09", hold_days=1
+            )
+        trade, = result["trades"]
+        self.assertEqual((trade["exit_date"], trade["entry_price"]), ("2026-01-07", 8.0))
+        self.assertEqual(reversed_bars.iloc[0]["date"], bars.iloc[-1]["date"])
+
+    def test_bad_dates_only_exclude_the_affected_stock(self):
+        from analysis import backtest_engine
+
+        stocks = [("600001", "甲"), ("600002", "乙")]
+        bars = self._bars()
+        for bad_date in (bars.iloc[0]["date"], pd.NaT):
+            bars.loc[1, "date"] = bad_date
+            def fetch(code, _period):
+                return bars if code == "600001" else self._bars()
+
+            with patch.object(backtest_engine, "_trigger_dates", return_value=["2026-01-06"]):
+                result = backtest_engine.backtest_batch(
+                    stocks, "enter", "2026-01-05", "2026-01-09", hold_days=1, df_fetcher=fetch
+                )
+            self.assertEqual(result["per_stock"][0]["error"], "invalid_trading_dates")
+            self.assertEqual(result["summary"]["count"], 1)
+            portfolio = pbt.portfolio_backtest(
+                stocks, "2026-01-05", "2026-01-09", df_fetcher=fetch, benchmark=None
+            )
+            self.assertEqual(portfolio["config"]["stocks_count"], 1)
+            self.assertEqual(portfolio["config"]["skipped"][0][0], "600001")
+
+    def test_single_stock_gap_prices_and_invalid_entries(self):
+        from analysis.backtest_engine import _forward_return
+
+        bars = pbt._load_stock(self._bars())["_norm"]
+
+        def trade():
+            return _forward_return(bars, "2026-01-05", 2, stop_pct=8, target_pct=10)
+
+        result = trade()
+        self.assertEqual((result["first_hit"], result["first_hit_day"]), ("stop", 2))
+        self.assertEqual(result["ret_pct_disciplined"], -20.2)
+        bars.loc[2, ["open", "high"]] = [12, 12.5]
+        self.assertEqual(trade()["ret_pct_disciplined"], 19.8)
+        bars.loc[2, "open"] = 10
+        self.assertEqual(trade()["first_hit"], "ambiguous")
+        self.assertEqual(trade()["ret_pct_disciplined"], -8.2)
+        for bad_price in (0, np.nan, np.inf):
+            bars.loc[1, "open"] = bad_price
+            self.assertIsNone(trade())
+
     def test_gap_down_stop_uses_open_not_unreachable_stop_price(self):
         with patch.object(pbt, "_trigger_dates", return_value=["2026-01-05"]):
             result = pbt.portfolio_backtest(
@@ -120,6 +187,38 @@ class PortfolioExecutionGuardTest(unittest.TestCase):
 @unittest.skipUnless(os.getenv("RUN_POSTGRES_INTEGRATION") == "1",
                      "PostgreSQL integration is enabled in CI")
 class PostgresResearchIntegrationTest(unittest.TestCase):
+    def test_history_routes_share_shanghai_day_bounds_and_close_connections(self):
+        import database_pg
+        from webui import api_server
+
+        connect = database_pg.get_conn
+        opened = []
+
+        def connection():
+            conn = connect()
+            opened.append(conn)
+            self.addCleanup(conn.close)
+            with conn.cursor() as cur:
+                cur.execute("SET TIME ZONE 'UTC'")
+                cur.execute("CREATE TEMP TABLE analysis_records (LIKE public.analysis_records INCLUDING DEFAULTS)")
+                cur.execute("""INSERT INTO analysis_records (id,symbol,period,analysis_date,final_decision)
+                    VALUES (1,'600001','1d','2026-01-04 15:59:59+00','{}'),
+                           (2,'600001','1d','2026-01-04 16:00:00+00','{"rating":"持有"}'),
+                           (3,'600002','1d','2026-01-05 15:59:59+00','{"rating":"持有"}'),
+                           (4,'600001','1d','2026-01-05 16:00:00+00','{"rating":"持有"}')""")
+            return conn
+
+        with patch.object(database_pg, "get_conn", side_effect=connection):
+            bounds = {"date_from": "2026-01-05", "date_to": "2026-01-05"}
+            result = api_server.deep_analysis_history_all(**bounds)
+            self.assertEqual([(r["id"], r["date"]) for r in result["data"]],
+                             [(3, "2026-01-05"), (2, "2026-01-05")])
+            result = api_server.stock_deep_analysis_history("600001", rating="持有", **bounds)
+            self.assertEqual([r["id"] for r in result["data"]], [2])
+            self.assertEqual(api_server.deep_analysis_history_all(rating="卖出")["data"], [])
+            self.assertFalse(api_server.deep_analysis_history_all(date_to="invalid")["ok"])
+        self.assertTrue(all(conn.closed for conn in opened))
+
     def test_v4_schema_and_qmark_transactions_are_native_postgres_safe(self):
         from data.research_store import ResearchStore
 

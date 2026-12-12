@@ -14,7 +14,6 @@
   🧬 自进化：rsi_oversold_bounce(RSI超卖反弹) / bollinger_squeeze_breakout(布林收窄突破) / weekly_trend_daily_signal(周线趋势+日线信号)
 """
 
-import numpy as np
 import pandas as pd
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
@@ -65,26 +64,26 @@ def _normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     """适配 yfinance / akshare / 中文 列名 + 补 date / p_change"""
     if df is None or len(df) == 0:
         return pd.DataFrame()
-    df = df.copy()
     df = df.rename(columns={k: v for k, v in _COLUMN_MAP.items() if k in df.columns})
     if 'date' not in df.columns:
-        if df.index.name in ('Date', 'date', '日期'):
-            df = df.reset_index().rename(columns={df.index.name: 'date'})
-        elif isinstance(df.index, pd.DatetimeIndex):
-            df = df.reset_index().rename(columns={'index': 'date'})
+        if df.index.name in ('Date', 'date', '日期', 'trade_date') or isinstance(df.index, pd.DatetimeIndex):
+            df = df.reset_index(names='date')
     if 'date' in df.columns:
         df['date'] = pd.to_datetime(df['date'], errors='coerce').dt.strftime('%Y-%m-%d')
+        # 必须先排序再算涨跌幅和次日成交，避免倒序行情把未来收盘价当作昨收。
+        if not df['date'].is_monotonic_increasing:
+            df = df.sort_values('date', kind='stable')
     for col in ('open', 'high', 'low', 'close', 'volume'):
         if col not in df.columns:
             return pd.DataFrame()
         df[col] = pd.to_numeric(df[col], errors='coerce').astype('float64')
     # 丢弃 close 缺失/非正(0/负) 的脏 bar:数据源偶发断线重传会送来 0 或 NaN,
     # 否则下游策略的 (a-close)/close、close.pct_change() 会除零/产 inf → 虚假信号(根治多策略)。
-    df = df[df['close'].notna() & (df['close'] > 0)]
+    df = df[df['close'].notna() & (df['close'] > 0)].reset_index(drop=True)
     if 'p_change' not in df.columns:
         df['p_change'] = df['close'].pct_change() * 100
     df['p_change'] = df['p_change'].fillna(0).astype('float64')
-    return df.reset_index(drop=True)
+    return df
 
 
 # ── 策略基因组 live 集缓存(进化后的最优参数 + 达标组合策略),1小时刷新,失败回退默认 ──
@@ -132,8 +131,6 @@ def run_one(symbol: str, df: pd.DataFrame, name: str = '',
         {symbol, name, total_strategies, matched: [{id, cn, category}], errors}
     """
     norm = _normalize_df(df)
-    code_name = (symbol, name)  # InStock 内部用 code_name[0] 取最新日期，签名兼容
-
     if len(norm) == 0:
         return {'symbol': symbol, 'name': name, 'total_strategies': 0,
                 'matched': [], 'errors': ['empty_dataframe']}

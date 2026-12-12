@@ -19,6 +19,7 @@ surface needed while legacy modules are converted to native PostgreSQL SQL:
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 
 from database_settings import DatabaseSettings
@@ -42,6 +43,15 @@ PG_CONFIG = {
 
 def _convert_placeholders(sql: str) -> str:
     """Convert qmark parameters without touching quoted text/comments/JSON ``?``."""
+    if "?" not in sql and "datetime(" not in sql:
+        return sql
+    # Cache only short SQL templates, never bound parameter values or large imports.
+    if len(sql) <= 4096:
+        return _cached_sql(sql)
+    return _translate_sql(sql)
+
+
+def _translate_sql(sql: str) -> str:
     output = []
     index = 0
     state = "code"
@@ -58,8 +68,13 @@ def _convert_placeholders(sql: str) -> str:
             if char == '"':
                 state = "double"; output.append(char); index += 1; continue
             if char == '?':
-                before = sql[:index].rstrip()[-1:] or ""
-                after = sql[index + 1:].lstrip()[:1]
+                left, right = index - 1, index + 1
+                while left >= 0 and sql[left].isspace():
+                    left -= 1
+                while right < len(sql) and sql[right].isspace():
+                    right += 1
+                before = sql[left] if left >= 0 else ""
+                after = sql[right:right + 1]
                 # PostgreSQL JSON existence operator: payload ? 'field'.
                 is_json_operator = bool(before and (before.isalnum() or before in ")]_\"")
                                         and after in {"'", '"'})
@@ -80,6 +95,8 @@ def _convert_placeholders(sql: str) -> str:
         output.append(char)
         index += 1
     sql = ''.join(output)
+    if 'datetime(' not in sql:
+        return sql
     # SQLite datetime(column) → PG: column (timestamptz 可直接比较)
     sql = sql.replace('datetime(triggered_at)', 'triggered_at')
     # SQLite datetime('now', '-X minutes') → PG: NOW() - INTERVAL
@@ -100,6 +117,9 @@ def _convert_placeholders(sql: str) -> str:
         sql
     )
     return sql
+
+
+_cached_sql = lru_cache(maxsize=512)(_translate_sql)
 
 
 class _PGCursor:
@@ -258,7 +278,7 @@ def upsert_sql(table: str, keys, all_cols, values):
 
     返回 (sql, ordered_values)
     """
-    vals_placeholder = [_convert_placeholders('?') for _ in all_cols]
+    vals_placeholder = ['%s'] * len(all_cols)
     update_cols = [c for c in all_cols if c not in keys]
     action = (f'DO UPDATE SET {", ".join(f"{c}=EXCLUDED.{c}" for c in update_cols)}'
               if update_cols else 'DO NOTHING')
