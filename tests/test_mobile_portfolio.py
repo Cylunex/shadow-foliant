@@ -98,7 +98,8 @@ class MobilePortfolioTest(TestCase):
             self.assertIsNone(self.client.get(PREFIX+"/portfolio", headers=headers).json()["valuation"])
 
     def test_all_private_reads_enforce_owner_client_type_scope_and_audience(self):
-        for path in ["/me", "/portfolio", "/portfolio/combined", "/trades", "/trades/19", "/snapshots", "/funds", "/funds/000002/history", "/fund-plans", "/intraday", "/market-briefing"]:
+        for path in ["/me", "/portfolio", "/portfolio/combined", "/trades", "/trades/19", "/snapshots", "/funds", "/funds/000002/history", "/fund-plans", "/intraday", "/market-briefing",
+                     "/decision-loop", "/selection-review", "/weekly-contribution"]:
             for headers, status in [({},401), (self.header(sub="owner-b"),403), (self.header(client_id="other"),403),
                                     (self.header(scope="openid"),403), (self.header(typ="JWT"),401),
                                     (self.header(exp=1),401), (self.header(aud="https://other.example.com"),401),
@@ -613,3 +614,72 @@ class MobilePortfolioTest(TestCase):
                 self.assertEqual(response.status_code, 503, response.text)
         with sqlite3.connect(path) as db:
             self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [("unrelated",)])
+
+    def test_published_research_is_read_only_and_uses_mobile_ledger_binding(self):
+        headers = self.header()
+        granted = self.client.get(PREFIX + "/me", headers=headers).json()
+        for path in ("decision-loop", "selection-review", "weekly-contribution"):
+            self.assertIn(path, granted["mobile_views"])
+            self.assertIn(self.client.post(PREFIX + "/" + path, headers=headers).status_code, (403, 405))
+        data = {"model_books": [
+            {"baseline": "fusion", "private": True,
+             "blocker": {"stage": "execution_evidence", "trade_date": "2026-11-20",
+                         "missing": {"111111": ["volume"]}, "target_id": "private"},
+             "latest": {"status": "unverified", "net_return_pct": 99},
+             "period_performance": {"net_return_pct": None, "max_drawdown_pct": -3},
+             "pending_targets": {"due": 2, "oldest": "private"}}],
+            "model_orders": [{"baseline": "fusion", "state": "filled", "count": 5, "owner": "private"}],
+            "capsule": {"market_as_of": "2026-11-20", "opportunity_set": "private"},
+            "research_cases": {"theses": ["private"]}, "research_budget": {"note": "private"}}
+        with patch("application.decision_loop.DecisionLoopService.dashboard", return_value=data):
+            response = self.client.get(PREFIX + "/decision-loop", headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["X-Foliant-Source"], granted["source_scope"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertNotIn("private", response.text)
+        book = response.json()["model_books"][0]
+        self.assertEqual(book["blocker"]["missing"], {"111111": ["volume"]})
+        self.assertIsNone(book["period_performance"]["net_return_pct"])
+        self.assertEqual(book["latest"], {"status": "unverified"})
+
+    def test_selection_review_reuses_verified_pairs_and_restricts_windows(self):
+        from webui.api_server import selection_review
+
+        path = PREFIX + "/selection-review"
+        headers = self.header()
+        with patch("data.research_store.ResearchStore") as store, patch("analysis.selection_review.published_review") as review:
+            for query in ("days=12", "horizon=21", "days=90&horizon=-1"):
+                self.assertEqual(self.client.get(path + "?" + query, headers=headers).status_code, 422)
+            self.assertIn("复盘范围或持有期无效", str(selection_review(12, 5)))
+            store.assert_not_called()
+            review.return_value = {"rows": [{"date": "2026-10-29", "top5": 5.1, "benchmark": None, "excess": None}]}
+            response = self.client.get(path + "?days=90&horizon=10", headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), review.return_value)
+            store.assert_called_once_with(ensure_schema=False)
+            self.assertEqual(review.call_args.kwargs["days"], 90)
+            self.assertEqual(review.call_args.kwargs["horizon"], 10)
+            self.assertEqual(selection_review(90, 10)["data"], response.json())
+
+    def test_weekly_contribution_keeps_pairs_separate_and_limits_frozen_evidence(self):
+        headers = self.header()
+        path = PREFIX + "/weekly-contribution"
+        with patch("data.research_store.ResearchStore") as store, patch("application.weekly_contribution.weekly_contribution") as weekly:
+            self.assertEqual(self.client.get(path + "?week_of=bad-date", headers=headers).status_code, 422)
+            store.assert_not_called()
+            weekly.return_value = {"start": "2026-11-16", "summary": {"nominated": 1}, "batches": [{
+                "date": "2026-11-18", "state": "awaiting_labels", "packet_id": "private",
+                "reviews": [{"symbol": "111111", "evidence": [
+                    {"id": "claim", "fact": {"pe_ttm": 7, "source": "private"}}]}],
+                "paper_pair": {"status": "marked", "difference_pp": 1.5,
+                               "blind": {"fees": 2, "fills": [{"status": "partially_filled"}, {"status": "unfilled"}]}}}]}
+            result = self.client.get(path + "?week_of=2026-11-18", headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            weekly.assert_called_once_with(store.return_value, week_of="2026-11-18")
+            self.assertNotIn("private", result.text)
+            batch = result.json()["batches"][0]
+            self.assertEqual(batch["state"], "awaiting_labels")
+            self.assertEqual(batch["reviews"][0]["evidence"][0]["fact"], {"pe_ttm": 7})
+            self.assertEqual(batch["paper_pair"]["blind"], {"total": 2, "filled": 1, "fees": 2})
+            weekly.side_effect = ValueError("future_week")
+            self.assertEqual(self.client.get(path + "?week_of=2099-11-18", headers=headers).status_code, 422)

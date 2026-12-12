@@ -26,7 +26,8 @@ CAPTURE_SCOPE = "portfolio.trade.import"
 FUND_OCCURRENCE_SCOPE = "portfolio.fund.occurrence.write"
 REDIRECT = "com.shadow.app:/foliant/oauth2redirect"
 router = APIRouter(prefix=PREFIX)
-MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets", "trade-filters")
+MOBILE_VIEWS = ("snapshots", "funds", "fund-history", "fund-plans", "intraday", "market-briefing", "combined-assets", "trade-filters",
+                "decision-loop", "selection-review", "weekly-contribution")
 log = logging.getLogger(__name__)
 
 
@@ -451,3 +452,37 @@ def fund_history(code: str):
 def market_briefing():
     from webui.mobile_market_briefing import read_market_briefing
     return read_market_briefing()
+
+
+@router.get("/decision-loop")
+def decision_loop():
+    from application.decision_loop import DecisionLoopService
+    from webui.mobile_research import settlement_view
+
+    return settlement_view(DecisionLoopService().dashboard())
+
+
+@router.get("/selection-review")
+def selection_review(days: int = 30, horizon: int = 5):
+    from webui.decision_loop_routes import InvalidReviewWindow, published_selection_review
+
+    try:
+        return published_selection_review(days, horizon)
+    except InvalidReviewWindow as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.get("/weekly-contribution")
+def weekly_contribution_view(week_of: date | None = None):
+    from application.weekly_contribution import weekly_contribution
+    from data.research_store import ResearchStore
+    from webui.mobile_research import weekly_view
+
+    try:
+        report = weekly_contribution(ResearchStore(ensure_schema=False),
+                                     week_of=week_of.isoformat() if week_of else None)
+    except ValueError as exc:
+        if str(exc) != "future_week":
+            raise
+        raise HTTPException(422, "请选择本周或更早的日期") from None
+    return weekly_view(report)

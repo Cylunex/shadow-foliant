@@ -3104,17 +3104,12 @@ def latest_unified_selection():
 @app.get("/api/screen/performance")
 def selection_review(days: int = 30, horizon: int = 5):
     """Read published, matched TOP5 and TOP15 cohorts without refreshing prices."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    from analysis.selection_review import published_review
-    from data.research_store import ResearchStore
+    from webui.decision_loop_routes import InvalidReviewWindow, published_selection_review
 
-    if days not in (30, 90, 180) or horizon not in (1, 3, 5, 10, 20):
-        return _err("复盘范围或持有期无效")
     try:
-        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-        return _ok(published_review(ResearchStore(ensure_schema=False),
-                                    as_of=today, days=days, horizon=horizon))
+        return _ok(published_selection_review(days, horizon))
+    except InvalidReviewWindow as exc:
+        return _err(str(exc))
     except Exception as exc:
         return _err(exc)
 

@@ -42,6 +42,7 @@ _add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/healthz", "/api/health", "/auth/log
 _add(ROUTE_POLICIES, Access.PUBLIC, "GET", "/api/mobile/v1/config")
 _add(ROUTE_POLICIES, Access.MOBILE, "GET", "/api/mobile/v1/me", "/api/mobile/v1/portfolio",
      "/api/mobile/v1/portfolio/combined",
+     "/api/mobile/v1/decision-loop", "/api/mobile/v1/selection-review", "/api/mobile/v1/weekly-contribution",
      "/api/mobile/v1/trades", "/api/mobile/v1/trades/{trade_id}",
      "/api/mobile/v1/snapshots", "/api/mobile/v1/funds", "/api/mobile/v1/funds/{code}/history",
      "/api/mobile/v1/fund-plans", "/api/mobile/v1/intraday", "/api/mobile/v1/market-briefing")

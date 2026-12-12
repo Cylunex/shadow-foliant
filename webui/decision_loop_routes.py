@@ -16,6 +16,23 @@ def browser_errors(fn):
     return checked
 
 
+class InvalidReviewWindow(ValueError):
+    pass
+
+
+def published_selection_review(days, horizon):
+    """Shared read contract for the browser and the owner's mobile account."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from analysis.selection_review import published_review
+    from data.research_store import ResearchStore
+
+    if days not in (30, 90, 180) or horizon not in (1, 3, 5, 10, 20):
+        raise InvalidReviewWindow("复盘范围或持有期无效")
+    return published_review(ResearchStore(ensure_schema=False),
+                            as_of=datetime.now(ZoneInfo("Asia/Shanghai")).date(), days=days, horizon=horizon)
+
+
 def compact_dashboard(data):
     """Project only the columns rendered in the browser, leaving the full contract intact."""
     def fields(row, names):
