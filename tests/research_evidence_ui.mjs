@@ -65,7 +65,8 @@ assert.match(claimStatus({arithmetic:'not_verified',temporal:'invalid',reasons:[
 
 // Actual API helper preserves FastAPI's reason code for inline recovery guidance.
 let lib=await readFile(new URL('../webui/static/lib.js',import.meta.url),'utf8')
-lib=lib.replace("import { reactive, computed } from 'vue'",'const reactive=x=>x;const computed=f=>({value:f()})')
+const vue=await readFile(new URL('../webui/static/vendor/vue/vue.esm-browser.prod.js',import.meta.url))
+lib=lib.replace("from 'vue'", "from 'data:text/javascript;base64,"+vue.toString('base64')+"'")
 globalThis.window={addEventListener(){}}
 const {api}=await import('data:text/javascript;base64,'+Buffer.from(lib).toString('base64'))
 globalThis.fetch=async()=>new Response(JSON.stringify({detail:'post_decision_evidence_forbidden'}),{status:422})

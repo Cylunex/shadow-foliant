@@ -1,4 +1,4 @@
-import { reactive, computed, onMounted, onUnmounted } from 'vue'
+import { reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { api, latestRead, zh, cell, useSort } from '../lib.js'
 
 const TABS = [
@@ -13,7 +13,7 @@ export default {
     <div class="h1">📡 市场</div>
     <p class="sub">财经快讯 / 热门题材 / 龙虎榜 / 个股新闻 一站式。</p>
     <div class="tabs">
-      <div v-for="t in tabs" :key="t.k" class="tab" :class="{active:cur===t.k}" @click="go(t.k)">{{t.t}}</div>
+      <button type="button" :aria-pressed="cur===t.k" v-for="t in tabs" :key="t.k" class="tab" :class="{active:cur===t.k}" @click="go(t.k)">{{t.t}}</button>
       <button v-if="cur==='flash'||cur==='inst'" class="ghost" style="margin-left:auto" :disabled="mai.loading" @click="runAi">{{mai.loading?'研判中…':'🤖 AI研判'}}</button>
     </div>
     <div v-if="mai.err" class="err">{{mai.err}}</div>
@@ -30,14 +30,15 @@ export default {
       <span class="pill">默认最新交易日</span>
     </div></div>
     <div v-if="cur==='news'" class="card"><div class="row">
-      <div><label>股票代码</label><input v-model="m.code" @keyup.enter="loadNews" placeholder="如 600519"/></div>
+      <div><label for="news-code">股票代码</label><input id="news-code" v-model.trim="m.code" @keyup.enter="loadNews" inputmode="numeric" placeholder="如 600519"/></div>
       <button :disabled="m.loading" @click="loadNews">{{m.loading?'加载中…':'查新闻'}}</button>
     </div></div>
-    <div v-if="m.err" class="err">{{m.err}}</div>
+    <div v-if="m.err" class="err" role="alert">{{m.err}} <button class="ghost" @click="cur==='news'?loadNews():go(cur)">重试</button></div>
     <div class="card">
-      <div v-if="m.loading" class="loading">加载中…</div>
+      <div v-if="m.loading" class="loading" role="status">加载中…</div>
+      <div v-else-if="cur==='news'&&!m.err&&m.data===null" class="loading">输入股票代码后按回车或点击查新闻。</div>
       <!-- 财经快讯:新闻流 -->
-      <div v-else-if="cur==='flash'">
+      <div v-else-if="cur==='flash'&&!m.err">
         <div v-if="senti.index!=null" style="display:flex;gap:16px;align-items:center;padding:10px 12px;margin-bottom:12px;background:var(--panel2);border-radius:9px">
           <div><span style="color:var(--muted);font-size:12px">新闻情绪</span>
             <span style="font-size:22px;font-weight:700;margin-left:8px" :class="senti.index>=60?'red':(senti.index<=40?'green':'')">{{senti.index}}</span>
@@ -55,9 +56,9 @@ export default {
         <div v-if="!rows.length" class="loading">暂无快讯(财经快讯源暂不可达)。</div>
       </div>
       <!-- 其他:通用表格 -->
-      <table v-else-if="rows.length"><thead><tr><th v-for="c in cols" :key="c" @click="sortBy(c)" style="cursor:pointer;user-select:none">{{zh(c)}}{{arrow(c)}}</th></tr></thead>
-        <tbody><tr v-for="(r,i) in sorted" :key="i"><td v-for="c in cols">{{cell(r[c])}}</td></tr></tbody></table>
-      <div v-else class="loading">暂无数据。</div>
+      <div v-else-if="rows.length" class="table-wrap" tabindex="0" aria-label="市场数据"><table><thead><tr><component :is="sortHeader" v-for="c in cols" :key="c" :column="c" :label="zh(c)"/></tr></thead>
+        <tbody><tr v-for="(r,i) in sorted" :key="i"><td v-for="c in cols">{{cell(r[c])}}</td></tr></tbody></table></div>
+      <div v-else-if="!m.err" class="loading">暂无数据。</div>
     </div>
   </div>`,
   setup() {
@@ -74,9 +75,10 @@ export default {
     const rows = computed(() => Array.isArray(m.data) ? m.data : [])
     const cols = computed(() => rows.value.length ? Object.keys(rows.value[0]) : [])
     const dated = computed(() => DATED.has(cur.v))
-    const { sort, sortBy, arrow, sorted } = useSort(() => rows.value, '', 1)
+    const { sort, sortHeader, sorted } = useSort(() => rows.value, '', 1)
 
-    const load = latestRead(m, {data:[]}, data => ({data:data || []}))
+    const load = latestRead(m, {data:null}, data => ({data:data || []}))
+    watch(()=>m.code,()=>{ if(cur.v==='news')load() },{flush:'sync'})
     let dateRequest, revision = 0
     function ensureDates() {
       if (!dateRequest) {
@@ -112,7 +114,10 @@ export default {
       return load(urlFor(k))
     }
     function reload() { return load(urlFor(cur.v)) }
-    function loadNews() { return load('/api/market/news/' + encodeURIComponent(m.code.trim())) }
+    function loadNews() {
+      if(!m.code.trim()){m.err='请填写股票代码';return}
+      return load('/api/market/news/' + encodeURIComponent(m.code.trim()))
+    }
     onMounted(() => go('flash'))
     onUnmounted(() => {
       ++revision
@@ -120,6 +125,6 @@ export default {
       readAi()
       readSentiment()
     })
-    return { m, senti, mai, runAi, tabs: TABS, cur: computed(() => cur.v), dated, rows, cols, sorted, sortBy, arrow, go, reload, loadNews, zh, cell }
+    return { m, senti, mai, runAi, tabs: TABS, cur: computed(() => cur.v), dated, rows, cols, sorted, sortHeader, go, reload, loadNews, zh, cell }
   }
 }

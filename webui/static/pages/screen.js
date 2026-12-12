@@ -156,7 +156,7 @@ export default {
         </div>
         <div style="margin-top:10px"><label style="display:block;margin-bottom:5px">因子风格(同池重新加权,切换零成本)</label>
           <div class="tabs" style="flex-wrap:wrap">
-            <div v-for="st in styles" :key="st.k" class="tab" :class="{active:s.style===st.k}" @click="setStyle(st.k)">{{st.t}}</div>
+            <button type="button" :aria-pressed="s.style===st.k" v-for="st in styles" :key="st.k" class="tab" :class="{active:s.style===st.k}" @click="setStyle(st.k)">{{st.t}}</button>
           </div>
         </div>
         <p class="sub" style="margin:6px 0 0">8 因子:PE/PEG/PB/负债率/ROE/净利增长/股息率/现金流。风格=偏重不同因子(价值偏低估、成长偏增速、质量偏ROE现金流、红利偏股息)。同指数池缓存 6h,首算约 15-40s,之后秒回。</p>
@@ -165,12 +165,12 @@ export default {
       <div v-if="s.res" class="card">
         <h3>{{s.res.top.length}} 只 · 因子:{{(s.res.factors_used||[]).join(' / ')}}
           <span class="pill" style="margin-left:8px">{{s.res.cached?'缓存':'实时'}}{{s.res.cached_at?' · '+s.res.cached_at.slice(5,16).replace('T',' '):''}}</span></h3>
-        <table><thead><tr>
-          <th @click="sortMf('rank')" style="cursor:pointer;user-select:none">#{{arrowMf('rank')}}</th>
-          <th @click="sortMf('symbol')" style="cursor:pointer;user-select:none">代码{{arrowMf('symbol')}}</th>
-          <th @click="sortMf('composite')" style="cursor:pointer;user-select:none">综合分{{arrowMf('composite')}}</th>
-          <th v-for="f in mcols" :key="f" @click="sortMf(f)" style="cursor:pointer;user-select:none">{{zh(f)}}{{arrowMf(f)}}</th></tr></thead>
-          <tbody><tr v-for="r in sortedTop" :key="r.symbol"><td>{{r.rank}}</td><td><a class="link" :href="symbolHref('stock',r.symbol)">{{r.symbol}}</a></td><td>{{fmt(r.composite)}}</td><td v-for="f in mcols">{{fmt(r[f])}}</td></tr></tbody></table>
+        <div class="table-wrap" tabindex="0" aria-label="多因子选股"><table><thead><tr>
+          <component :is="sortHeaderMf" column="rank" label="#"/>
+          <component :is="sortHeaderMf" column="symbol" label="代码"/>
+          <component :is="sortHeaderMf" column="composite" label="综合分"/>
+          <component :is="sortHeaderMf" v-for="f in mcols" :key="f" :column="f" :label="zh(f)"/></tr></thead>
+          <tbody><tr v-for="r in sortedTop" :key="r.symbol"><td>{{r.rank}}</td><td><a class="link" :href="symbolHref('stock',r.symbol)">{{r.symbol}}</a></td><td>{{fmt(r.composite)}}</td><td v-for="f in mcols">{{fmt(r[f])}}</td></tr></tbody></table></div>
       </div>
     </div>
 
@@ -179,15 +179,15 @@ export default {
       <div class="card">
         <label>策略(问财,需联网较慢)</label>
         <div class="tabs">
-          <div v-for="st in strats" :key="st.k" class="tab" :class="{active:w.strat===st.k}" @click="runWc(st.k)">{{st.t}}</div>
+          <button type="button" :aria-pressed="w.strat===st.k" v-for="st in strats" :key="st.k" class="tab" :class="{active:w.strat===st.k}" @click="runWc(st.k)">{{st.t}}</button>
         </div>
       </div>
       <div v-if="w.err" class="err">{{w.err}}</div>
       <div v-if="w.loading" class="loading">选股中…(问财查询,约 5-15s)</div>
       <div v-else-if="w.rows" class="card">
         <h3>{{w.msg}} · {{w.rows.length}} 只</h3>
-        <table v-if="w.rows.length"><thead><tr><th v-for="c in wcols" :key="c" @click="sortWc(c)" style="cursor:pointer;user-select:none">{{zh(c)}}{{arrowWc(c)}}</th></tr></thead>
-          <tbody><tr v-for="(r,i) in sortedWc" :key="i"><td v-for="c in wcols">{{disp(r[c])}}</td></tr></tbody></table>
+        <div v-if="w.rows.length" class="table-wrap" tabindex="0" aria-label="问财选股"><table><thead><tr><component :is="sortHeaderWc" v-for="c in wcols" :key="c" :column="c" :label="zh(c)"/></tr></thead>
+          <tbody><tr v-for="(r,i) in sortedWc" :key="i"><td v-for="c in wcols">{{disp(r[c])}}</td></tr></tbody></table></div>
         <div v-else class="loading">无结果。</div>
       </div>
     </div>
@@ -252,8 +252,8 @@ export default {
     const mcols = computed(()=>s.res?.factors_used||[])
     const w = reactive({ strat:'', rows:null, msg:'', err:'', loading:false })
     const wcols = computed(()=> (w.rows && w.rows.length) ? Object.keys(w.rows[0]).slice(0,9) : [])
-    const { sortBy:sortMf, arrow:arrowMf, sorted:sortedTop } = useSort(()=> s.res ? s.res.top : [], 'rank', 1)
-    const { sortBy:sortWc, arrow:arrowWc, sorted:sortedWc } = useSort(()=> w.rows, '', 1)
+    const { sortHeader:sortHeaderMf, sorted:sortedTop } = useSort(()=> s.res ? s.res.top : [], 'rank', 1)
+    const { sortHeader:sortHeaderWc, sorted:sortedWc } = useSort(()=> w.rows, '', 1)
     const disp = v => v==null?'—':(typeof v==='object'?JSON.stringify(v).slice(0,40):''+v)
     const readFactors = latestRead(s, {res:null}, res=>({res}))
     function runMf(refresh){
@@ -294,7 +294,7 @@ export default {
     return { tab, review, loadReview, points, latest, policy, latestFinal, latestRows, laneCounts, localStrategies, genomeRows,
              genomeStatus, externalReferences, loadLatest, statusCn, debateClass,
              strategyStatusText, strategyStatusClass, signed, laneText, openStock, symbolHref,
-             s, mcols, w, wcols, sortedTop, sortMf, arrowMf, sortedWc, sortWc, arrowWc,
+             s, mcols, w, wcols, sortedTop, sortHeaderMf, sortedWc, sortHeaderWc,
              idx:INDEXES, styles:STYLES, strats:STRATS, runMf, setStyle, runWc,
              rp, recipes:RECIPES, rpCount, runRecipe, rpHoldings, rpHs300,
              fmt, zh, cls, disp }

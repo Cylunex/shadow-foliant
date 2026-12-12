@@ -1,5 +1,5 @@
-import { reactive, computed, onMounted } from 'vue'
-import { api, cell, cls, useSort } from '../lib.js'
+import { reactive, computed, onMounted, watch } from 'vue'
+import { latestRead, cell, cls, useSort } from '../lib.js'
 
 // 列定义(中文表头 + 取值键)
 const COLS = [
@@ -37,17 +37,17 @@ export default {
       <div><div class="sub">中位溢价率</div><div style="font-size:20px;font-weight:600">{{m.summary.median_premium_pct}}%</div></div>
     </div>
 
-    <div v-if="m.err" class="err">{{m.err}}</div>
+    <div v-if="m.err" class="err" role="alert">{{m.err}} <button class="ghost" @click="load(true)">重试</button></div>
     <div class="card">
       <div v-if="m.loading" class="loading">加载中…</div>
-      <table v-else-if="rows.length"><thead><tr>
-        <th v-for="c in cols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th>
+      <div v-else-if="rows.length" class="table-wrap" tabindex="0" aria-label="可转债排行"><table><thead><tr>
+        <component :is="sortHeader" v-for="c in cols" :key="c.k" :column="c.k" :label="c.t"/>
       </tr></thead><tbody>
         <tr v-for="(r,i) in sorted" :key="i">
           <td v-for="c in cols" :key="c.k" :class="c.color?cls(r[c.k]):''">{{cell(r[c.k])}}</td>
         </tr>
-      </tbody></table>
-      <div v-else class="loading">暂无数据(本机东财 push2 受限时仅集思录约30只;生产为全市场)。</div>
+      </tbody></table></div>
+      <div v-else-if="!m.err" class="loading">{{m.picks?'当前条件没有匹配的可转债。':'筛选条件已改变，请点击刷新。'}}</div>
     </div>
   </div>`,
   setup(){
@@ -55,16 +55,14 @@ export default {
     const f = reactive({ top_n:30, max_price:135, max_premium:40, min_rating:'A+' })
     const rows = computed(()=> Array.isArray(m.picks)?m.picks:[])
     const cols = COLS
-    const { sortBy, arrow, sorted } = useSort(()=> rows.value, 'double_low', 1)
-    async function load(refresh){
-      m.loading=true; m.err=''
-      try{
-        const q = `?top_n=${f.top_n}&max_price=${f.max_price}&max_premium=${f.max_premium}&min_rating=${encodeURIComponent(f.min_rating)}${refresh?'&refresh=1':''}`
-        const r = await api('/api/convertible/screen'+q)
-        m.picks = r.picks || []; m.summary = r.summary || null
-      }catch(e){ m.err=''+e }finally{ m.loading=false }
+    const { sortHeader, sorted } = useSort(()=> rows.value, 'double_low', 1)
+    const read=latestRead(m,{picks:null,summary:null},r=>({picks:r.picks||[],summary:r.summary||null}))
+    watch(f,()=>read(),{flush:'sync'})
+    function load(refresh){
+      const q = `?top_n=${f.top_n}&max_price=${f.max_price}&max_premium=${f.max_premium}&min_rating=${encodeURIComponent(f.min_rating)}${refresh?'&refresh=1':''}`
+      return read('/api/convertible/screen'+q)
     }
     onMounted(()=> load(false))
-    return { m, f, rows, cols, sorted, sortBy, arrow, load, cell, cls }
+    return { m, f, rows, cols, sorted, sortHeader, load, cell, cls }
   }
 }

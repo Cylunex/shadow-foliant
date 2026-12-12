@@ -18,11 +18,11 @@ export default {
     <div class="h1">🏦 基金定投</div>
     <p class="sub">我的持有 / 单只查询评分 / 定投回测 / 定投计划。场外开放式基金为主。</p>
     <div class="tabs">
-      <div class="tab" :class="{active:tab==='mine'}" @click="tab='mine'">总览</div>
-      <div class="tab" :class="{active:tab==='query'}" @click="tab='query'">定投实验</div>
-      <div class="tab" :class="{active:['screen','val','cmp'].includes(tab)}" @click="tab='screen'">选基研究</div>
-      <div class="tab" :class="{active:tab==='plans'}" @click="tab='plans'">流水与计划</div>
-      <div class="tab" :class="{active:tab==='diag'}" @click="tab='diag'; loadDiag()">组合</div>
+      <button type="button" class="tab" :aria-pressed="tab==='mine'" :class="{active:tab==='mine'}" @click="tab='mine'">总览</button>
+      <button type="button" class="tab" :aria-pressed="tab==='query'" :class="{active:tab==='query'}" @click="tab='query'">定投实验</button>
+      <button type="button" class="tab" :aria-pressed="['screen','val','cmp'].includes(tab)" :class="{active:['screen','val','cmp'].includes(tab)}" @click="tab='screen'">选基研究</button>
+      <button type="button" class="tab" :aria-pressed="tab==='plans'" :class="{active:tab==='plans'}" @click="tab='plans'">流水与计划</button>
+      <button type="button" class="tab" :aria-pressed="tab==='diag'" :class="{active:tab==='diag'}" @click="tab='diag'; loadDiag()">组合</button>
     </div>
 
     <FundWorkspace v-show="workspaceMode" ref="fundWorkspace" :mode="workspaceMode" :trade-prefill="tradePrefill" @overview="acceptOverview" @refresh="loadTransactions"/>
@@ -49,7 +49,7 @@ export default {
           <button class="ghost" style="float:right;margin-left:8px" :disabled="fundWorkspace?.busy||m.navBusy" @click="loadMine">↻ 刷新</button>
           <button class="ghost" style="float:right" :disabled="fundWorkspace?.busy||m.navBusy" @click="navRefresh" title="抓最新净值入库(每日收盘后跑一次即可)">{{m.navBusy?'更新净值中…':'⟳ 更新净值'}}</button></h3>
         <div v-if="m.holdings&&m.holdings.length" class="table-wrap" tabindex="0" aria-label="基金持有明细"><table>
-          <thead><tr><th v-for="c in hcols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th><th></th></tr></thead>
+          <thead><tr><component :is="sortHeader" v-for="c in hcols" :key="c.k" :column="c.k" :label="c.t"/><th></th></tr></thead>
           <tbody><tr v-for="h in sortedHoldings" :key="h.code">
             <td><a class="link" :href="symbolHref('fund',h.code)">{{h.code}}</a></td><td>{{h.name||'—'}}</td><td>{{fmt(h.shares)}}</td>
             <td>{{fmt4(h.cost_nav)}}</td><td>{{fmt4(h.est_nav)}}<span v-if="h.nav_date" style="color:var(--muted);font-size:11px"> {{h.nav_date.slice(5)}}</span></td>
@@ -66,13 +66,13 @@ export default {
 
     <!-- ============ 查询 · 回测 ============ -->
     <div v-if="tab==='query'">
-      <div class="card"><div class="row">
-        <div><label>基金代码</label><input v-model="f.code" @keyup.enter="load" placeholder="如 110011"/></div>
-        <button :disabled="f.loading" @click="load">{{f.loading?'加载中…':'查询'}}</button>
-      </div></div>
+      <form class="card row" @submit.prevent="search">
+        <div><label for="fund-code">基金代码</label><input id="fund-code" v-model.trim="f.code" inputmode="numeric" enterkeyhint="search" placeholder="如 110011"/></div>
+        <button type="submit" :disabled="f.loading&&f.code===f.loadedCode">{{f.loading&&f.code===f.loadedCode?'加载中…':'查询'}}</button>
+      </form>
       <div v-if="f.err" class="err">{{f.err}}</div>
       <div v-if="f.info" class="card">
-        <h3>{{f.info.name}} <span class="pill">{{f.info.type}}</span>
+        <h3>{{f.info.name}} ({{f.loadedCode}}) <span class="pill">{{f.info.type}}</span>
           <button class="ghost" style="float:right" @click="useForTxn">用此基金记一笔</button></h3>
         <div class="metrics">
           <div class="metric"><div class="k">最新净值</div><div class="v">{{f.info.latest?fmt4(f.info.latest.unit_nav):'—'}}</div></div>
@@ -171,8 +171,8 @@ export default {
       <div v-if="sc.err" class="err">{{sc.err}}</div>
       <div v-if="sc.rows" class="card">
         <h3>{{sc.rows.length}} 只</h3>
-        <table v-if="sc.rows.length"><thead><tr><th v-for="c in scCols" :key="c" @click="sortSc(c)" style="cursor:pointer;user-select:none">{{scZh(c)}}{{arrowSc(c)}}</th></tr></thead>
-          <tbody><tr v-for="(r,i) in sortedSc" :key="i"><td v-for="c in scCols">{{scCell(r,c)}}</td></tr></tbody></table>
+        <div v-if="sc.rows.length" class="table-wrap" tabindex="0" aria-label="基金筛选结果"><table><thead><tr><component :is="sortHeaderSc" v-for="c in scCols" :key="c" :column="c" :label="scZh(c)"/></tr></thead>
+          <tbody><tr v-for="(r,i) in sortedSc" :key="i"><td v-for="c in scCols">{{scCell(r,c)}}</td></tr></tbody></table></div>
         <div v-else class="loading">无结果。</div>
       </div>
     </div>
@@ -366,7 +366,7 @@ export default {
     const workspaceMode = computed(()=>({mine:'overview',plans:'plans',screen:'research',query:'experiments',diag:'portfolio'})[tab.value]||'')
     // —— 我的基金 ——
     const m = reactive({ holdings:null, txns:null, txnError:'', err:'', overview:null, navBusy:false, removing:false })
-    const { sortBy, arrow, sorted: sortedHoldings } = useSort(()=>m.holdings, 'mv', -1)
+    const { sortHeader, sorted: sortedHoldings } = useSort(()=>m.holdings, 'mv', -1)
     const hasForeign = computed(()=>m.holdings?.some(h=>h.currency && h.currency!=='CNY'))
     const totalMv = computed(()=>m.overview?.total_mv)
     const totalCost = computed(()=> !m.holdings || hasForeign.value ? null : (m.holdings||[]).reduce((s,h)=>s+(h.cost||0),0))
@@ -430,6 +430,15 @@ export default {
         if(revision === queryRevision) ex.data = data
       }catch(e){}
       finally{ if(revision === queryRevision) ex.loading=false }
+    }
+    function search(){
+      const value=f.code.trim()
+      const code=/^\d{1,6}$/.test(value)?value.padStart(6,'0'):''
+      const target=symbolHref('fund',code)
+      if(!target){ f.err='请填写六位基金代码'; return }
+      f.code=props.initialCode||code
+      if(code===props.initialCode)return load()
+      location.hash=target
     }
     async function load(){
       if(f.loading) return
@@ -533,12 +542,12 @@ export default {
     const mineCodes = computed(()=> (m.holdings||[]).map(h=>h.code))
     const pctv = pct
     function addCmp(c){ const set=cp.codes.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean); if(!set.includes(c)) set.push(c); cp.codes=set.join(',') }
-    async function runCompare(){
+    const readCompare=latestRead(cp,{data:null},data=>data?.error?{err:data.error}:{data})
+    watch(()=>[cp.codes,cp.lookback],()=>readCompare(),{flush:'sync'})
+    function runCompare(){
       const cs=cp.codes.split(/[,，\s]+/).map(x=>x.trim()).filter(Boolean)
       if(cs.length<2){ cp.err='请至少填 2 只基金代码'; return }
-      cp.loading=true; cp.err=''; cp.data=null
-      try{ cp.data = await api('/api/fund/compare?codes='+encodeURIComponent(cs.join(','))+'&lookback_days='+cp.lookback) }
-      catch(e){ cp.err=''+e }finally{ cp.loading=false }
+      return readCompare('/api/fund/compare?codes='+encodeURIComponent(cs.join(','))+'&lookback_days='+cp.lookback)
     }
     const cmpChart = computed(()=>{
       const fs = cp.data&&cp.data.funds; if(!fs||!fs.length) return {lines:null}
@@ -570,26 +579,22 @@ export default {
     const SC_COLS = ['code','name','r_1m','r_3m','r_6m','r_1y','r_3y','fee']
     const SC_ZH = {code:'代码',name:'名称',r_1m:'近1月',r_3m:'近3月',r_6m:'近6月',r_1y:'近1年',r_3y:'近3年',fee:'费率'}
     const sc = reactive({ type:'股票型', sort:'r_1y', n:20, min1y:null, maxFee:null, rows:null, err:'', loading:false })
-    const { sortBy:sortSc, arrow:arrowSc, sorted:sortedSc } = useSort(()=> sc.rows, '', 1)
-    async function runScreen(){
-      sc.loading=true; sc.err=''; sc.rows=null
-      try{
-        let u = '/api/fund/screen?type='+encodeURIComponent(sc.type)+'&sort_by='+sc.sort+'&top_n='+sc.n
-        if(sc.min1y!=null && sc.min1y!=='') u += '&min_1y='+sc.min1y
-        if(sc.maxFee!=null && sc.maxFee!=='') u += '&max_fee='+sc.maxFee
-        sc.rows = await api(u)
-      }catch(e){ sc.err=''+e }finally{ sc.loading=false }
+    const { sortHeader:sortHeaderSc, sorted:sortedSc } = useSort(()=> sc.rows, '', 1)
+    const readScreen=latestRead(sc,{rows:null},rows=>({rows}))
+    watch(()=>[sc.type,sc.sort,sc.n,sc.min1y,sc.maxFee],()=>readScreen(),{flush:'sync'})
+    function runScreen(){
+      let u = '/api/fund/screen?type='+encodeURIComponent(sc.type)+'&sort_by='+sc.sort+'&top_n='+sc.n
+      if(sc.min1y!=null && sc.min1y!=='') u += '&min_1y='+sc.min1y
+      if(sc.maxFee!=null && sc.maxFee!=='') u += '&max_fee='+sc.maxFee
+      return readScreen(u)
     }
     const scZh = c => SC_ZH[c]||c
     const scCell = (r,c) => { const v=r[c]; if(v==null) return '—'; if(c.startsWith('r_')||c==='fee') return (+v).toFixed(2)+'%'; return v }
     // —— 指数估值 ——
     const VAL_INDEXES = ['上证50','沪深300','中证500','中证1000','创业板50']
     const vl = reactive({ index:'沪深300', data:null, err:'', loading:false })
-    async function runVal(){
-      vl.loading=true; vl.err=''
-      try{ vl.data = await api('/api/fund/valuation?index='+encodeURIComponent(vl.index)) }
-      catch(e){ vl.err=''+e }finally{ vl.loading=false }
-    }
+    const readVal=latestRead(vl,{data:null},data=>data?.error?{err:data.error}:{data})
+    const runVal=()=>readVal('/api/fund/valuation?index='+encodeURIComponent(vl.index))
     const valCls = lv => /低估/.test(lv||'')?'red':(/高估/.test(lv||'')?'green':'')
 
     watch(tab,mode=>{
@@ -599,14 +604,14 @@ export default {
       }
     })
     onMounted(()=>{ if(props.initialCode)void load() })
-    return { tab, symbolHref, m, fundWorkspace, hcols:HCOLS, sortedHoldings, sortBy, arrow, totalMv, totalCost, totalPnl, totalPnlPct, todayPnl,
+    return { tab, symbolHref, m, fundWorkspace, hcols:HCOLS, sortedHoldings, sortHeader, totalMv, totalCost, totalPnl, totalPnlPct, todayPnl,
              loadMine, acceptOverview, loadTransactions, navRefresh, tradePrefill, workspaceMode, del, useForTxn,
-             f, d, navc, dcac, load, runDca, runDcaCompare, pl, np, periodCn, stratCn, loadPlans, addPlan, setAnchor, togglePlan, delPlan,
+             f, d, navc, dcac, load, search, runDca, runDcaCompare, pl, np, periodCn, stratCn, loadPlans, addPlan, setAnchor, togglePlan, delPlan,
              ap, loadPanel,
              ex, thList, basicOf, stars, feeFmt,
              dg, cv, loadDiag, loadOverlap, loadCombined, barColor,
              cp, runCompare, cmpColor, cmpChart, pctv, mineCodes, addCmp,
-             sc, fundTypes:FUND_TYPES, sortOpts:SORT_OPTS, scCols:SC_COLS, scZh, scCell, sortSc, arrowSc, sortedSc, runScreen,
+             sc, fundTypes:FUND_TYPES, sortOpts:SORT_OPTS, scCols:SC_COLS, scZh, scCell, sortHeaderSc, sortedSc, runScreen,
              vl, valIndexes:VAL_INDEXES, runVal, valCls,
              fmt, fmt4, pct, money, cls }
   }

@@ -1,5 +1,5 @@
 import { reactive, ref, onMounted, computed, watch, toRefs } from 'vue'
-import { api, fmt, fmt4, money, cls, useSort, symbolHref, latestRead } from '../lib.js'
+import { api, fmt, fmt4, money, cls, useSort, symbolHref, latestRead, tradesChanged, onTradesChanged } from '../lib.js'
 
 const COLS = [
   { k: 'trade_time', t: '时间' }, { k: 'trade_type', t: '方向' },
@@ -18,28 +18,31 @@ export default {
     <div class="card" style="margin-bottom:14px">
       <h3>录入成交</h3>
       <fieldset :disabled="entry.busy" style="border:0;padding:0;margin:0;min-width:0">
-      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end">
-        <div><label>代码</label><input v-model.trim="entry.code" maxlength="6" placeholder="600519" style="width:105px"/></div>
-        <div><label>名称</label><input v-model.trim="entry.name" placeholder="可选" style="width:120px"/></div>
-        <div><label>方向</label><select v-model="entry.trade_type" style="width:86px"><option>买入</option><option>卖出</option></select></div>
-        <div><label>成交价</label><input type="number" min="0" step="0.0001" v-model.number="entry.price" style="width:110px"/></div>
-        <div><label>数量</label><input type="number" min="1" step="1" v-model.number="entry.quantity" style="width:100px"/></div>
-        <div><label>成交时间</label><input type="datetime-local" v-model="entry.trade_time" style="width:190px"/></div>
-        <div><label>佣金</label><input type="number" min="0" step="0.01" v-model.number="entry.commission" style="width:90px"/></div>
-        <div><label>印花税</label><input type="number" min="0" step="0.01" v-model.number="entry.tax" style="width:90px"/></div>
-        <div><label>备注</label><input v-model.trim="entry.note" maxlength="200" style="width:150px"/></div>
+      <div class="tabs" role="group" aria-label="成交录入方式">
+        <button type="button" class="tab" :class="{active:!entry.batch}" :aria-pressed="!entry.batch" @click="entry.batch=false">单笔录入</button>
+        <button type="button" class="tab" :class="{active:entry.batch}" :aria-pressed="entry.batch" @click="entry.batch=true">批量粘贴</button>
+      </div>
+      <label v-if="entry.batch">Markdown 成交表
+        <textarea v-model="entry.table" rows="5" style="width:100%;margin-top:8px" placeholder="| 成交时间 | 股票代码 | 股票名称 | 成交价 | 成交量 | 交易类型 |"></textarea>
+      </label>
+      <div v-else class="row" style="gap:8px;flex-wrap:wrap;align-items:end">
+        <div><label for="trade-code">代码</label><input v-model.trim="entry.code" id="trade-code" maxlength="6" placeholder="600519" style="width:105px"/></div>
+        <div><label for="trade-name">名称</label><input v-model.trim="entry.name" id="trade-name" placeholder="可选" style="width:120px"/></div>
+        <div><label for="trade-trade_type">方向</label><select v-model="entry.trade_type" id="trade-trade_type" style="width:86px"><option>买入</option><option>卖出</option></select></div>
+        <div><label for="trade-price">成交价</label><input type="number" min="0" step="0.0001" v-model.number="entry.price" id="trade-price" style="width:110px"/></div>
+        <div><label for="trade-quantity">数量</label><input type="number" min="1" step="1" v-model.number="entry.quantity" id="trade-quantity" style="width:100px"/></div>
+        <div><label for="trade-trade_time">成交时间</label><input type="datetime-local" v-model="entry.trade_time" id="trade-trade_time" style="width:190px"/></div>
+        <div><label for="trade-commission">佣金</label><input type="number" min="0" step="0.01" v-model.number="entry.commission" id="trade-commission" style="width:90px"/></div>
+        <div><label for="trade-tax">印花税</label><input type="number" min="0" step="0.01" v-model.number="entry.tax" id="trade-tax" style="width:90px"/></div>
+        <div><label for="trade-note">备注</label><input v-model.trim="entry.note" id="trade-note" maxlength="200" style="width:150px"/></div>
       </div>
       <label style="display:flex;gap:6px;align-items:center;margin:10px 0">
-        <input type="checkbox" v-model="entry.update_position" style="width:auto"/> 同步更新股票持仓
+        <input type="checkbox" v-model="syncPosition" style="width:auto"/> 同步更新股票持仓
       </label>
-      <details style="margin:8px 0">
-        <summary class="sub" style="cursor:pointer">批量粘贴 Markdown 成交表（填写后优先使用表格）</summary>
-        <textarea v-model="entry.table" rows="5" style="width:100%;margin-top:8px" placeholder="| 成交时间 | 股票代码 | 股票名称 | 成交价 | 成交量 | 交易类型 |"></textarea>
-      </details>
       </fieldset>
       <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
-        <button :disabled="entry.busy" @click="previewEntry">{{entry.busy?'校验中…':'预览成交'}}</button>
-        <span v-if="entry.message" :class="entry.ok?'pill':'err'">{{entry.message}}</span>
+        <button :disabled="entry.busy" @click="previewEntry">{{entry.busy&&!entry.preview?'校验中…':'预览成交'}}</button>
+        <span v-if="entry.message" :role="entry.ok?'status':'alert'" :class="entry.ok?'pill':'err'" style="white-space:normal">{{entry.message}}</span>
       </div>
       <div v-if="entry.preview" style="margin-top:12px">
         <div class="sub" style="margin-bottom:6px">批次 {{entry.preview.batch_id}} · 将录入 {{entry.preview.prepared}} 笔<span v-if="entry.preview.skipped_existing">，跳过重复 {{entry.preview.skipped_existing}} 笔</span>。请核对成交与持仓变动。</div>
@@ -60,29 +63,30 @@ export default {
           </tr></tbody>
         </table></div>
         <div v-if="entry.preview.warnings&&entry.preview.warnings.length" class="sub" style="color:var(--amber);margin-top:6px">{{entry.preview.warnings.join('；')}}</div>
-        <button style="margin-top:10px" :disabled="entry.busy" @click="confirmEntry">确认录入并{{entry.update_position?'更新持仓':'仅记流水'}}</button>
+        <button style="margin-top:10px" :disabled="entry.busy" @click="confirmEntry">{{entry.busy?'正在录入…':syncPosition?'确认录入并更新持仓':'确认仅记流水'}}</button>
       </div>
     </div>
-    <div class="row" style="gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center">
-      <input v-model="f.code" placeholder="代码/逗号分隔" style="width:140px"/>
-      <select v-model="f.ttype" style="width:90px">
+    <form class="row" aria-label="筛选成交记录" @submit.prevent="load" style="gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center">
+      <input v-model.trim="f.code" type="search" aria-label="筛选股票代码" placeholder="代码，逗号分隔" style="width:165px"/>
+      <select v-model="f.ttype" aria-label="筛选成交方向" @change="load">
         <option value="">全部方向</option>
         <option value="买入">买入</option>
         <option value="卖出">卖出</option>
       </select>
-      <select v-model.number="f.days" style="width:90px">
+      <select v-model.number="f.days" aria-label="筛选日期范围" @change="load">
         <option :value="7">7天</option>
         <option :value="30">30天</option>
         <option :value="90">90天</option>
         <option :value="365">1年</option>
         <option :value="0">全部</option>
       </select>
-      <button class="ghost" @click="load" :disabled="busy">🔍 查询</button>
+      <button class="ghost" type="submit" :disabled="busy">{{busy?'查询中…':'查询'}}</button>
+      <button v-if="f.code||f.ttype||f.days!==30" class="ghost" type="button" @click="resetFilters">重置筛选</button>
       <span v-if="rows" class="pill">显示 {{rows.length}} 条{{rows.length===200?"（最多 200 条）":""}}</span>
       <span v-if="totalPnl" class="pill">当前列表盈亏 {{totalPnl}}</span>
-    </div>
+    </form>
     <div v-if="realized" class="card" style="margin-bottom:12px;padding:10px 14px">
-      <b>💰 已实现盈亏(累计)</b>
+      <b>💰 全部成交累计已实现盈亏</b>
       <span :class="cls(realized.total)" style="margin-left:8px;font-weight:600">
         {{realized.total>0?'+':''}}{{money(realized.total)}}</span>
       <span class="sub" style="margin-left:12px">
@@ -106,10 +110,10 @@ export default {
         </tr>
       </tbody></table>
     </div>
-    <div v-if="err" class="err">{{err}}</div>
+    <div v-if="err" class="err" role="alert">{{err}} <button type="button" class="ghost" @click="load">重试查询</button></div>
     <div v-if="rows?.length" class="table-wrap" tabindex="0" aria-label="成交记录"><table>
       <thead><tr>
-        <th v-for="c in cols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th>
+        <component :is="sortHeader" v-for="c in cols" :key="c.k" :column="c.k" :label="c.t"/>
       </tr></thead>
       <tbody><tr v-for="x in sorted" :key="x.id">
         <td>{{(x.trade_time||'').slice(0,16)}}</td>
@@ -121,14 +125,14 @@ export default {
         <td>{{x.source||''}}</td>
       </tr></tbody>
     </table></div>
-    <div v-else-if="!err" class="loading">{{busy?'正在读取成交记录…':'暂无成交记录'}}</div>
+    <div v-else-if="!err" class="loading" role="status">{{busy?'正在读取成交记录…':rows?'没有符合条件的成交记录':'筛选条件已改变，请按回车或点击查询'}}</div>
   </div>`,
   setup(props){
-    const f = reactive({ code:'', ttype:'', days:30 })
+    const f = reactive({ code:props.initialCode||'', ttype:'', days:30 })
     const list = reactive({ rows:null, loading:false, err:'' })
     const { rows, loading:busy, err } = toRefs(list)
     const readRows = latestRead(list, {rows:null}, data=>({rows:data||[]}))
-    const { sortBy, arrow, sorted } = useSort(()=> rows.value, 'trade_time', -1)
+    const { sortHeader, sorted } = useSort(()=> rows.value, 'trade_time', -1)
     const totalPnl = computed(()=>{
       const sales = (rows.value||[]).filter(x=>x.profit_loss!=null)
       if(!sales.length)return ''
@@ -139,12 +143,16 @@ export default {
     const behavior = ref(null)
     const entry = reactive({
       code:props.initialCode||'', name:'', trade_type:'买入', price:null, quantity:null, trade_time:'',
-      commission:0, tax:0, note:'', update_position:true, table:'', busy:false,
+      commission:0, tax:0, note:'', update_position:true, batch:false, batchUpdate:true, table:'', busy:false,
       preview:null, idempotency_key:'', message:'', ok:false,
     })
 
+    const syncPosition=computed({
+      get:()=>entry.batch?entry.batchUpdate:entry.update_position,
+      set:value=>{ if(entry.batch)entry.batchUpdate=value; else entry.update_position=value },
+    })
     function requestBody(){
-      if(entry.table.trim()) return { table:entry.table, rows:null, update_position:entry.update_position }
+      if(entry.batch) return { table:entry.table, rows:null, update_position:entry.batchUpdate }
       return { rows:[{
         code:entry.code, name:entry.name, trade_type:entry.trade_type,
         price:entry.price, quantity:entry.quantity, trade_time:entry.trade_time||null,
@@ -155,12 +163,11 @@ export default {
     const includedRows = computed(()=>new Set((entry.preview?.effects||[]).map(x=>x.row)))
     const bodyText = ()=>JSON.stringify(requestBody())
     watch(bodyText, ()=>{
-      if(entry.preview){
-        entry.preview=null
-        entry.idempotency_key=''
-        entry.message='成交内容已修改，请重新预览'
-        entry.ok=false
-      }
+      if(entry.busy&&!entry.preview)return
+      entry.message=entry.preview?'成交内容已修改，请重新预览':''
+      entry.preview=null
+      entry.idempotency_key=''
+      entry.ok=false
     }, {flush:'sync'})
 
     async function previewEntry(){
@@ -168,6 +175,7 @@ export default {
       entry.busy=true; entry.preview=null; entry.message=''; entry.ok=false
       const body=bodyText()
       try{
+        if(entry.batch&&!entry.table.trim())throw new Error('请先粘贴成交表')
         const result = await api('/api/portfolio/trade-records/preview',{
           method:'POST',headers:{'Content-Type':'application/json'},body
         })
@@ -200,19 +208,24 @@ export default {
         }
         entry.ok=true
         entry.message=`已录入 ${result.imported||0} 笔，更新持仓 ${result.positions_updated||0} 笔，跳过重复 ${result.skipped_existing||0} 笔`
-        entry.preview=null; entry.table=''; entry.price=null; entry.quantity=null; entry.note=''; entry.commission=0; entry.tax=0
-        readRows()
-        load()
-        loadStats()
+        entry.preview=null; entry.idempotency_key=''
+        if(entry.batch)entry.table=''
+        else Object.assign(entry,{price:null,quantity:null,note:'',commission:0,tax:0})
+        tradesChanged()
       }catch(e){ entry.message=''+e }
       finally{ entry.busy=false }
     }
 
     function load(){
       const params = ['days='+f.days]
-      if(f.code) params.push('code='+encodeURIComponent(f.code))
+      const codes=f.code.split(/[,，\s]+/).filter(Boolean)
+      if(codes.length) params.push('code='+encodeURIComponent(codes.join(',')))
       if(f.ttype) params.push('ttype='+encodeURIComponent(f.ttype))
       return readRows('/api/portfolio/trade-records?'+params.join('&'))
+    }
+    function resetFilters(){
+      Object.assign(f,{code:'',ttype:'',days:30})
+      return load()
     }
     watch(()=>[f.code,f.ttype,f.days],()=>readRows(),{flush:'sync'})
     let revision=0
@@ -228,8 +241,19 @@ export default {
       if(b&&!b.error)behavior.value=b
     }
 
+    onTradesChanged(()=>{
+      if(entry.preview&&!entry.busy){
+        entry.preview=null
+        entry.idempotency_key=''
+        entry.message='成交记录有更新，请重新预览'
+        entry.ok=false
+      }
+      readRows()
+      load()
+      loadStats()
+    })
     onMounted(()=>{load();loadStats()})
-    return { symbolHref, f, rows, busy, err, cols:COLS, sorted, sortBy, arrow, totalPnl, realized, behavior,
-      entry, includedRows, previewEntry, confirmEntry, load, fmt, fmt4, money, cls }
+    return { symbolHref, f, rows, busy, err, cols:COLS, sorted, sortHeader, totalPnl, realized, behavior,
+      entry, syncPosition, includedRows, previewEntry, confirmEntry, load, resetFilters, fmt, fmt4, money, cls }
   }
 }

@@ -1,15 +1,23 @@
 // 共享工具:API 调用、格式化、图表助手(ECharts 走全局 window.echarts)
 
-import { reactive, computed } from 'vue'
+import { reactive, computed, h, ref, onActivated, onDeactivated, watch } from 'vue'
 
 // 通用列表排序:点表头切换排序列/方向。数字、数字型字符串、文本(中文)都支持。
-// 用法:const { sortBy, arrow, sorted } = useSort(()=>state.rows, 'mv', -1)
-//   模板表头:<th @click="sortBy(key)" style="cursor:pointer">{{title}}{{arrow(key)}}</th>
+// 用法:const { sortHeader, sorted } = useSort(()=>state.rows, 'mv', -1)
+//   模板表头:<component :is="sortHeader" :column="key" :label="title"/>
 //   表体遍历 sorted.value 而非原数组。
 export function useSort(getRows, defKey='', defDir=-1){
   const sort = reactive({ k:defKey, dir:defDir })
   function sortBy(k){ if(sort.k===k) sort.dir = -sort.dir; else { sort.k=k; sort.dir=-1 } }
-  function arrow(k){ return sort.k===k ? (sort.dir<0?' ↓':' ↑') : '' }
+  function sortHeader({column, label}){
+    const active = sort.k === column
+    const direction = sort.dir < 0 ? 'descending' : 'ascending'
+    return h('th', {class:'sortable', scope:'col', 'aria-sort':active ? direction : undefined}, [
+      h('button', {type:'button', onClick:()=>sortBy(column)}, [
+        label, h('span', {'aria-hidden':'true'}, active ? (sort.dir<0?' ↓':' ↑') : ' ↕'),
+      ]),
+    ])
+  }
   const sorted = computed(()=>{
     const arr = (getRows()||[]).slice()
     if(!sort.k) return arr
@@ -25,7 +33,22 @@ export function useSort(getRows, defKey='', defDir=-1){
     })
     return arr
   })
-  return { sort, sortBy, arrow, sorted }
+  return { sort, sortBy, sortHeader, sorted }
+}
+
+// KeepAlive 为每个代码保存独立页面。写入后仅刷新当前页，其他页等再次打开时合并刷新。
+const tradeRevision = ref(0)
+export function tradesChanged(){ tradeRevision.value++ }
+export function onTradesChanged(refresh){
+  let active = true, seen = tradeRevision.value
+  function sync(){
+    if(!active || seen === tradeRevision.value)return
+    seen = tradeRevision.value
+    refresh()
+  }
+  watch(tradeRevision, sync, {flush:'sync'})
+  onDeactivated(()=>{ active=false })
+  onActivated(()=>{ active=true; sync() })
 }
 
 // 轻量 markdown → HTML(先转义防XSS,再处理标题/粗体/列表/换行)。LLM输出多为markdown。

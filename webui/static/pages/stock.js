@@ -1,5 +1,5 @@
 import { reactive, ref, nextTick, onMounted, computed, watch } from 'vue'
-import { api, fmt, pct, cls, zh, cell, stockHistoryChart, symbolHref } from '../lib.js'
+import { api, fmt, pct, cls, zh, cell, stockHistoryChart, symbolHref, latestRead, onTradesChanged } from '../lib.js'
 
 const ITABS = [
   { k:'chan', t:'缠论' }, { k:'chip', t:'筹码分布' }, { k:'signals', t:'策略信号' },
@@ -19,11 +19,12 @@ export default {
   <div>
     <div class="h1">🏠 股票分析</div>
     <p class="sub">输入 A 股代码,看实时行情 + K线。</p>
-    <div class="card"><div class="row">
-      <div><label>股票代码</label><input v-model="s.code" @keyup.enter="load" placeholder="如 600519"/></div>
-      <button :disabled="s.loading" @click="load">{{s.loading?'加载中…':'查询'}}</button>
-    </div></div>
-    <div v-if="s.err" class="err">{{s.err}}</div>
+    <form class="card row" @submit.prevent="search">
+      <div><label for="stock-code">股票代码</label><input id="stock-code" v-model.trim="s.code" inputmode="numeric" enterkeyhint="search" placeholder="如 600519"/></div>
+      <button type="submit" :disabled="s.loading&&s.code===s.loadedCode">{{s.loading&&s.code===s.loadedCode?'加载中…':'查询'}}</button>
+      <span v-if="s.info&&s.code!==s.loadedCode" class="sub" role="status">当前结果仍为 {{s.loadedCode}}</span>
+    </form>
+    <div v-if="s.err" class="err" role="alert">{{s.err}}</div>
     <div v-if="s.info" class="card">
       <h3>{{s.info.name}} ({{s.loadedCode}})</h3>
       <div v-if="canUseHoldings" class="row">
@@ -71,7 +72,7 @@ export default {
         <button class="ghost" style="float:right" :disabled="ins.loading" @click="loadInsights">{{ins.loading?'分析中…':(ins.data?'↻ 刷新':'加载')}}</button></h3>
       <div v-if="ins.err" class="err">{{ins.err}}</div>
       <div v-if="ins.data">
-        <div class="tabs" style="flex-wrap:wrap"><div v-for="t in itabs" :key="t.k" class="tab" :class="{active:icur===t.k}" @click="icur=t.k">{{t.t}}</div></div>
+        <div class="tabs" style="flex-wrap:wrap"><button type="button" v-for="t in itabs" :key="t.k" class="tab" :aria-pressed="icur===t.k" :class="{active:icur===t.k}" @click="icur=t.k">{{t.t}}</button></div>
 
         <div v-if="icur==='chan'" style="margin-top:12px">
           <div v-if="ins.data.chan&&ins.data.chan.available" class="metrics">
@@ -180,19 +181,15 @@ export default {
     </div>
   </div>`,
   setup(props){
-    const s = reactive({ code:props.initialCode||'600519', loadedCode:'', info:null, err:'', loading:false })
+    const routeCode=props.initialCode||'600519'
+    const s = reactive({ code:routeCode, loadedCode:'', info:null, err:'', loading:false })
     let stockRevision=0
-    const heldCodes=ref(null)
-    watch(()=>props.canUseHoldings,async (enabled,_,onCleanup)=>{
-      heldCodes.value=null
-      if(!enabled)return
-      let active=true
-      onCleanup(()=>{active=false})
-      try{
-        const positions=await api('/api/portfolio/stocks')
-        if(active)heldCodes.value=new Set(positions.map(position=>position.code))
-      }catch{}
-    },{immediate:true})
+    const holdings=reactive({ data:null })
+    const heldCodes=computed(()=>holdings.data)
+    const readHoldings=latestRead(holdings, {data:null}, rows=>({data:new Set(rows.map(position=>position.code))}))
+    const loadHoldings=()=>readHoldings(props.canUseHoldings?'/api/portfolio/stocks':null)
+    watch(()=>props.canUseHoldings,loadHoldings,{immediate:true})
+    onTradesChanged(()=>{ readHoldings(); loadHoldings() })
     const ai = reactive({ res:null, err:'', loading:false })
     const chart = ref()
     const trend = reactive({ rows:null, err:'', loading:false })
@@ -236,20 +233,18 @@ export default {
     const flowCols = computed(()=> flowRows.value.length ? Object.keys(flowRows.value[0]).slice(0,8) : [])
     // 回测
     const bt = reactive({ strategy:'enter', hold:10, stop:8, target:15, res:null, period:'', err:'', loading:false })
+    const readBacktest=latestRead(bt,{res:null,period:''},r=>({res:r.summary,period:r.period}))
+    watch(()=>[bt.strategy,bt.hold,bt.stop,bt.target],()=>readBacktest(),{flush:'sync'})
     function runBacktest(){
-      return readForStock(bt,code=>{
-        bt.res=null
-        return api('/api/stock/'+code+'/backtest?strategy='+bt.strategy+'&hold_days='+bt.hold+'&stop_pct='+bt.stop+'&target_pct='+bt.target)
-      },result=>{bt.res=result.summary;bt.period=result.period})
+      if(s.info)return readBacktest('/api/stock/'+s.loadedCode+'/backtest?strategy='+bt.strategy+'&hold_days='+bt.hold+'&stop_pct='+bt.stop+'&target_pct='+bt.target)
     }
     // DCF 估值
     const dcf = reactive({ growth:10, years:5, terminal:3, discount:10, res:null, err:'', loading:false })
+    const readDcf=latestRead(dcf,{res:null},res=>({res}))
+    watch(()=>[dcf.growth,dcf.years,dcf.terminal,dcf.discount],()=>readDcf(),{flush:'sync'})
     const pr = v => v==null?'—':(v*100).toFixed(1)+'%'
     function runDcf(){
-      return readForStock(dcf,code=>{
-        dcf.res=null
-        return api('/api/stock/'+code+'/dcf?growth='+(dcf.growth/100)+'&years='+dcf.years+'&terminal='+(dcf.terminal/100)+'&discount='+(dcf.discount/100))
-      },result=>{dcf.res=result})
+      if(s.info)return readDcf('/api/stock/'+s.loadedCode+'/dcf?growth='+(dcf.growth/100)+'&years='+dcf.years+'&terminal='+(dcf.terminal/100)+'&discount='+(dcf.discount/100))
     }
     const summary = computed(()=>{
       if(!ai.res) return ''
@@ -257,20 +252,26 @@ export default {
       if(d && typeof d==='object') return (d.reason||d.summary||d.analysis||JSON.stringify(d,null,2))
       return ''+ (d||'')
     })
-    async function load(){
-      if(s.loading)return
+    function search(){
       const code=s.code.trim()
       if(!/^[0-9]{6}$/.test(code)){s.err='请填写六位股票代码';return}
+      // 每个代码有独立的 KeepAlive 实例，查询其他代码不能改写当前历史页。
+      s.code=routeCode
+      if(code===routeCode)return load()
+      location.hash=symbolHref('stock',code)
+    }
+    async function load(){
+      if(s.loading)return
       stockRevision++
-      s.loadedCode=code
+      s.loadedCode=routeCode
       s.loading=true;s.err='';s.info=null
       Object.assign(ai,{res:null,err:'',loading:false})
       Object.assign(ins,{data:null,err:'',loading:false})
-      Object.assign(bt,{res:null,period:'',err:'',loading:false})
-      Object.assign(dcf,{res:null,err:'',loading:false})
+      readBacktest()
+      readDcf()
       Object.assign(trend,{rows:null,err:'',loading:false})
       try{
-        s.info = await api('/api/stock/'+code)
+        s.info = await api('/api/stock/'+routeCode)
         void loadTrend()
       }catch(e){ s.err=''+e }finally{ s.loading=false }
     }
@@ -297,7 +298,7 @@ export default {
       a.download=(info.name||s.loadedCode)+'_'+s.loadedCode+'_研报_'+today+'.md'; a.click(); URL.revokeObjectURL(a.href)
     }
     onMounted(load)
-    return { s, heldCodes, symbolHref, ai, chart, trend, loadTrend, summary, load, deep, exportReport,
+    return { s, heldCodes, symbolHref, ai, chart, trend, loadTrend, summary, load, search, deep, exportReport,
              ins, icur, itabs:ITABS, loadInsights, chanText, regimeCn, sigList, flowRows, flowCols,
              bt, btStrats:BT_STRATS, runBacktest,
              dcf, runDcf, pr,

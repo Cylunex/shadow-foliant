@@ -1,5 +1,5 @@
 import { reactive, ref, computed, watch } from 'vue'
-import { api, fmt, pct, cls, lineChart, pieChart, useSort, symbolHref } from '../lib.js'
+import { api, fmt, pct, cls, lineChart, pieChart, useSort, symbolHref, onTradesChanged } from '../lib.js'
 
 const STOCK_COLS = [
   { k: 'code', t: '代码' }, { k: 'name', t: '名称' }, { k: 'qty', t: '数量' },
@@ -69,7 +69,7 @@ export default {
       <h3>股票持仓 <span style="color:var(--muted);font-weight:400;font-size:12px">(点表头排序)</span></h3>
       <div v-if="p.stocks?.length" class="table-wrap" tabindex="0" aria-label="股票持仓明细"><table>
         <thead><tr>
-          <th v-for="c in scols" :key="c.k" @click="sortBy(c.k)" style="cursor:pointer;user-select:none">{{c.t}}{{arrow(c.k)}}</th>
+          <component :is="sortHeader" v-for="c in scols" :key="c.k" :column="c.k" :label="c.t"/>
         </tr></thead>
         <tbody><tr v-for="x in sortedStocks" :key="x.code"><td><a class="link" :href="symbolHref('stock',x.code)">{{x.code}}</a></td><td>{{x.name}}</td><td>{{x.qty}}</td><td>{{fmt(x.cost)}}</td><td>{{fmt(x.price)}}</td><td>{{money(x.mv)}}</td><td :class="cls(x.pnl_pct)">{{pct(x.pnl_pct)}}</td><td :class="cls(x.today_change_pct)">{{pct(x.today_change_pct)}}</td><td :class="cls(x.today_change)">{{x.today_change!=null ? (x.today_change>0?'+':'')+fmt(x.today_change) : '—'}}</td></tr></tbody>
       </table></div>
@@ -119,6 +119,7 @@ export default {
     </div>
     </section>
     <section v-else>
+    <div v-if="p.optErr" class="err" role="alert">{{p.optErr}}</div>
     <div v-if="p.opt" class="card">
       <h3>⚖️ 建议配比 <span class="sub">{{p.opt.error ? p.opt.error : (p.opt.used.length+'只 · '+p.opt.cov_days+'日协方差')}}</span></h3>
       <table v-if="!p.opt.error && p.opt.weights" style="width:100%">
@@ -273,24 +274,28 @@ export default {
     const DUR_LABELS = { '<7d':'7天内', '7-30d':'1周-1月', '30-90d':'1-3月', '90-180d':'3-6月', '>180d':'半年以上', 'unknown':'未知' }
     const durLabel = k => DUR_LABELS[k] || k
     const durPct = n => { const b=(p.insights&&p.insights.duration&&p.insights.duration.buckets)||{}; const mx=Math.max(1,...Object.values(b)); return Math.round(n/mx*100) }
-    async function classify(){
-      p.clsBusy=true; p.clsErr=''
-      try{ p.cls = await api('/api/portfolio/classify') }
-      catch(e){ p.clsErr=''+e }finally{ p.clsBusy=false }
+    let revision=0
+    const panels={cls:'classify',sig:'signals',diag:'diagnose-ai',opt:'optimize'}
+    async function readPanel(key){
+      const current=revision, pending=key+'Busy', error=key+'Err'
+      if(p[pending])return
+      p[pending]=true; p[error]=''; p[key]=null
+      try{
+        const data=await api('/api/portfolio/'+panels[key])
+        if(current===revision)p[key]=data
+      }catch(e){
+        if(current===revision)p[error]=e.message
+      }finally{
+        if(current===revision)p[pending]=false
+      }
     }
+    const classify=()=>readPanel('cls')
+    const loadSignals=()=>readPanel('sig')
+    const aiDiag=()=>readPanel('diag')
+    const optimize=()=>readPanel('opt')
     const sigColor = sev => ({critical:'#e0533d', warning:'#e0a030', info:'#3da35d'}[sev] || 'var(--muted)')
-    async function loadSignals(){
-      p.sigBusy=true; p.sigErr=''
-      try{ p.sig = await api('/api/portfolio/signals') }
-      catch(e){ p.sigErr=''+e }finally{ p.sigBusy=false }
-    }
     const diagD = computed(()=> (p.diag&&p.diag.diagnosis)||null)
-    async function aiDiag(){
-      p.diagBusy=true; p.diagErr=''
-      try{ p.diag = await api('/api/portfolio/diagnose-ai') }
-      catch(e){ p.diagErr=''+e }finally{ p.diagBusy=false }
-    }
-    const { sortBy, arrow, sorted: sortedStocks } = useSort(()=> p.stocks, 'mv', -1)
+    const { sortHeader, sorted: sortedStocks } = useSort(()=> p.stocks, 'mv', -1)
     // 今日股票盈亏(盘中实时):Σ 持仓股 数量×(现价-昨收)
     const todayStock = computed(()=>{
       const quoted = (p.stocks||[]).filter(stock => stock.quotes_ok && stock.today_change != null)
@@ -332,13 +337,16 @@ export default {
 
     async function load(target){
       if(busy[target])return
+      const current=revision
       busy[target]=true
       errors[target]=[]
-      // A newly saved curve must never be compared with the preceding snapshot.
-      if(target==='performance')for(const [key] of sources[target])p[key]=null
+      // 刷新失败的分区不可保留上一次的读数与本轮数据混用。
+      for(const [key] of sources[target])p[key]=null
       const results=await Promise.allSettled(sources[target].map(async ([key,label,path])=>{
-        p[key]=await api(path)
+        const data=await api(path)
+        if(current===revision)p[key]=data
       }))
+      if(current!==revision)return
       errors[target]=results.flatMap((result,index)=>result.status==='rejected'?
         [sources[target][index][1]+'：'+result.reason.message]:[])
       loaded.add(target)
@@ -355,16 +363,19 @@ export default {
       }catch(e){p.snapMsg+= (p.snapMsg?' · ':'')+e.message}
       finally{snapshotBusy.value=false}
     }
-    async function optimize(){
-      p.optBusy=true; p.opt=null
-      try{ p.opt = await api('/api/portfolio/optimize') }
-      catch(e){ p.opt={error:''+e, used:[]} }
-      finally{ p.optBusy=false }
-    }
+    onTradesChanged(()=>{
+      revision++
+      loaded.clear()
+      for(const key of Object.keys(sources))busy[key]=false
+      for(const key of Object.keys(panels)){
+        p[key]=null; p[key+'Busy']=false; p[key+'Err']=''
+      }
+      void load(tab.value)
+    })
     watch(tab,target=>{
       if(!loaded.has(target))void load(target)
     },{immediate:true})
-    return { symbolHref, p,tab,tabs,busy,errors,snapshotBusy, closePnl, chinaTime, alloc, curve, pnlchart, todayStock, scols:STOCK_COLS, sortedStocks, sortBy, arrow,
+    return { symbolHref, p,tab,tabs,busy,errors,snapshotBusy, closePnl, chinaTime, alloc, curve, pnlchart, todayStock, scols:STOCK_COLS, sortedStocks, sortHeader,
              snapshot, optimize, load, fmt, pct, money, cls,
              insSince, durLabel, durPct, classify, sigColor, loadSignals,
              diagD, aiDiag }

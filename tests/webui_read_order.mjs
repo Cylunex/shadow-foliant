@@ -13,7 +13,7 @@ async function source(url) {
   }
   return modules.get(url.href)
 }
-async function page(name) {
+async function page(name, props = {}) {
   const mod = await source(new URL('pages/' + name + '.js', root))
   await mod.link((specifier, parent) => source(specifier === 'vue' ? vue : new URL(specifier, parent.identifier)))
   await mod.evaluate()
@@ -21,7 +21,7 @@ async function page(name) {
   const component = mod.namespace.default
   // No DOM is installed. Keep entities as text while compiling template expressions.
   compile(component.template, { decodeEntities: raw => raw, onError: error => { throw error } })
-  return component.setup({})
+  return component.setup(props)
 }
 
 globalThis.window = { addEventListener() {} }
@@ -139,7 +139,36 @@ assert.equal(market.m.err, '')
 assert.equal(market.m.loading, false)
 assert.equal(market.rows.value.length, 0)
 assert.equal(market.senti.index, null)
+market.m.code = '000001'
+const news = market.loadNews()
+const oldNews = take('market/news/000001')
+market.m.code = '000002'
+oldNews.send([{title:'obsolete'}])
+await news
+assert.equal(market.rows.value.length, 0)
+assert.equal(oldNews.signal.aborted, true)
 assert.equal(requests.length, 0)
+
+const sector = await page('sector')
+const oldSource = sector.go('sina')
+const sina = take('sector/board?source=sina')
+const currentSource = sector.go('ths')
+take('sector/board?source=ths').send([{name:'current'}])
+await currentSource
+sina.reject(Error('obsolete'))
+await oldSource
+assert.equal(sector.rows.value[0].name, 'current')
+assert.equal(sector.m.err, '')
+
+const bonds = await page('convertible')
+const bondQuery = bonds.load(false)
+const beforeEdit = take('convertible/screen?top_n=30&max_price=135&max_premium=40&min_rating=A%2B')
+bonds.f.max_price = 120
+beforeEdit.send({picks:[{code:'old'}],summary:{count:1}})
+await bondQuery
+assert.equal(bonds.m.summary, null)
+assert.equal(bonds.m.picks, null)
+assert.equal(bonds.m.loading, false)
 
 const fund = await page('fund')
 const initial = fund.loadDiag()
@@ -162,6 +191,81 @@ assert.equal(fund.cv.data.total, 75)
 assert.equal(fund.dg.data.stock_overlap[0].stock, '000001')
 assert.equal(fund.dg.err, '')
 assert.equal(requests.length, 0)
+
+globalThis.location = {hash:'#fund'}
+fund.f.code = '1'
+fund.search()
+assert.equal(location.hash, '#fund?code=000001')
+const oldIndex = fund.runVal()
+const firstIndex = take('fund/valuation?index='+encodeURIComponent('沪深300'))
+fund.vl.index = '中证500'
+const newIndex = fund.runVal()
+take('fund/valuation?index='+encodeURIComponent('中证500')).send({error:'指数暂不可用'})
+await newIndex
+firstIndex.send({pe:10})
+await oldIndex
+assert.equal(fund.vl.data, null)
+assert.equal(fund.vl.err, '指数暂不可用')
+fund.cp.codes = '000001，000002'
+const comparison = fund.runCompare()
+const oldPair = take('fund/compare?codes=000001%2C000002&lookback_days=0')
+fund.cp.codes = '000003'
+oldPair.send({funds:[{},{}]})
+await comparison
+assert.equal(fund.cp.data, null)
+const oldScreen = fund.runScreen()
+const previousFunds = take('fund/screen?type='+encodeURIComponent('股票型')+'&sort_by=r_1y&top_n=20')
+fund.sc.n = 10
+previousFunds.send([{code:'old'}])
+await oldScreen
+assert.equal(fund.sc.rows, null)
+
+const stock = await page('stock', {initialCode:'000001'})
+const stockRequest = stock.load()
+const firstQuote = take('stock/000001')
+stock.s.code = '000002'
+stock.search()
+assert.equal(location.hash, '#stock?code=000002')
+assert.equal(stock.s.code, '000001')
+firstQuote.send({name:'样例一'})
+await stockRequest
+take('stock/000001/kline').send([])
+assert.equal(stock.s.loadedCode, '000001')
+const backtest = stock.runBacktest()
+const initialPeriod = take('stock/000001/backtest?strategy=enter&hold_days=10&stop_pct=8&target_pct=15')
+stock.bt.hold = 20
+initialPeriod.send({summary:{count:1},period:'obsolete'})
+await backtest
+assert.equal(stock.bt.res, null)
+assert.equal(stock.bt.period, '')
+const valuation = stock.runDcf()
+const beforeDiscount = take('stock/000001/dcf?growth=0.1&years=5&terminal=0.03&discount=0.1')
+stock.dcf.discount = 9
+beforeDiscount.reject(Error('obsolete'))
+await valuation
+assert.equal(stock.dcf.err, '')
+assert.equal(stock.dcf.loading, false)
+assert.equal(requests.length, 0)
+
+const monitor = await page('monitor')
+const staleStocks = monitor.loadStocks()
+const staleRead = take('monitor/stocks')
+monitor.fill({symbol:'000001', entry_range:{min:5,max:8}})
+const saving = monitor.save()
+await monitor.save()
+const save = take('monitor/stocks','POST')
+assert.equal(requests.length, 0)
+save.send({ok:true})
+await saving
+take('monitor/stocks').send([{symbol:'000001'}])
+take('monitor/notifications').reject(Error('通知读取失败'))
+await tick()
+staleRead.send([])
+await staleStocks
+assert.equal(monitor.stocks.data[0].symbol, '000001')
+assert.equal(monitor.notifs.err, '通知读取失败')
+assert.match(monitor.m.msg, /已保存/)
+assert.equal(monitor.m.err, '')
 
 const trade = await page('trade')
 const trades = 'portfolio/trade-records'
@@ -252,3 +356,64 @@ assert.equal(trade.totalPnl.value, '0.00')
 assert.equal(trade.realized.value.total, 0)
 assert.equal(trade.behavior.value.score, 80)
 assert.equal(requests.length, 0)
+
+// Both drafts survive mode changes. A hidden table must never replace the visible trade.
+Object.assign(entry,{price:20,quantity:300,note:'单笔草稿',batch:true})
+await trade.previewEntry()
+assert.equal(requests.length, 0)
+assert.equal(entry.ok, false)
+entry.table = '| 成交表 |'
+const batchPayload = await previewTrade('batch')
+assert.equal(batchPayload.rows, null)
+assert.equal(batchPayload.update_position, true)
+entry.batch = false
+assert.equal(entry.preview, null)
+const one = await previewTrade('single')
+assert.equal(one.table, '')
+assert.equal(one.update_position, false)
+assert.equal(one.rows[0].quantity, 300)
+entry.batch = true
+assert.equal(entry.table, '| 成交表 |')
+await previewTrade('confirmed-batch')
+
+// Portfolio reads started before a successful trade cannot replace the refreshed positions.
+const portfolio = await page('portfolio')
+const stalePositions = take('portfolio/stocks')
+const staleDaily = take('portfolio/daily-pnl?days=30')
+const submitBatch = trade.confirmEntry()
+take(trades,'POST').send({status:'success',imported:1,positions_updated:1})
+await submitBatch
+assert.equal(entry.table, '')
+assert.equal(entry.note, '单笔草稿')
+assert.equal(entry.quantity, 300)
+take(trades+'?days=0').send([])
+take('trades/realized').send({})
+take('trades/behavior').send({})
+take('portfolio/stocks').send([{code:'000001',mv:20},{code:'000002',mv:10}])
+take('portfolio/daily-pnl?days=30').send({summary:{period_days:30}})
+await tick()
+stalePositions.send([{code:'obsolete'}])
+staleDaily.reject(Error('obsolete'))
+await tick()
+assert.equal(portfolio.sortedStocks.value[0].code, '000001')
+assert.deepEqual(portfolio.errors.holdings, [])
+const header = portfolio.sortHeader({column:'mv',label:'市值'})
+assert.equal(header.props['aria-sort'],'descending')
+assert.equal(header.children[0].type,'button')
+header.children[0].props.onClick()
+assert.equal(portfolio.sortedStocks.value[0].code, '000002')
+const retryPositions = portfolio.load('holdings')
+take('portfolio/stocks').reject(Error('offline'))
+take('portfolio/daily-pnl?days=30').send({})
+await retryPositions
+assert.equal(portfolio.p.stocks, null)
+assert.match(portfolio.errors.holdings[0],/offline/)
+trade.f.code='000001，000002 000003'
+const filtered=trade.load()
+take(trades+'?days=0&code=000001%2C000002%2C000003').send([])
+await filtered
+const reset=trade.resetFilters()
+take(trades+'?days=30').send([])
+await reset
+assert.equal(trade.f.code,'')
+assert.equal(requests.length,0)
