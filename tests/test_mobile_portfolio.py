@@ -422,6 +422,12 @@ class MobilePortfolioTest(TestCase):
 
             history = self.client.get(PREFIX + "/funds/000002/history", headers=headers).json()
             self.assertEqual(history["code"], "000002")
+            self.assertEqual(history["currency"], "CNY")
+            with sqlite3.connect(db_file) as db:
+                _save(db.cursor(), "profile", "000002", {"code": "000002", "currency": "USD"})
+            foreign = self.client.get(PREFIX + "/funds/000002/history", headers=headers).json()
+            self.assertEqual(foreign["currency"], "USD")
+            self.assertEqual(foreign["transactions"], history["transactions"])
             self.assertEqual(history["navs"][0], {"nav_date": today, "unit_nav": 1.3, "acc_nav": None})
             self.assertEqual(history["transactions"][0]["history_status"], "legacy_unverified")
             self.assertEqual(history["transactions"][0]["amount"], 60)

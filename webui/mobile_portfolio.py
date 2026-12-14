@@ -434,6 +434,8 @@ def intraday():
 @router.get("/funds/{code}/history")
 def fund_history(code: str):
     import fund_db
+    from fund.fund_currency import fund_currency
+    from fund.fund_ledger import saved_item
 
     if not re.fullmatch(r"[0-9]{6}", code):
         raise HTTPException(404, "fund not found")
@@ -442,8 +444,9 @@ def fund_history(code: str):
         if not transactions and not any(str(row["code"]).zfill(6) == code for row in fund_db.get_holdings()):
             raise HTTPException(404, "fund not found")
         navs = fund_db.recorded_nav_history(code, limit=90)
+        currency = fund_currency(saved_item("profile", code))
     columns = ("txn_type", "trade_date", "confirmation_date", "nav", "amount", "shares", "fee", "history_status")
-    return {"code": code, "currency": "CNY", "navs": navs,
+    return {"code": code, "currency": currency, "navs": navs,
             "transaction_count": len(transactions),
             "transactions": [fields(row, columns) for row in reversed(transactions[-100:])]}
 
