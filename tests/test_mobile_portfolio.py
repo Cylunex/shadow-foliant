@@ -41,6 +41,18 @@ class MobilePortfolioTest(TestCase):
         self.ledger.summary.return_value = {"data": {"total_cost": 80, "holdings_count": 1,
                                                      "holdings": [{"name": "示例", "quantity": 2, "note": "internal"}]}}
 
+    def test_mobile_trade_detail_does_not_expand_default_trade_projection(self):
+        from application.services import PortfolioAccessService
+
+        row = {"id": 19, "source": "ui_manual", "profit_loss": -17.28, "note": "测试备注"}
+        service = PortfolioAccessService(portfolio_db=SimpleNamespace(get_trades=lambda **kwargs: [row]))
+        detail = service.trade(id=19, mobile_detail=True)["data"]["record"]
+        self.assertEqual(detail["note"], row["note"])
+        self.assertEqual(detail["profit_loss"], -17.28)
+        default = service.trade(id=19)["data"]["record"]
+        self.assertNotIn("note", default)
+        self.assertNotIn("profit_loss", default)
+
     def header(self, typ="at+jwt", **claims):
         grant = dict({"iss": self.config["issuer"], "sub": "owner-a", "aud": self.config["resource"],
                                  "exp": int(time.time())+300, "iat": int(time.time()), "scope": "portfolio.read",
@@ -85,6 +97,16 @@ class MobilePortfolioTest(TestCase):
         self.assertEqual(row["name"], "示例")
         self.assertEqual(row["code"], "000001")
         self.assertNotIn("order_id", row)
+        self.assertNotIn("profit_loss", row)
+        fill = self.ledger.trade.return_value["data"]["record"]
+        fill.update(trade_type="卖出", profit_loss=0, source="ui_manual", note="分批卖出")
+        self.ledger.trade_page.return_value["data"]["records"] = [fill]
+        detail = self.client.get(PREFIX + "/trades/19", headers=headers).json()
+        self.assertEqual((detail["profit_loss"], detail["source"], detail["note"]), (0, "ui_manual", "分批卖出"))
+        listed = self.client.get(PREFIX + "/trades", headers=headers).json()["records"][0]
+        self.assertTrue({"source", "note", "profit_loss"}.isdisjoint(listed))
+        fill["profit_loss"] = None
+        self.assertIsNone(self.client.get(PREFIX + "/trades/19", headers=headers).json()["profit_loss"])
         self.client.get(PREFIX+"/trades", params={"q": " 示例 ", "cursor": "opaque"}, headers=headers)
         self.ledger.trade_page.assert_called_with(cursor="opaque", limit=50, query="示例")
         from datetime import date

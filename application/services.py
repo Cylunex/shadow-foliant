@@ -1407,9 +1407,13 @@ class PortfolioAccessService:
             data=data, model_payload=data,
         )
 
-    def trade(self, *, id: int) -> dict[str, Any]:
+    def trade(self, *, id: int, mobile_detail: bool = False) -> dict[str, Any]:
         rows = self._db().get_trades(trade_id=id, limit=1)
-        data = {"record": clean_json(rows[0]) if rows else None}
+        record = clean_json(rows[0]) if rows else None
+        if record is not None and not mobile_detail:
+            record.pop("note", None)
+            record.pop("profit_loss", None)
+        data = {"record": record}
         from application.mobile_ledger import MobileConfig
         try:
             data["source_scope"] = MobileConfig.load().source_scope

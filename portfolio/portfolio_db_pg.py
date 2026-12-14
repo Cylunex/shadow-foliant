@@ -1015,6 +1015,8 @@ class PortfolioDBPG:
                    "pos_quantity, pos_cost_price, delta_qty, trade_time, extra, created_at, "
                    "source, commission, tax, order_id, broker_execution_id, account_ref, "
                    "import_batch_id, external_fingerprint, position_effect")
+            if trade_id is not None:
+                sel += ", profit_loss, note"
             where = ["trade_type IN ('买入','卖出')"]
             params = []
             if code:
@@ -1049,6 +1051,8 @@ class PortfolioDBPG:
                     'created_at', 'source', 'commission', 'tax', 'order_id',
                     'broker_execution_id', 'account_ref', 'import_batch_id',
                     'external_fingerprint', 'position_effect']
+            if trade_id is not None:
+                cols.extend(("profit_loss", "note"))
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
             for row in rows:
                 if ((row.get('extra') or {}).get('trade_time_basis') == 'asia_shanghai_v1'

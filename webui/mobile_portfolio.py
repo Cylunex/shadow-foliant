@@ -276,10 +276,13 @@ def import_capture(body: CapturedTrades, request: Request,
 def trade(trade_id: int):
     if not 0 < trade_id < 2**63:
         raise HTTPException(404, "trade not found")
-    row = portfolio().trade(id=trade_id)["data"]["record"]
+    row = portfolio().trade(id=trade_id, mobile_detail=True)["data"]["record"]
     if row is None:
         raise HTTPException(404, "trade not found")
-    return fields(row, TRADE_FIELDS)
+    result = fields(row, TRADE_FIELDS + ("source", "note"))
+    if row.get("trade_type") == "卖出":
+        result["profit_loss"] = row.get("profit_loss")
+    return result
 
 
 @router.get("/snapshots")
