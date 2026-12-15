@@ -241,7 +241,15 @@ class MobilePortfolioTest(TestCase):
         with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[
             {"snap_date": "2026-11-13", "total_mv": 90, "pnl_pct": None, "holdings_json": "private"}]) as history:
             response = self.client.get(PREFIX + "/snapshots", headers=headers)
-        history.assert_called_once_with(limit=365, prepare=False)
+        history.assert_called_once_with(limit=1097, prepare=False, through=None)
+        with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[{"total_mv": i} for i in range(1097)]) as older:
+            archive = self.client.get(PREFIX + "/snapshots?to=2024-02-29", headers=headers).json()
+            self.assertEqual(older.call_args.kwargs["through"].isoformat(), "2024-02-29")
+            self.assertEqual(archive["through"], "2024-02-29")
+            self.assertTrue(archive["truncated"])
+            self.assertEqual(len(archive["records"]), 1096)
+            self.assertEqual(archive["records"][0]["total_mv"], 1)
+        self.assertFalse(response.json()["truncated"])
         self.assertEqual(response.headers["X-Foliant-Source"], MobileConfig(**self.config).source_scope)
         self.assertEqual(response.json()["records"][0]["total_mv"], 90)
         self.assertNotIn("holdings_json", response.json()["records"][0])
@@ -703,7 +711,7 @@ class MobilePortfolioTest(TestCase):
         path = PREFIX + "/selection-review"
         headers = self.header()
         with patch("data.research_store.ResearchStore") as store, patch("analysis.selection_review.published_review") as review:
-            for query in ("days=12", "horizon=21", "days=90&horizon=-1"):
+            for query in ("days=0", "days=1097", "days=7&to=2999-01-01", "horizon=21", "days=90&horizon=-1"):
                 self.assertEqual(self.client.get(path + "?" + query, headers=headers).status_code, 422)
             self.assertIn("复盘范围或持有期无效", str(selection_review(12, 5)))
             store.assert_not_called()
@@ -715,6 +723,10 @@ class MobilePortfolioTest(TestCase):
             self.assertEqual(review.call_args.kwargs["days"], 90)
             self.assertEqual(review.call_args.kwargs["horizon"], 10)
             self.assertEqual(selection_review(90, 10)["data"], response.json())
+            for days in (1, 12, 1096):
+                self.assertEqual(self.client.get(path + f"?days={days}&to=2024-02-29", headers=headers).status_code, 200)
+                self.assertEqual(review.call_args.kwargs["as_of"].isoformat(), "2024-02-29")
+                self.assertEqual(review.call_args.kwargs["days"], days)
 
     def test_weekly_contribution_keeps_pairs_separate_and_limits_frozen_evidence(self):
         headers = self.header()

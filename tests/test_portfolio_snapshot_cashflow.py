@@ -10,6 +10,17 @@ from portfolio.portfolio_snapshot import (
 
 
 class PortfolioSnapshotCashflowTests(unittest.TestCase):
+    def test_older_snapshots_apply_inclusive_cutoff_before_limit(self):
+        from datetime import date
+        conn = sqlite3.connect(":memory:")
+        conn.execute("create table stock_portfolio_snapshots(snap_date text, total_mv, total_cost, pnl_pct, n_stocks)")
+        conn.executemany("insert into stock_portfolio_snapshots(snap_date) values (?)",
+                         [(day,) for day in ("2024-02-27", "2024-02-28", "2024-02-29", "2024-03-01")])
+        with mock.patch.object(portfolio_snapshot, "_conn", return_value=conn), \
+             mock.patch.object(portfolio_snapshot, "is_postgres", return_value=False):
+            rows = portfolio_snapshot.get_snapshots(2, prepare=False, through=date(2024, 2, 29))
+        self.assertEqual([row["snap_date"] for row in rows], ["2024-02-28", "2024-02-29"])
+
     def test_schema_initialization_runs_once_per_process(self):
         previous = portfolio_snapshot._INITIALIZED
         try:

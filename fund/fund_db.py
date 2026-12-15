@@ -478,15 +478,17 @@ def _nav_publication(record, metadata, stored_nav, stored_acc=None):
     return result
 
 
-def recorded_nav_history(code: str, *, limit: int = 90) -> List[Dict]:
+def recorded_nav_history(code: str, *, limit: int = 90, through=None) -> List[Dict]:
     """Read the latest stored net asset values without contacting a quote provider."""
-    if not 1 <= limit <= 365:
+    if not 1 <= limit <= 1097:
         raise ValueError("invalid NAV history limit")
     conn = _conn()
     try:
         cur = conn.cursor()
-        cur.execute("""SELECT nav_date, unit_nav, acc_nav FROM fund_nav
-                       WHERE code=? ORDER BY nav_date DESC LIMIT ?""", (code, limit))
+        cutoff = "AND nav_date <= ?" if through is not None else ""
+        params = (code, through.isoformat(), limit) if through is not None else (code, limit)
+        cur.execute(f"""SELECT nav_date, unit_nav, acc_nav FROM fund_nav
+                        WHERE code=? {cutoff} ORDER BY nav_date DESC LIMIT ?""", params)
         values = cur.fetchall()
         records, metadata = _dated_nav_snapshots(cur, [code]).get(code, ({}, {}))
         result = []

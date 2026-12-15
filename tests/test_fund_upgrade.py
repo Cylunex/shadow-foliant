@@ -1047,6 +1047,9 @@ def test_incremental_nav_repairs_only_recent_changes_and_previous_anchor(db):
     series.attrs.update(actions_status="ready", unit_nav_kind="confirmed", source="test")
     assert db.save_nav(code, series, refresh_through=target) == 4
     assert [r["nav_date"] for r in db.recorded_nav_history(code)] == dates[1:5][::-1]
+    from datetime import date
+    earlier = db.recorded_nav_history(code, through=date(2026, 9, 11), limit=1097)
+    assert [r["nav_date"] for r in earlier] == dates[1:3][::-1]
     assert db.save_nav(code, series, refresh_through=target) == 0
     # Late corrections include changes to evidence even if unit NAV is unchanged.
     series.loc[3, "unit_nav"] = 1.35

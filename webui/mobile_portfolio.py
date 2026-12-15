@@ -304,12 +304,18 @@ def trade(trade_id: int):
     return result
 
 
+# At most one snapshot or published NAV per date, including a leap day.
+HISTORY_DAYS = 1096
+
+
 @router.get("/snapshots")
-def snapshots():
+def snapshots(to: date | None = None):
     from portfolio.portfolio_snapshot import get_snapshots
     columns = ("snap_date", "total_mv", "total_cost", "pnl_pct", "n_stocks", "daily_mv_change",
                "quote_count", "fallback_count", "anomaly_count")
-    return {"currency": "CNY", "records": [fields(row, columns) for row in get_snapshots(limit=365, prepare=False)]}
+    rows = get_snapshots(limit=HISTORY_DAYS + 1, prepare=False, through=to)
+    return {"currency": "CNY", "through": to, "truncated": len(rows) > HISTORY_DAYS,
+            "records": [fields(row, columns) for row in rows[-HISTORY_DAYS:]]}
 
 
 @contextmanager
@@ -474,7 +480,7 @@ def intraday():
 
 
 @router.get("/funds/{code}/history")
-def fund_history(code: str):
+def fund_history(code: str, to: date | None = None):
     import fund_db
     from fund.fund_currency import fund_currency
     from fund.fund_ledger import saved_item
@@ -485,10 +491,11 @@ def fund_history(code: str):
         transactions = fund_db.get_transactions(code)
         if not transactions and not any(str(row["code"]).zfill(6) == code for row in fund_db.get_holdings()):
             raise HTTPException(404, "fund not found")
-        navs = fund_db.recorded_nav_history(code, limit=90)
+        navs = fund_db.recorded_nav_history(code, limit=HISTORY_DAYS + 1, through=to)
         currency = fund_currency(saved_item("profile", code))
     columns = ("txn_type", "trade_date", "confirmation_date", "nav", "amount", "shares", "fee", "history_status")
-    return {"code": code, "currency": currency, "navs": navs,
+    return {"code": code, "currency": currency, "navs": navs[:HISTORY_DAYS],
+            "through": to, "navs_truncated": len(navs) > HISTORY_DAYS,
             "transaction_count": len(transactions),
             "transactions": [fields(row, columns) for row in reversed(transactions[-100:])]}
 
@@ -508,11 +515,15 @@ def decision_loop():
 
 
 @router.get("/selection-review")
-def selection_review(days: int = 30, horizon: int = 5):
+def selection_review(days: int = 30, horizon: int = 5, to: date | None = None):
     from webui.decision_loop_routes import InvalidReviewWindow, published_selection_review
 
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    end = to or today
+    if end > today or end.toordinal() < days or not 1 <= days <= HISTORY_DAYS:
+        raise HTTPException(422, "复盘日期范围无效")
     try:
-        return published_selection_review(days, horizon)
+        return published_selection_review(days, horizon, mobile_end=end)
     except InvalidReviewWindow as exc:
         raise HTTPException(422, str(exc)) from None
 

@@ -305,7 +305,7 @@ def snapshot_revision() -> str:
     return hashlib.sha256(json.dumps(rows, default=str).encode()).hexdigest()[:24]
 
 
-def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: bool = False) -> List[Dict]:
+def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: bool = False, through=None) -> List[Dict]:
     if prepare:
         init_db()
     conn = _conn()
@@ -328,8 +328,10 @@ def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: b
         if include_holdings:
             cols.append('holdings_json')
             select += ", holdings_json" if available is None or 'holdings_json' in available else ", NULL"
+        where = "WHERE snap_date <= ?" if through is not None else ""
+        params = (through.isoformat(), limit) if through is not None else (limit,)
         cur.execute(f"""SELECT {select}
-                        FROM stock_portfolio_snapshots ORDER BY snap_date DESC LIMIT ?""", (limit,))
+                        FROM stock_portfolio_snapshots {where} ORDER BY snap_date DESC LIMIT ?""", params)
         return [dict(zip(cols, row)) for row in reversed(cur.fetchall())]
     finally:
         conn.close()
