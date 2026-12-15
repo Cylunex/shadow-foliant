@@ -41,6 +41,22 @@ class MobilePortfolioTest(TestCase):
         self.ledger.summary.return_value = {"data": {"total_cost": 80, "holdings_count": 1,
                                                      "holdings": [{"name": "示例", "quantity": 2, "note": "internal"}]}}
 
+    def test_mobile_portfolio_distinguishes_buy_day_result_from_change_since_close(self):
+        self.ledger.summary.return_value["data"]["holdings"] = [
+            {"code": "000001", "quantity": 100, "cost_price": 11}]
+        self.quote_reader.return_value = {
+            "000001": {"price": 11, "last_close": 10, "quote_time": "20261113150000"}}
+        fill = dict(code="000001", trade_type="买入", position_effect="apply", quantity=100, price=11,
+                    amount=1100, commission=2, tax=0, delta_qty=100, pos_quantity=100, id=4,
+                    trade_time="2026-11-13T02:00:00Z")
+        self.ledger.trade_page.return_value = {"data": {"records": [fill], "next_cursor": None}}
+        with patch("portfolio.portfolio_snapshot.get_snapshots", return_value=[]):
+            response = self.client.get(PREFIX + "/portfolio", headers=self.header())
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["trading_day"]["net"], "-2.00")
+        self.assertEqual(float(result["holdings"][0]["today_pnl"]), 100)
+
     def test_mobile_trade_detail_does_not_expand_default_trade_projection(self):
         from application.services import PortfolioAccessService
 
@@ -250,9 +266,12 @@ class MobilePortfolioTest(TestCase):
         self.assertIsNone(result["holdings"][0]["nav"])
         self.assertNotIn("note", result["holdings"][0])
         with patch("fund_db.init_db", side_effect=AssertionError("read attempted schema setup")), patch("fund_db.get_plans", return_value=[
-            {"id": 2, "code": "000002", "enabled": 0, "amount": 100, "account": "private"}]), patch(
-                "fund.fund_service.pending_plans", return_value=[{"plan_id": 2, "status": "partial", "rule": {}}]):
+            {"id": 2, "code": "000002", "enabled": 0, "amount": 100, "account": "private", "currency": "usd"}]), patch(
+                "fund.fund_service.pending_plans", return_value=[{"plan_id": 2, "status": "partial", "rule": {}, "currency": "HKD"}]):
             result = self.client.get(PREFIX + "/fund-plans", headers=headers).json()
+        self.assertIsNone(result["currency"])
+        self.assertEqual(result["plans"][0]["currency"], "USD")
+        self.assertEqual(result["pending"][0]["currency"], "HKD")
         self.assertEqual(result["plans"][0]["enabled"], 0)
         self.assertEqual(result["pending"][0]["status"], "partial")
         self.assertNotIn("rule", result["pending"][0])
@@ -446,6 +465,8 @@ class MobilePortfolioTest(TestCase):
             self.assertIsNone(result["holdings"][0]["today_pnl"])
             plans = self.client.get(PREFIX + "/fund-plans", headers=headers).json()
             self.assertEqual(plans["plans"][0]["amount"], 25)
+            self.assertEqual(plans["pending"][0]["currency"], "CNY")
+            self.assertEqual(plans["pending"][0]["currency_source"], "legacy_default")
             self.assertEqual(plans["pending"][0]["plan_id"], plans["plans"][0]["id"])
 
             history = self.client.get(PREFIX + "/funds/000002/history", headers=headers).json()
@@ -750,3 +771,58 @@ def test_mobile_rejects_anomaly_and_separates_changed_quantity_estimates():
     changed = holding_valuation({"quantity": 30}, {}, saved, "2026-12-10")
     assert changed == {"estimated_mv": 300, "estimate_date": "2026-12-10"}
     assert current_stock_valuation([changed])["total_mv"] is None
+
+
+def test_day_result_reconciles_applied_fills_and_never_counts_record_only_or_unknown_fees():
+    from datetime import date
+    from webui.mobile_stock_day import trading_day_result
+
+    today = date(2026, 12, 15)
+    def run(start, end, fills, *, more=None, change=None):
+        before = [dict(code="000001", qty=start, price=10, price_source="quote")] if start else []
+        snapshots = [{"snap_date": "2026-12-14", "n_stocks": len(before), "holdings_json": json.dumps(before)}]
+        holdings = [dict(code="000001", quantity=end, price=11, valuation_basis="quote", today_pnl=change,
+                         quote_as_of="2026-12-15T15:00:00+08:00")] if end else []
+        def read(**kwargs):
+            assert kwargs == dict(start_on=today, end_on=today, limit=500)
+            return {"data": {"records": fills, "next_cursor": more}}
+        return trading_day_result(holdings, snapshots, read, today=today)
+
+    buy = dict(id=1, code="000001", trade_type="买入", position_effect="apply", price=11, quantity=100,
+               amount=1100, commission=2, tax=0, delta_qty=100, pos_quantity=100, trade_time="2026-12-15T02:30:00Z")
+    sell = dict(buy, id=2, trade_type="卖出", price=12, amount=1200, delta_qty=-100, pos_quantity=0, tax=1)
+    assert run(0, 100, [buy])["net"] == "-2.00"
+    assert run(100, 0, [sell])["net"] == "197.00"
+    assert run(200, 100, [dict(sell, pos_quantity=100)])["net"] == "297.00"
+    assert run(0, 0, [sell, buy, dict(buy, position_effect="record_only")])["net"] == "95.00"
+    assert run(200, 100, [dict(sell, pos_quantity=100)], change=90) is None
+    assert run(0, 100, [dict(buy, position_effect="unknown")]) is None
+    assert run(0, 100, [dict(buy, tax=None)]) is None
+    assert run(0, 100, [dict(buy, delta_qty=None)]) is None
+    assert run(0, 100, [dict(buy, trade_time="2026-12-15T16:00:00+08:00")]) is None
+    assert run(0, 200, [buy]) is None
+    assert run(0, 100, [buy], more="next") is None
+    assert run(100, 100, [dict(buy, position_effect="record_only")]) is None
+
+
+def test_combined_preserves_closed_day_result_and_separates_cash_events():
+    from application.account_reconciliation import AccountReconciliation
+    from webui.mobile_assets import combined_overview
+
+    day = "2026-12-15"
+    facts = [dict(kind=kind, amount=amount, date=day, currency="CNY") for kind, amount in
+             [("dividend", "12.00"), ("dividend", "1.00"), ("fee", "2.00"), ("deposit", "100.00")]]
+    account = AccountReconciliation.__new__(AccountReconciliation)
+    account.repo = SimpleNamespace(list=lambda *args, **kwargs: facts)
+    cash = account.mobile_cash(owner="example", through=day)
+    account.repo = SimpleNamespace(list=lambda *args, **kwargs: facts * 500)
+    assert "cash_events" not in account.mobile_cash(owner="example", through=day)
+    stock = {"holdings": [], "trading_day": {"date": day, "net": "197.00", "codes": ["510000"]}}
+    with patch("webui.mobile_assets._cash", return_value=cash):
+        result = combined_overview(lambda: stock, lambda: {"holdings": []})
+        stocks, funds, cash_row = result["components"]
+        assert stocks["amount"] == "0.00" and stocks["trading_day"]["net"] == "197.00"
+        assert cash_row["amount"] is None
+        assert cash_row["cash_events"] == {"date": day, "dividend": "13.00", "fee": "2.00"}
+        both = combined_overview(lambda: stock, lambda: {"holdings": [{"code": "510000", "shares": 2, "mv": 3}]})
+        assert "trading_day" not in both["components"][0]

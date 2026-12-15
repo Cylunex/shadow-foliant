@@ -92,15 +92,20 @@ def _cash(date_limit):
     from application.account_reconciliation import AccountReconciliation
     from data.research_store import ResearchStore
 
-    return AccountReconciliation(ResearchStore(ensure_schema=False)).latest_cash_balance(
+    return AccountReconciliation(ResearchStore(ensure_schema=False)).mobile_cash(
         owner="portfolio-primary", through=date_limit,
     )
 
 
 def combined_overview(read_stocks, read_funds, *, timings=None):
     today = datetime.now(TZ).date().isoformat()
+
+    def stock_data():
+        result = read_stocks()
+        return result["holdings"], result.get("trading_day")
+
     readers = {
-        "stocks": lambda: read_stocks()["holdings"],
+        "stocks": stock_data,
         "funds": lambda: read_funds()["holdings"],
         "cash": lambda: _cash(today),
     }
@@ -128,6 +133,7 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
             future.cancel()
             results[kind] = None, elapsed, "timeout"
     stocks, stock_ms, stock_error = results["stocks"]
+    stocks, trading = stocks if stocks is not None else (None, None)
     funds, fund_ms, fund_error = results["funds"]
     exited = [row for row in funds or () if _amount(row.get("shares")) == 0
               and (row.get("today_pnl") is not None or row.get("today_pnl_cny") is not None)]
@@ -151,10 +157,15 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
             value=market_value_cny, exited=exited,
         ),
         {
+            **({"cash_events": cash["cash_events"]} if cash.get("cash_events") else {}),
             "kind": "cash", "amount": cash_amount, "status": "complete" if cash_amount is not None and cash_date else "unavailable",
             "reason": cash_reason, "as_of_from": cash_date, "as_of_to": cash_date,
         },
     ]
+    if trading and funds is not None:
+        fund_codes = {str(row["code"]) for row in funds + exited}
+        if not any(potential_fund_duplicate({"code": code}, fund_codes) for code in trading["codes"]):
+            components[0]["trading_day"] = trading
     known = [item["amount"] for item in components if item["amount"] is not None]
     known_total = sum(known, Decimal(0)) if known else None
     complete = all(item["status"] == "complete" for item in components[:2]) and (

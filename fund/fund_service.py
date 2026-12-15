@@ -98,6 +98,7 @@ def process_due_plans(today):
                 "code": p["code"],
                 "name": p.get("name"),
                 "amount": p["amount"],
+                **({"currency": p["currency"]} if p.get("currency") else {}),
                 "account": p.get("account", "default"),
                 "channel": p.get("channel", "default"),
                 "status": "pending",
@@ -590,6 +591,7 @@ def configure_plan(plan_id, settings):
                 "anchor_date",
                 "calendar_id",
                 "open_dates",
+                "currency",
                 "account",
                 "channel",
             )

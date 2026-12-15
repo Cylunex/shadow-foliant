@@ -68,8 +68,28 @@ class AccountReconciliation:
 
     def latest_cash_balance(self, *, owner, through=None):
         """Return one explicit confirmed cash balance, never a derived estimate."""
+        return self._cash_balance(self.repo.list("account_fact", owner=owner, limit=2000), through)
+
+    def mobile_cash(self, *, owner, through):
+        """Account-wide confirmed facts. Do not assign them to a security or deduct fees twice."""
+        rows = self.repo.list("account_fact", owner=owner, limit=2000)
+        result = self._cash_balance(rows, through)
+        # The store caps results by insertion time. A partial page cannot prove a daily sum.
+        if len(rows) >= 2000:
+            return result
+        events = {}
+        for row in rows:
+            kind = row.get("kind")
+            if kind in ("dividend", "fee") and row.get("date") == through and row.get("currency") == "CNY":
+                events[kind] = events.get(kind, Decimal(0)) + money(row["amount"])
+        if events:
+            result["cash_events"] = {"date": through, **{key: str(value) for key, value in events.items()}}
+        return result
+
+    @staticmethod
+    def _cash_balance(rows, through):
         balances = [
-            row for row in self.repo.list("account_fact", owner=owner, limit=2000)
+            row for row in rows
             if row.get("kind") == "cash_balance" and row.get("date")
             and (through is None or str(row["date"]) <= through)
         ]

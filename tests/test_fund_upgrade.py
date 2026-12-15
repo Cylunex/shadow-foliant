@@ -834,12 +834,15 @@ def test_new_plan_settings_are_atomic_and_frozen_after_occurrence(db):
         day_of=1,
         anchor_date="2026-01-01",
         open_dates=["2026-01-05"],
+        currency="USD",
     )
     assert (
         service.configure_plan(pid, {"anchor_date": "2026-01-01"})["anchor_date"]
         == "2026-01-01"
     )
-    service.process_due_plans(date_from("2026-01-05"))
+    created = service.process_due_plans(date_from("2026-01-05"))
+    assert created[0]["currency"] == "USD"
+    assert service.pending_plans()[0]["currency"] == "USD"
     with pytest.raises(ValueError):
         service.configure_plan(pid, {"anchor_date": "2026-02-01"})
 

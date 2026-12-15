@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 from application.mobile_ledger import MobileConfig
+from webui.mobile_stock_day import trade_fees, trading_day_result
 from webui.portfolio_quotes import portfolio_quote_time, portfolio_quotes
 
 import jwt
@@ -196,8 +197,8 @@ def current_stock_valuation(holdings):
 def summary():
     from portfolio.portfolio_snapshot import get_snapshots
     data = portfolio().summary(all_holdings=True)["data"]
-    snapshots = get_snapshots(limit=1, prepare=False, include_holdings=True)
-    snapshot = snapshots[0] if snapshots else None
+    snapshots = get_snapshots(limit=2, prepare=False, include_holdings=True)
+    snapshot = snapshots[-1] if snapshots else None
     stored = snapshot_quotes(snapshot) if snapshot else {}
     snap_date = snapshot.get("snap_date") if snapshot else None
     quotes = portfolio_quotes(data["holdings"])
@@ -206,7 +207,13 @@ def summary():
         code = str(row.get("code") or "")
         values = holding_valuation(row, quotes.get(code), stored.get(code), snap_date)
         holdings.append(fields(row, ("code", "name", "quantity", "cost_price")) | values)
-    return {"currency": "CNY", "mobile_views": MOBILE_VIEWS, "total_cost": data["total_cost"], "holdings_count": data["holdings_count"],
+    try:
+        trading = trading_day_result(holdings, snapshots, portfolio().trade_page)
+    except Exception as exc:
+        log.warning("Mobile trade comparison unavailable (%s)", type(exc).__name__)
+        trading = None
+    return {"currency": "CNY", "mobile_views": MOBILE_VIEWS, **({"trading_day": trading} if trading else {}),
+            "total_cost": data["total_cost"], "holdings_count": data["holdings_count"],
             "holdings": holdings, "current_valuation": current_stock_valuation(holdings),
             "valuation": fields(snapshot, ("snap_date", "total_mv")) if snapshot else None}
 
@@ -289,10 +296,7 @@ def trade(trade_id: int):
     result = fields(row, TRADE_FIELDS + ("source", "note"))
     if row.get("trade_type") == "卖出":
         result["profit_loss"] = row.get("profit_loss")
-        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
-        fees = [_finite_decimal(extra.get(key) if row.get(key) in (None, "") else row[key])
-                for key in ("commission", "tax")]
-        if result["profit_loss"] is None and all(fee is not None and fee >= 0 for fee in fees):
+        if result["profit_loss"] is None and trade_fees(row) is not None:
             from portfolio.realized_pnl import realized_profit
             estimate = realized_profit(row)
             if estimate is not None:
@@ -360,6 +364,17 @@ def combined(request: Request = None, response: Response = None):
     return result
 
 
+def _plan_amount(row, names):
+    # A share class's valuation currency does not establish the plan debit currency.
+    currency = str(row.get("currency") or "").strip().upper()
+    result = fields(row, names)
+    if not currency:
+        return {**result, "currency": "CNY", "currency_source": "legacy_default"}
+    if not re.fullmatch(r"[A-Z]{3}", currency):
+        return {**result, "currency": None, "currency_source": "invalid"}
+    return {**result, "currency": currency, "currency_source": "record"}
+
+
 @router.get("/fund-plans")
 def fund_plans(request: Request):
     import fund_db
@@ -377,14 +392,19 @@ def fund_plans(request: Request):
     today = now()[:10]
     rows = []
     for item in pending:
-        row = fields(item, due)
+        row = _plan_amount(item, due)
         key = item.get("occurrence_id")
         actions = actions_for(item, today) if can_write and isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key) else []
+        if row["currency"] is None:
+            actions = [action for action in actions if action != "confirm"]
         row["actions"] = actions
         if actions:
             row["revision"] = fingerprint(item)
         rows.append(row)
-    return {"currency": "CNY", "plans": [fields(plan, plans) for plan in scheduled], "pending": rows}
+    projected = [_plan_amount(plan, plans) for plan in scheduled]
+    currencies = {item["currency"] for item in projected + rows}
+    return {"currency": next(iter(currencies), "CNY") if len(currencies) <= 1 else None,
+            "plans": projected, "pending": rows}
 
 
 class FundReceipt(BaseModel):
