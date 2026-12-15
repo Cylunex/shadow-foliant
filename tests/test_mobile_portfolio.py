@@ -107,6 +107,12 @@ class MobilePortfolioTest(TestCase):
         self.assertTrue({"source", "note", "profit_loss"}.isdisjoint(listed))
         fill["profit_loss"] = None
         self.assertIsNone(self.client.get(PREFIX + "/trades/19", headers=headers).json()["profit_loss"])
+        fill.update(price=11, quantity=100, pos_cost_price=10, commission=5, tax=None, extra={"tax": 1})
+        estimate = self.client.get(PREFIX + "/trades/19", headers=headers).json()
+        self.assertEqual(estimate["profit_loss"], 94)
+        self.assertTrue(estimate["profit_loss_estimated"])
+        fill["extra"] = {}
+        self.assertIsNone(self.client.get(PREFIX + "/trades/19", headers=headers).json()["profit_loss"])
         self.client.get(PREFIX+"/trades", params={"q": " 示例 ", "cursor": "opaque"}, headers=headers)
         self.ledger.trade_page.assert_called_with(cursor="opaque", limit=50, query="示例")
         from datetime import date
@@ -711,3 +717,36 @@ class MobilePortfolioTest(TestCase):
             self.assertEqual(batch["paper_pair"]["blind"], {"total": 2, "filled": 1, "fees": 2})
             weekly.side_effect = ValueError("future_week")
             self.assertEqual(self.client.get(path + "?week_of=2099-11-18", headers=headers).status_code, 422)
+
+
+def test_combined_includes_redeemed_funds_for_daily_change_only():
+    from fund.fund_service import holdings_snapshot
+    from webui.mobile_assets import combined_overview
+
+    d = "2026-12-15"
+    for held in (True, False):
+        holdings = [dict(code="000002", shares=0, cost_nav=1)]
+        if held:
+            holdings.append(dict(code="000001", shares=100, cost_nav=1))
+        with patch("fund.fund_service.ledger.list_saved", return_value=[]), \
+                patch("webui.mobile_assets._cash", return_value={"status": "missing"}):
+            data = holdings_snapshot(d, holdings=holdings, navs={
+                "000001": dict(unit_nav=1.05, prev_nav=1, nav_date=d),
+                "000002": dict(unit_nav=0.8, prev_nav=1, nav_date=d)},
+                transactions=[dict(code="000002", txn_type="赎回", confirmation_date=d,
+                                   delta_shares=-100, cash_received=80)])
+            funds = combined_overview(lambda: {"holdings": []}, lambda: data)["components"][1]
+            assert float(funds["amount"]) == (105 if held else 0)
+            assert funds["position_count"] == int(held)
+            assert funds["daily_pnl"] == ("-15.00" if held else "-20.00")
+
+
+def test_mobile_rejects_anomaly_and_separates_changed_quantity_estimates():
+    from webui.mobile_portfolio import holding_valuation, current_stock_valuation
+
+    saved = {"price": 10, "qty": 100}
+    row = holding_valuation({"quantity": 100}, {"price": 45}, saved, "2026-12-10")
+    assert row["quote_anomaly"] and row["valuation_basis"] == "snapshot" and row["mv"] == 1000
+    changed = holding_valuation({"quantity": 30}, {}, saved, "2026-12-10")
+    assert changed == {"estimated_mv": 300, "estimate_date": "2026-12-10"}
+    assert current_stock_valuation([changed])["total_mv"] is None

@@ -321,6 +321,10 @@ def get_snapshots(limit: int = 365, *, prepare: bool = True, include_holdings: b
             change = 'daily_mv_change'
         cols = ['snap_date', 'total_mv', 'total_cost', 'pnl_pct', 'n_stocks', 'daily_mv_change']
         select = f"snap_date, total_mv, total_cost, pnl_pct, n_stocks, {change}"
+        for name in ('quote_count', 'fallback_count', 'anomaly_count'):
+            if available is None or name in available:
+                cols.append(name)
+                select += ", " + name
         if include_holdings:
             cols.append('holdings_json')
             select += ", holdings_json" if available is None or 'holdings_json' in available else ", NULL"

@@ -53,7 +53,7 @@ def _load(kind, read):
     return value, (perf_counter() - started) * 1000, None
 
 
-def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stamp, error=None):
+def _positions(kind, rows, *, exited=(), excluded=(), value=lambda row: row.get("mv"), stamp, error=None):
     if rows is None:
         return {"kind": kind, "amount": None, "status": "unavailable", "reason": error or "unavailable"}
     included = [row for row in rows if not potential_fund_duplicate(row, excluded)]
@@ -61,12 +61,12 @@ def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stam
     dates = sorted(when for _, when in values if when)
     amount = sum((amount for amount, _ in values), Decimal(0)) if values or not included else None
     changes = []
-    for row in included:
+    for row in included + list(exited):
         change_value = row.get("today_pnl")
         if kind == "funds" and fund_currency(row.get("profile")) != "CNY":
             change_value = row.get("today_pnl_cny")
         when = asset_business_day(row.get("quote_as_of") if kind == "stocks" else row.get("nav_date"))
-        if not when or _amount(value(row)) is None or change_value is None:
+        if not when or change_value is None or (kind == "stocks" and _amount(value(row)) is None):
             continue
         try:
             change = Decimal(str(change_value))
@@ -74,12 +74,15 @@ def _positions(kind, rows, *, excluded=(), value=lambda row: row.get("mv"), stam
             continue
         if change.is_finite():
             changes.append((when, change))
+    anomalies = sum(bool(row.get("quote_anomaly")) for row in included)
     latest = max((when for when, _ in changes), default=None)
     latest_changes = [change for when, change in changes if when == latest]
     return {
         "kind": kind, "amount": amount, "status": "complete" if len(values) == len(included) else "partial",
         "position_count": len(rows), "valued_count": len(values), "excluded_count": len(rows) - len(included),
         "dated_count": len(dates), "as_of_from": dates[0] if dates else None, "as_of_to": dates[-1] if dates else None,
+        **({"anomaly_count": anomalies} if anomalies else {}),
+        **({"daily_pnl_position_count": len(included) + len(exited)} if exited else {}),
         **({"daily_pnl": f"{sum(latest_changes, Decimal(0)):.2f}", "daily_pnl_on": latest,
             "daily_pnl_count": len(latest_changes)} if latest_changes else {}),
     }
@@ -98,9 +101,7 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
     today = datetime.now(TZ).date().isoformat()
     readers = {
         "stocks": lambda: read_stocks()["holdings"],
-        "funds": lambda: [
-            row for row in read_funds()["holdings"] if (_amount(row.get("shares")) or Decimal(0)) > 0
-        ],
+        "funds": lambda: read_funds()["holdings"],
         "cash": lambda: _cash(today),
     }
     reads = {}
@@ -128,6 +129,10 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
             results[kind] = None, elapsed, "timeout"
     stocks, stock_ms, stock_error = results["stocks"]
     funds, fund_ms, fund_error = results["funds"]
+    exited = [row for row in funds or () if _amount(row.get("shares")) == 0
+              and (row.get("today_pnl") is not None or row.get("today_pnl_cny") is not None)]
+    if funds is not None:
+        funds = [row for row in funds if (_amount(row.get("shares")) or Decimal(0)) > 0]
     cash, cash_ms, cash_error = results["cash"]
     cash = cash or {}
     if timings is not None:
@@ -143,7 +148,7 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
         ),
         _positions(
             "funds", funds, stamp=lambda row: row.get("nav_date"), error=fund_error,
-            value=market_value_cny,
+            value=market_value_cny, exited=exited,
         ),
         {
             "kind": "cash", "amount": cash_amount, "status": "complete" if cash_amount is not None and cash_date else "unavailable",

@@ -155,16 +155,23 @@ def stock_price_fields(holding, value, previous_close=None):
 
 
 def holding_valuation(holding, quote, saved, snap_date):
+    from portfolio.portfolio_snapshot import _resolve_price
+
     quote = quote or {}
     previous_close = quote.get("last_close") or quote.get("prev_close")
     live = stock_price_fields(holding, quote.get("price"), previous_close)
-    if live:
+    previous = _finite_decimal((saved or {}).get("price"))
+    _, _, anomaly = _resolve_price(quote.get("price"), float(previous or 0), 0)
+    warning = {"quote_anomaly": True} if anomaly else {}
+    if live and not anomaly:
         return live | {"valuation_basis": "quote", "quote_as_of": portfolio_quote_time(quote)}
-    if saved and _finite_decimal(holding.get("quantity")) == _finite_decimal(saved.get("qty")):
-        fallback = stock_price_fields(holding, saved.get("price"))
+    if saved and snap_date:
+        fallback = stock_price_fields(holding, previous)
+        if fallback and _finite_decimal(holding.get("quantity")) == _finite_decimal(saved.get("qty")):
+            return warning | fallback | {"valuation_basis": "snapshot", "valuation_date": snap_date}
         if fallback:
-            return fallback | {"valuation_basis": "snapshot", "valuation_date": snap_date}
-    return {}
+            return warning | {"estimated_mv": fallback["mv"], "estimate_date": snap_date}
+    return warning
 
 
 def current_stock_valuation(holdings):
@@ -282,13 +289,22 @@ def trade(trade_id: int):
     result = fields(row, TRADE_FIELDS + ("source", "note"))
     if row.get("trade_type") == "卖出":
         result["profit_loss"] = row.get("profit_loss")
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        fees = [_finite_decimal(extra.get(key) if row.get(key) in (None, "") else row[key])
+                for key in ("commission", "tax")]
+        if result["profit_loss"] is None and all(fee is not None and fee >= 0 for fee in fees):
+            from portfolio.realized_pnl import realized_profit
+            estimate = realized_profit(row)
+            if estimate is not None:
+                result.update(profit_loss=estimate, profit_loss_estimated=True)
     return result
 
 
 @router.get("/snapshots")
 def snapshots():
     from portfolio.portfolio_snapshot import get_snapshots
-    columns = ("snap_date", "total_mv", "total_cost", "pnl_pct", "n_stocks", "daily_mv_change")
+    columns = ("snap_date", "total_mv", "total_cost", "pnl_pct", "n_stocks", "daily_mv_change",
+               "quote_count", "fallback_count", "anomaly_count")
     return {"currency": "CNY", "records": [fields(row, columns) for row in get_snapshots(limit=365, prepare=False)]}
 
 
@@ -314,6 +330,9 @@ def funds():
         snapshot = holdings_snapshot()
     result = fields(snapshot, ("as_of", "total_count", "fresh_count", "valuation_count", "confirmed_daily_pnl"))
     result["currency"] = "CNY"
+    known = [v for row in snapshot["holdings"] if (v := _finite_decimal(row.get("mv_cny"))) is not None]
+    result["known_mv"] = sum(known, Decimal(0)) if known else None
+    result["currency_subtotals"] = snapshot.get("currency_subtotals", {})
     result["total_mv"] = snapshot["total_mv"] if snapshot["valuation_count"] else None
     columns = ("code", "name", "currency", "mv_cny", "today_pnl_cny", "shares", "cost_nav", "cost", "nav", "nav_date", "mv", "today_pnl",
                "pnl", "pnl_pct", "state", "unknown_cost_history", "unit_nav_kind",
