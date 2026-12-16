@@ -110,3 +110,25 @@ def test_browser_projection_preserves_unknown_returns_and_full_route(monkeypatch
     assert small["experiments"] == [{"trial_id": "trial", "evidence": {}}]
     assert small["capsule"] == {"capsule_id": "abc"}
     assert client.get("/api/research/decision-loop").json() == dashboard
+
+
+def test_late_proof_rechecks_closed_formal_book_without_replaying_money(store):
+    first, second = "2026-09-01", "2026-09-02"
+    ledger = mark_ledger(empty_ledger(), trade_date=first, prices={},
+                         corporate_actions_complete=False, missing_action_symbols=["600001"])
+    ledger = mark_ledger(ledger, trade_date=second, prices={}, corporate_actions_complete=True)
+    with store.connect() as conn:
+        conn.execute("INSERT INTO research_model_portfolios VALUES (?,?,?)", ("top5", json.dumps(ledger), second))
+    archive = SettlementEvidence(store)
+    archive.repo.once("corporate_coverage", first + ":600001", {
+        "symbol": "600001", "start": first, "end": first, "status": "EMPTY",
+        "pagination_complete": True, "source_evidence": "fixture", "events": [],
+        "scope": ["dividends", "splits", "rights", "reorganizations", "delistings"],
+        "observed_at": second + "T10:00:00+08:00"})
+    result = ModelPortfolios(store).advance({}, now=second+"T16:00:00+08:00", report_existing_formal=True)
+    assert result["top5"]["status"] == "verified"
+    with store.connect() as conn:
+        saved = json.loads(conn.execute("SELECT payload FROM research_model_portfolios").fetchone()[0])
+    assert saved["cash"] == ledger["cash"] and saved["fees"] == ledger["fees"]
+    assert saved["marks"][0]["late_empty_action_evidence"]["600001"]["revision"] == 1
+    assert saved["marks"][1]["data_class"] == "reconstructed_history"

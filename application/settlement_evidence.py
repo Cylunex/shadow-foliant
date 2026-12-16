@@ -155,16 +155,21 @@ class SettlementEvidence:
         examined = set()
         plan = self._recovery_plan(through_day, [baseline] if baseline else None)
         initial = {item.day for item in plan.values()}
+        # Prioritize formal books, then a due cohort before unrelated research backlogs.
+        cohort_examined = False
         for _ in range(10):
             remaining = {item.day for item in plan.values()} - examined
             formal = {item.day for book, item in plan.items() if book in FORMAL_BOOKS}
-            candidates = (formal & remaining or initial & remaining or remaining)
+            cohort_days = historical - examined if cohorts is not None and not baseline else set()
+            candidates = (formal & remaining or (cohort_days if not cohort_examined else set())
+                          or initial & remaining or remaining)
             if not candidates and not baseline:
                 candidates = historical - examined
             if not candidates:
                 break
             day = min(candidates)
             examined.add(day)
+            cohort_examined |= day in cohort_days
             due = {book: item for book, item in plan.items() if item.day == day}
             held = {s for item in due.values() for s in item.held}
             # Independent cohorts also need execution facts. Mark-only positions

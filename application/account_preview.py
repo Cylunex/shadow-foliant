@@ -179,8 +179,21 @@ def account_books(days=30):
                    "period_partial_fund_days": sum(r.get("fund_pending_count", 0) > 0 for r in period),
                    "win_rate": round(sum(p > 0 for p in pnls) / len(pnls) * 100, 1),
                    "best_day": float(max(pnls)), "worst_day": float(min(pnls))}
+        summary["as_of"] = latest["snap_date"]
+        summary["mtd_days"] = len(month_rows)
+        summary["mtd_status"] = "partial" if summary["mtd_partial_fund_days"] else "complete"
+        summary["period_status"] = "partial" if summary["period_partial_fund_days"] else "complete"
+        summary["partial_metrics"] = (["mtd_pnl"] if summary["mtd_partial_fund_days"] else []) + (
+            ["period_pnl", "win_rate", "best_day", "worst_day"] if summary["period_partial_fund_days"] else [])
+        summary["oldest_partial_day"] = next((r["snap_date"] for r in rows
+                                               if r.get("fund_pending_count", 0) and r['snap_date'] >= min(period[0]['snap_date'], month_rows[0]['snap_date'])), None)
+    warning = "证券子账户收盘口径，未包括全账户现金存取，不与模型账本相加"
+    if summary.get("partial_metrics"):
+        warning += (f"。截至{latest['snap_date']}，当日基金已更新{latest.get('fund_fresh_count', 0)}/"
+                    f"{latest.get('fund_total_count', 0)}，月内{summary['mtd_partial_fund_days']}天、"
+                    f"区间{summary['period_partial_fund_days']}天缺更，标记的统计仅含已更新部分")
     return {"schema_version": "account-books-v1", "scope": "securities_only",
             "summary": summary, "series": rows[-days:], "snapshot_id": payload_hash(rows),
             "metric_version": "existing-watermarked-account-v1",
             "full_account_reconciliation": "unavailable_without_broker_cash_events",
-            "warning": "证券子账户收盘口径；不等于含现金存取的全账户收益，不与模型账本相加"}
+            "warning": warning}

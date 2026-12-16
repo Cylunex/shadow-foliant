@@ -324,6 +324,7 @@ def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, An
             "quote_time_source": stamp_source,
             "quote_provider": quote.get("source") if isinstance(quote, dict) else None,
             "tradeable": quote.get("tradeable") is True if isinstance(quote, dict) else False,
+            "trading_blocked": quote.get("tradeable") is False or quote.get("suspended") is True,
             "quote_adjustment": str(quote.get("adjustment_basis") or "") if isinstance(quote, dict) else "",
             "quote_age_minutes": round(age_minutes, 2),
             "freshness": freshness,
@@ -455,6 +456,14 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
             f"qfq 日线截至 {(formal.get('metadata') or {}).get('market_as_of') or '未知'}"
         )
         plan["plan_as_of"] = (formal.get("metadata") or {}).get("market_as_of")
+        if plan.get("available") and not frame.empty:
+            # Only the frozen qfq panel or a verified warmed qfq series reaches here.
+            if basis == "formal_manifest_qfq" or frame.attrs.get("adjustment") == "qfq":
+                plan["adjustment_basis"] = "qfq"
+            # A plan built for today's formal run expires at that session's close.
+            session = str(formal.get("selection_date") or "")[:10]
+            if session and not plan.get("valid_until"):
+                plan["valid_until"] = f"{session}T15:00:00+08:00"
         plans[symbol] = plan
 
 
@@ -599,6 +608,7 @@ def _event_label(event: dict[str, Any], snapshot: dict[str, Any]) -> str:
 def _critical_stop_policy(
     rows: list[dict[str, Any]], previous: dict[str, Any],
     now: datetime, formal: dict[str, Any] | None = None,
+    *, retryable: list | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Alert only for a newly crossed, executable hard stop; seed old risk silently.
 
@@ -681,7 +691,7 @@ def _critical_stop_policy(
                 and (_finite(row.get("sellable_quantity")) or 0) > 0
                 and row.get("sellability_source") == "broker"
                 and str(row.get("sellability_as_of") or "")[:10] == now.date().isoformat()
-                and row.get("tradeable") is True
+                and row.get("tradeable") is True and not row.get("trading_blocked")
             )
             hard_stop = (row.get("action") == "sell"
                          and row.get("decision_source") == "hard_risk")
@@ -702,6 +712,12 @@ def _critical_stop_policy(
                 old["episode"] = episode
             else:
                 silent["old_or_active_risk"] += 1
+                if retryable is not None and was_active and old.get("episode"):
+                    epoch, episode = old["epoch"], old["episode"]
+                    retryable.append({"symbol": symbol, "trigger_type": "hard_risk_stop",
+                                      "final_action": "sell", "level": "critical", "item": row,
+                                      "episode": episode, "epoch": epoch, "retry": True,
+                                      "idempotency_key": f"critical-stop:{symbol}:{epoch}:sell:{episode}"})
             old["active"] = True
             old["armed"] = False
             old["recovery_count"] = 0
@@ -727,7 +743,14 @@ def _critical_stop_policy(
             old["last_recovery_quote_as_of"] = None
             silent["no_hard_stop"] += 1
         states[symbol] = old
+    from application.scheduled_snapshot import _critical_input_gaps
+    gaps = {row["symbol"]: [key for key, count in _critical_input_gaps([row], now).items() if count]
+            for row in rows}
+    blocked = any(gaps.values()) or silent["plan_or_price_basis_unverified"] or silent["unverified_inputs"]
     policy = {
+        "input_gaps": gaps,
+        "input_gap_counts": _critical_input_gaps(rows, now),
+        "eligible_symbols": [event["symbol"] for event in eligible],
         "version": CRITICAL_POLICY_VERSION,
         "mode": "critical_only",
         "active_level": ("critical" if verified_count else
@@ -735,9 +758,8 @@ def _critical_stop_policy(
                          "unverified" if silent["plan_or_price_basis_unverified"]
                          or silent["unverified_inputs"] else "none"),
         "delivery_gate": (
-            "disabled_missing_authoritative_inputs"
-            if silent["plan_or_price_basis_unverified"]
-            or silent["sellability_or_trading_unverified"] else "ready"
+            "partial" if eligible and blocked else
+            "disabled_missing_authoritative_inputs" if blocked else "ready"
         ),
         "active_hard_stop_count": active_count,
         "eligible_new_event_count": len(eligible),
@@ -1005,6 +1027,8 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
     pool, plans = named["monitor_pool"], named["plans"]
     stale_minutes = max(1, int(os.getenv("INTRADAY_QUOTE_STALE_MINUTES", "8")))
     quality = assess_quotes(pool, quotes, current, stale_minutes=stale_minutes)
+    from application.alert_inputs import bind_execution_evidence
+    quality["execution_evidence"] = bind_execution_evidence(pool, quality["items"], formal.get("run_id"), current)
     plan_missing = [row["symbol"] for row in pool if not (plans.get(row["symbol"]) or {}).get("available")]
     quality["plan_requested"] = len(pool)
     quality["plan_available"] = len(pool) - len(plan_missing)
@@ -1197,9 +1221,10 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
                 > event_priority.get(by_symbol[symbol]["trigger_type"], 0)):
             by_symbol[symbol] = event
     events = list(by_symbol.values())
+    retryable = []
     critical_policy, critical_events = _critical_stop_policy(
         [decisions[row["symbol"]] for row in pool if "holding" in row.get("sources", [])],
-        previous, current, formal,
+        previous, current, formal, retryable=retryable,
     )
     snapshot = {
         "version": VERSION,
@@ -1250,21 +1275,24 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
         snapshot["losna_review"] = latest_review(snapshot.get("selection_run_id"), now=current)
     except Exception:
         snapshot["losna_review"] = {}
+    from application.critical_alerts import prepare_history
+    sends = prepare_history(snapshot, previous, critical_events, retryable, enabled=notify_changes)
     snapshot_saver(SNAPSHOT_KEY, snapshot)
 
-    if notify_changes and critical_events:
-        for event in critical_events:
+    if sends:
+        for event, receipt in sends:
             title, body = format_critical_alert(event, snapshot)
             try:
                 if notify_fn is not None:
-                    notify_fn(title, body)
+                    result = notify_fn(title, body)
                 else:
                     from notify.notification_router import send
-                    send("alert", title, body,
+                    result = send("alert", title, body,
                          source="jobs.intraday_decision_monitor",
                          idempotency_key=event["idempotency_key"],
                          critical_event={
                              "policy_version": CRITICAL_POLICY_VERSION,
+                             "retry_of": event.get("retry_of"),
                              "level": event["level"],
                              "trigger_type": event["trigger_type"],
                              "final_action": event["final_action"],
@@ -1272,8 +1300,12 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
                              "episode": event["episode"],
                              "epoch": event["epoch"],
                          })
+                status = getattr(result, "delivery_outcomes", {}).get("qq")
+                receipt["message_id"] = getattr(result, "message_id", None)
+                receipt["status"] = status if status in {"accepted", "failed"} else "unknown"
             except Exception:
                 LOGGER.exception("critical intraday notification failed")
+        snapshot_saver(SNAPSHOT_KEY, snapshot)
     return snapshot
 
 

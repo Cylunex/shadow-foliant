@@ -9,6 +9,13 @@ description: 查询股票成交、持仓收益、行情研究、选股和基金�
 
 ## 入口
 
+已接入 Losna 的操作端优先使用常驻服务相同运行配置的 `personal-operator`。用 `foliant.probe` 验收四项业务读取，再用 `foliant.read` 查询。严禁从历史命令抄用其他运行环境的解释器。以下直接 Python 命令供具备完整独立运行环境的开发者使用。
+
+- `portfolio.daily-pnl` 同时报截至日、基金已更新数与总数、月内和区间缺更天数。对 `partial_metrics` 中的统计明确标注仅含已更新部分。用 `fund.pnl-gaps` 查缺项与上次回补。
+- `strategy.evidence` 不传参数，按 `top5`、`source:formal` 选择模型账。分别读取 pending_order_windows、pending_targets、first_action_gap 和 period_performance。任务的 waiting_books 是全局账本数。参考净值和未核验区间不作扣费收益或调参依据。
+- `portfolio.alerts` 传 trade_date，可加 symbol 或 event_key。按单条事件和尝试查历史，普通触线、关键通知、渠道接受和已读分别说明。旧快照缺回执时保留未知，勿用当日汇总或定时报表推断其他时点。
+
+
 Losna 中调用 `foliant_skill`：`action=catalog` 按需查看命令名，`action=describe` 配合 `name` 读取参数和本 skill；`action=call` 配合 `name`、`arguments` 执行。聊天直接提供查询；明确的录入和调整通过 `companion_work` 的通用工作完成，工作中使用同一个工具。
 
 其他受信任的本机 Agent 使用 Foliant Python 环境执行：

@@ -57,6 +57,10 @@ register('trades.receipt', '按 batch_id 或原 idempotency_key 之一查询当�
          idempotency_key=(Key, Field(default_factory=lambda: None)))
 register('portfolio.summary', '真实持仓、数量与成本；不是券商可卖余额。', '$portfolio.summary')
 register('portfolio.intraday', '今日已持久化的持仓、正式 TOP5/TOP15 与行情质量，不重新分析。', '$portfolio.intraday_decision')
+register('portfolio.alerts', '按上海交易日、代码或事件键核对触线、关键条件、渠道回执。渠道接受不代表已读。',
+         'application.critical_alerts:notification_history',
+         trade_date=(Annotated[str, Field(pattern=r'^\d{4}-\d{2}-\d{2}$')], ...),
+         symbol=(Code | Literal[''], ''), event_key=(Text, ''))
 register('portfolio.performance', '组合 TWR、XIRR、回撤与盈亏归因，读取已有净值和成交。', 'performance:summary')
 register('portfolio.daily-pnl', '按收盘口径查看每日、当月及区间盈亏，区分真实账本与预览。', 'application.account_preview:account_books', days=(Days, 30))
 register('portfolio.curve', '股票组合净值快照曲线。', 'portfolio_snapshot:get_snapshots', limit=(Limit, 90))
@@ -102,6 +106,7 @@ register('strategy.evidence', '研究实验、模型账本与成熟度，不自�
 register('tasks.list', '任务计划、开关、最近运行。', '@list_tasks')
 register('tasks.runs', '已提交任务的运行记录。', 'jobs.task_control:list_task_runs', task_name=(Text, ''), limit=(Limit, 30))
 register('tasks.status', '任务终态和结果；queued/running 不等于完成。', 'jobs.task_control:get_task_run', run_id=(Text, ...))
+register('fund.pnl-gaps', '按日期查看基金缺更、净值来源、持仓依据和回补条件，只读。', 'portfolio.daily_pnl:fund_gap_report', days=(Days, 90))
 register('fund.holdings', '基金账本持仓。', 'fund_db:get_holdings')
 register('fund.transactions', '基金已记录申赎流水。', 'fund_db:get_transactions', code=(Code | None, None))
 register('fund.plans', '基金定投计划。', 'fund_db:get_plans', only_enabled=(bool, False))

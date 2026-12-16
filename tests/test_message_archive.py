@@ -426,3 +426,40 @@ def test_legacy_dingtalk_route_archives_qq_gateway_timeout_without_fallback(tmp_
     assert delivery.get("gateway_request_id") == (None if transport_timeout else request_id)
     assert delivery["status"] == "unknown"
     assert delivery["http_status"] == (None if transport_timeout else 504)
+
+
+def test_critical_retry_checks_failed_delivery_and_preserves_original(tmp_path, monkeypatch):
+    from application.critical_alerts import archive_receipts, SOURCE
+    from jobs.intraday_decision_monitor import CRITICAL_POLICY_VERSION, format_critical_alert
+    from test_critical_notification_policy import row, TZ
+    svc, _ = service(tmp_path)
+    monkeypatch.setattr("data.research_store.ResearchStore", lambda **_: svc.store)
+    monkeypatch.setattr(notification_router, "archive_action", lambda action, body: (
+        svc.prepare(**body) if action == "prepare" else
+        {"started": svc.start(body["delivery_id"])} if action == "start" else
+        {"recorded": svc.finish(**body)}))
+    calls = []
+    def channel(title, content):
+        calls.append(content)
+        return (False, "HTTP 503") if len(calls) == 1 else (True, "HTTP 200")
+    monkeypatch.setitem(notification_router.CHANNELS, "qq", channel)
+    event = {"policy_version": CRITICAL_POLICY_VERSION, "level": "critical",
+             "trigger_type": "hard_risk_stop", "final_action": "sell",
+             "symbol": "600001", "epoch": "a" * 12, "episode": 1}
+    key = "critical-stop:600001:aaaaaaaaaaaa:sell:1"
+    holding = row(datetime(2026, 10, 9, 10, 5, tzinfo=TZ), price=8.9)
+    title, content = format_critical_alert(dict(event, item=holding), {"holdings": [holding]})
+    def send(**extra):
+        return notification_router.send("alert", title, content, source=SOURCE,
+            idempotency_key=key, critical_event={**event, **extra})
+    send()
+    first = archive_receipts([key])[key]
+    assert first["status"] == "failed"
+    send(retry_of="unrelated")
+    assert len(calls) == 1
+    send(retry_of=first["delivery_id"])
+    send(retry_of=first["delivery_id"])
+    rows = archive_receipts([key, key + ":retry1"])
+    assert len(calls) == 2 and rows[key]["status"] == "failed"
+    assert rows[key + ":retry1"]["status"] == "accepted"
+    assert rows[key + ":retry1"]["retry_of"] == first["delivery_id"]

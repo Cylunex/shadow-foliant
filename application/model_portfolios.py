@@ -49,6 +49,49 @@ def _visible_fact(fact, symbol, day, cutoff):
     return observed.date().isoformat() == day
 
 
+def reconcile_empty_actions(ledger, coverage, cutoff):
+    """Only an audited absence of actions can be repaired without replaying balances."""
+    from data.corporate_actions import coverage_complete
+    outstanding = set(ledger.get("unverified_action_dates") or [])
+    if not outstanding or not ledger.get("paired_initial_verified", True):
+        return []
+    repaired = []
+    for mark in ledger["marks"]:
+        day = mark["trade_date"]
+        symbols = mark.get("missing_action_symbols")
+        if day not in outstanding or not symbols or day >= cutoff.date().isoformat():
+            continue
+        proof = {}
+        for symbol in symbols:
+            receipt = coverage.get(f"{day}:{symbol}") or {}
+            observed = shanghai_instant(receipt.get("observed_at"))
+            if (not observed or observed > cutoff or last_closed_day(observed).isoformat() < day
+                    or receipt.get("status") != "EMPTY" or receipt.get("events") != []
+                    or receipt.get("corporate_actions_complete") is False
+                    or not coverage_complete(receipt, symbol=symbol, day=day, events=[])):
+                break
+            proof[symbol] = {"revision": receipt.get("revision"), "hash": payload_hash(receipt)}
+        else:
+            mark["late_empty_action_evidence"] = proof
+            mark["missing_action_symbols"] = []
+            outstanding.remove(day)
+            repaired.append(day)
+    if repaired:
+        ledger["unverified_action_dates"] = sorted(outstanding)
+        for mark in ledger["marks"]:
+            if mark["trade_date"] < min(repaired):
+                continue
+            # Late evidence never becomes point-in-time promotion evidence.
+            mark["data_class"] = "reconstructed_history"
+            if not outstanding or mark["trade_date"] < min(outstanding):
+                mark["corporate_actions_complete"] = True
+                if mark.get("net_asset_value") is not None and not mark.get("missing_prices"):
+                    mark["status"] = "verified"
+        ledger["revision"] += 1
+        ledger["state_hash"] = payload_hash({k: v for k, v in ledger.items() if k != "state_hash"})
+    return repaired
+
+
 class ModelPortfolios:
     def __init__(self, store):
         self.store = store
@@ -183,6 +226,20 @@ class ModelPortfolios:
                         tuple(selected or ()))
             for baseline, raw in cur.fetchall():
                 ledger = json.loads(raw)
+                if report_existing_formal and baseline in FORMAL_BOOKS and ledger.get("unverified_action_dates"):
+                    from data.reliability_store import ReliabilityStore
+                    gaps = set(ledger["unverified_action_dates"])
+                    ids = [f"{mark['trade_date']}:{symbol}" for mark in ledger["marks"]
+                           if mark["trade_date"] in gaps for symbol in mark.get("missing_action_symbols") or []]
+                    repo = ReliabilityStore(self.store)
+                    coverage = repo.get_many("corporate_coverage", ids)
+                    # Some verified feeds store coverage with the original execution receipt.
+                    for key, fact in repo.get_many("execution_fact", set(ids) - coverage.keys()).items():
+                        if fact.get("corporate_actions_complete") and not fact.get("corporate_actions"):
+                            coverage[key] = fact.get("corporate_coverage")
+                    if reconcile_empty_actions(ledger, coverage, cutoff):
+                        cur.execute("UPDATE research_model_portfolios SET payload=?,updated_at=? WHERE baseline=?",
+                                    (json.dumps(ledger), updated, baseline))
                 if baseline.startswith("policyarm:") and len(ledger["marks"]) >= 120:
                     continue
                 if ledger["marks"] and ledger["marks"][-1]["trade_date"] >= day:

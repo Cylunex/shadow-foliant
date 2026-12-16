@@ -525,3 +525,35 @@ def test_unknown_cash_blocks_add_but_not_conservative_reduction(capsule):
     assert "cash_unknown" in plan["blockers"]
     assert reduction["actions"] and reduction["feasible"] is True
     assert addition["actions"] == [] and addition["feasible"] is False
+
+
+def test_order_windows_separate_not_due_backfill_and_unknown_calendar():
+    from application.decision_loop import pending_order_windows
+    from datetime import datetime
+    orders = [("top5", {"published_at": day, "recording_mode": mode}) for day, mode in [
+        ("2026-01-01", "contemporaneous"), ("2026-01-02", "contemporaneous"),
+        ("2026-01-02", "backfilled"), ("2026-01-05", "contemporaneous")]]
+    rows = pending_order_windows(orders, ["2026-01-02", "2026-01-05"],
+                                 datetime.fromisoformat("2026-01-02T12:00:00+08:00"))["top5"]
+    assert {r["phase"]: r["count"] for r in rows} == {
+        "due": 1, "not_due": 1, "not_forward": 1, "calendar_unresolved": 1}
+
+
+def test_only_full_empty_action_proof_can_clear_legacy_chain():
+    from datetime import datetime
+    from analysis.model_ledger import empty_ledger, mark_ledger
+    from application.model_portfolios import reconcile_empty_actions
+    ledger = mark_ledger(empty_ledger(), trade_date="2026-01-02", prices={},
+                         corporate_actions_complete=False, missing_action_symbols=["600001"])
+    ledger = mark_ledger(ledger, trade_date="2026-01-05", prices={}, corporate_actions_complete=True)
+    receipt = {"symbol": "600001", "start": "2026-01-02", "end": "2026-01-02", "events": [],
+               "observed_at": "2026-01-05T16:00:00+08:00", "pagination_complete": True,
+               "source_evidence": "test", "scope": ["dividends"], "status": "EMPTY"}
+    cutoff = datetime.fromisoformat("2026-01-06T16:00:00+08:00")
+    coverage = {"2026-01-02:600001": receipt}
+    assert not reconcile_empty_actions(ledger, coverage, cutoff)
+    receipt["scope"] += ["splits", "rights", "reorganizations", "delistings"]
+    assert not reconcile_empty_actions(ledger, coverage, datetime.fromisoformat("2026-01-05T15:00:00+08:00"))
+    assert reconcile_empty_actions(ledger, coverage, cutoff) == ["2026-01-02"]
+    assert not reconcile_empty_actions(ledger, coverage, cutoff)
+    assert all(m["status"] == "verified" and m["data_class"] == "reconstructed_history" for m in ledger["marks"])

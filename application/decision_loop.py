@@ -21,6 +21,29 @@ def _decode(value):
     return value if isinstance(value, (dict, list)) else json.loads(value)
 
 
+def pending_order_windows(rows, calendar, now):
+    """Order cohorts and portfolio targets have different clocks and cardinalities."""
+    from application.model_portfolios import market_time, target_execution_at
+    grouped = {}
+    for baseline, raw in rows:
+        order = _decode(raw)
+        mode = order.get("recording_mode") or "unknown"
+        try:
+            stamp = target_execution_at(order, calendar)
+            execution = market_time(stamp) if stamp else None
+        except (KeyError, ValueError, TypeError):
+            execution = None
+        phase = ("not_forward" if mode != "contemporaneous" else
+                 "calendar_unresolved" if not execution else "due" if execution <= now else "not_due")
+        key = (baseline, mode, execution.date().isoformat() if execution else "", phase)
+        grouped[key] = grouped.get(key, 0) + 1
+    result = {}
+    for (baseline, mode, day, phase), count in sorted(grouped.items()):
+        result.setdefault(baseline, []).append({"recording_mode": mode, "execution_day": day or None,
+                                                "phase": phase, "count": count})
+    return result
+
+
 class DecisionLoopService:
     def __init__(self, store=None):
         if store is None:
@@ -535,6 +558,10 @@ class DecisionLoopService:
             reservation = cur.fetchone()
             cur.execute("SELECT trade_date FROM research_trade_calendar ORDER BY trade_date")
             calendar = [str(row[0]) for row in cur.fetchall()]
+            from application.model_portfolios import FORMAL_BOOKS
+            cur.execute("SELECT baseline,payload FROM research_model_orders WHERE state='pending' "
+                        "AND baseline IN (?,?)", FORMAL_BOOKS)
+            windows = pending_order_windows(cur.fetchall(), calendar, now)
             cur.execute("SELECT baseline,target_id,payload FROM research_model_targets WHERE state='pending'")
             pending = {}
             for baseline, target_id, raw in cur.fetchall():
@@ -570,6 +597,12 @@ class DecisionLoopService:
                     latest.update(net_return_pct=None, nav_max_drawdown_pct=None)
                 model_books.append({"baseline": baseline, "revision": ledger["revision"],
                                     "latest": latest, "period_performance": performance, "blocker": blocker,
+                                    **({"pending_order_windows": windows.get(baseline, []),
+                                        "first_action_gap": (latest or {}).get("first_unverified_action"),
+                                        "pending_order_count": sum(w["count"] for w in windows.get(baseline, [])),
+                                        "due_forward_order_count": sum(w["count"] for w in windows.get(baseline, [])
+                                                                       if w["phase"] == "due")}
+                                       if baseline in FORMAL_BOOKS else {}),
                                     "pending_targets": {key: counts.get(key, 0)
                                                         for key in ("due", "not_due", "calendar_unresolved")},
                                     "fees_paid": ledger["fees"], "mark_count": len(ledger["marks"])})

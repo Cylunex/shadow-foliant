@@ -90,7 +90,7 @@ def _init_db_once():
 
 
 def calculate_fund_pnl(holdings: List[Dict], nav_cache: Dict[str, Dict],
-                       snap_date: str) -> Dict:
+                       snap_date: str, *, gaps=None) -> Dict:
     """按份额×净值差精算；滞后净值只计市值，不冒充当日收益。"""
     from fund.fund_contracts import daily_result
     from fund.fund_currency import daily_cny, to_cny
@@ -104,6 +104,16 @@ def calculate_fund_pnl(holdings: List[Dict], nav_cache: Dict[str, Dict],
         r=daily_result(h,nav_cache.get(code,{}),snap_date,transactions)
         mv = to_cny(r['mv'], h.get('profile'), r['nav_date'])
         pnl, opening = daily_cny(r, nav_cache.get(code, {}), h.get('profile'))
+        if pnl is None and gaps is not None:
+            nav = nav_cache.get(code) or {}
+            reason = ("fx_unavailable" if r["today_pnl"] is not None else
+                      "missing_nav" if not nav.get("unit_nav") else
+                      "nav_date_mismatch" if nav.get("nav_date") != snap_date else
+                      "missing_previous_nav" if not nav.get("prev_nav") else
+                      "corporate_actions" if nav.get("actions_status") in ("partial", "unknown", "error")
+                      else "cashflow_or_income_unverified")
+            gaps.append({"code": code, "reason": reason, "nav_date": nav.get("nav_date"),
+                         "source": nav.get("source"), "actions_status": nav.get("actions_status")})
         if mv is not None:
             valued_count += 1
             fund_mv += mv
@@ -313,25 +323,104 @@ def upsert_fund_pnl(snap_date: str, fund_count: int, fund_mv: float,
         conn.close()
 
 
+def retry_historical_nav(queue, deadline, *, limit=4):
+    """Rotate missing historical codes independently from today's holdings and budget."""
+    import time
+    import fund_data
+    import fund_db
+    from fund.fund_ledger import save
+    if not queue:
+        return
+    state = queue[0]
+    pending = state.get("pending", [])
+    if not pending:
+        return
+    index = int(state.get("offset", 0)) % len(pending)
+    attempts = []
+    for entry in (pending[index:] + pending[:index])[:limit]:
+        if time.monotonic() >= deadline:
+            break
+        code, day = entry["code"], entry["date"]
+        status = "source_unavailable"
+        try:
+            df = fund_data.get_nav_history(code, require_date=day)
+            if df is not None and not df.empty:
+                status = "date_missing"
+                if df["date"].astype(str).str[:10].eq(day).any():
+                    status = "awaiting_evidence"
+                    if df.attrs.get("actions_status") == "ready":
+                        fund_db.save_nav(code, df, refresh_through=day)
+                        status = "refreshed"
+        except Exception as error:
+            status = type(error).__name__
+        attempts.append({"code": code, "date": day, "status": status})
+    if attempts:
+        save("pnl_retry", "queue", {**state, "attempts": attempts, "offset": (index + len(attempts)) % len(pending)})
+
+
 def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
-    """Refresh recent partial days only when dated books and verified NAVs agree."""
+    """Keep revisiting unresolved dated books after the normal NAV refresh window."""
+    from fund.fund_ledger import _save
+    report = _fund_review(before_date, 365, write=True)
+    candidates = {}
+    for row in report["days"]:
+        if row["status"] in {"updated", "awaiting_evidence"}:
+            for gap in row["gaps"]:
+                if gap["reason"] in {"missing_nav", "nav_date_mismatch", "missing_previous_nav", "corporate_actions"}:
+                    candidates.setdefault(gap["code"], {"code": gap["code"], "date": row["date"]})
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        state = _retry_state(cur)
+        if report["days"] or state:
+            _save(cur, "pnl_retry", "queue", {**state, "pending": list(candidates.values()),
+                                              "last_repaired": sorted(report["updated"]) or state.get("last_repaired", [])})
+            conn.commit()
+    finally:
+        conn.close()
+    return report["updated"]
+
+
+def _retry_state(cur):
+    import json
+    cur.execute("SELECT payload FROM fund_workspace WHERE kind='pnl_retry' AND item_key='queue'")
+    row = cur.fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def fund_gap_report(days=90):
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    until = datetime.now(ZoneInfo("Asia/Shanghai")).date() + timedelta(days=1)
+    report = _fund_review(until.isoformat(), days, write=False)
+    conn = _conn()
+    try:
+        report["last_reconciliation"] = _retry_state(conn.cursor())
+    finally:
+        conn.close()
+    return report
+
+
+def _fund_review(before_date, days, *, write):
     from datetime import date, timedelta
     import json
 
     from fund import fund_ledger
     import fund_db
 
-    init_db()
-    lower = (date.fromisoformat(before_date) - timedelta(days=fund_db.NAV_RECONCILIATION_DAYS)).isoformat()
+    if write:
+        init_db()
+    lower = (date.fromisoformat(before_date) - timedelta(days=days)).isoformat()
+    report = {"from": lower, "until": before_date, "days": [], "updated": {}}
     conn = _conn()
     try:
         cur = conn.cursor()
-        cur.execute("""SELECT p.snap_date,p.fund_total_count,b.payload
+        cur.execute("""SELECT p.snap_date,p.fund_total_count,b.payload,p.fund_fresh_count
                        FROM daily_pnl_snapshots p LEFT JOIN fund_workspace b
                          ON b.kind='pnl_basis' AND b.item_key=CAST(p.snap_date AS TEXT)
                        WHERE p.snap_date>=? AND p.snap_date<?
                          AND COALESCE(p.fund_fresh_count,0)<p.fund_total_count
-                       ORDER BY p.snap_date DESC""", (lower, before_date))
+                       ORDER BY p.snap_date ASC""", (lower, before_date))
         dates = cur.fetchall()
         profiles = {}
         if dates:
@@ -341,8 +430,11 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
         conn.close()
 
     books = {}
-    for day, total, captured in dates:
+    for day, total, captured, fresh in dates:
         day = str(day)[:10]
+        entry = {"date": day, "total": total, "fresh": fresh or 0,
+                 "basis": "snapshot" if captured else "dated_ledger", "gaps": [], "status": "missing_basis"}
+        report["days"].append(entry)
         if captured:
             holdings = json.loads(captured)["holdings"]
         else:
@@ -361,21 +453,31 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
                     item["day_transactions"].append(event)
             holdings = list(by_code.values())
         if holdings:
-            books[day] = total, holdings
+            books[day] = entry, holdings
 
     if not books:
-        return {}
+        return report
     codes = {day: [h["code"] for h in holdings] for day, (_, holdings) in books.items()}
     navs_by_day = fund_db.nav_pairs_by_date(codes)
-    updated = {}
-    for day, (total, holdings) in books.items():
+    for day, (entry, holdings) in books.items():
+        total = entry["total"]
         navs = navs_by_day[day]
         for h in holdings:
             h["profile"] = profiles.get(h["code"], {})
-        result = calculate_fund_pnl(holdings, navs, day)
-        if result["fund_total_count"] == total and upsert_fund_pnl(day, **result, only_improve=True):
-            updated[day] = result
-    return updated
+        result = calculate_fund_pnl(holdings, navs, day, gaps=entry["gaps"])
+        entry["available"] = result["fund_fresh_count"]
+        if result["fund_total_count"] != total:
+            entry["status"] = "basis_count_mismatch"
+        elif result["fund_fresh_count"] <= entry["fresh"]:
+            entry["status"] = "awaiting_evidence"
+        elif not write:
+            entry["status"] = "ready_to_update"
+        elif upsert_fund_pnl(day, **result, only_improve=True):
+            report["updated"][day] = result
+            entry["status"] = "updated"
+        else:
+            entry["status"] = "snapshot_changed"
+    return report
 
 
 def get_pnl(snap_date: str = None) -> Optional[Dict]:
@@ -457,7 +559,7 @@ def get_summary(days: int = 60) -> Dict:
     try:
         cur = conn.cursor()
         cur.execute(
-            """SELECT snap_date, total_daily_pnl, total_daily_pct, stock_mv, fund_mv
+            """SELECT snap_date, total_daily_pnl, total_daily_pct, stock_mv, fund_mv, fund_total_count, fund_fresh_count
                FROM daily_pnl_snapshots ORDER BY snap_date DESC LIMIT ?""",
             (max(days, 31),),
         )
@@ -475,6 +577,8 @@ def get_summary(days: int = 60) -> Dict:
     win = sum(1 for x in pnls if x > 0)
     return {
         "latest": latest,
+        "mtd_partial_fund_days": sum((r[5] or 0) > (r[6] or 0) for r in rows if str(r[0]).startswith(ym)),
+        "period_partial_fund_days": sum((r[5] or 0) > (r[6] or 0) for r in rows[:days]),
         "mtd_pnl": round(mtd, 2),
         "period_pnl": round(sum(pnls), 2),
         "period_days": len(pnls),

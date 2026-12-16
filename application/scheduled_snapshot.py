@@ -189,7 +189,7 @@ def _critical_input_gaps(rows: Any, now: datetime) -> dict[str, int]:
                 or row.get("sellability_source") != "broker"
                 or str(row.get("sellability_as_of") or "")[:10] != now.date().isoformat()):
             gaps["broker_sellable_quantity"] += 1
-        if row.get("tradeable") is not True:
+        if row.get("tradeable") is not True or row.get("trading_blocked"):
             gaps["verified_tradeability"] += 1
     return gaps
 

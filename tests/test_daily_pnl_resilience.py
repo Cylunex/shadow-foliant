@@ -188,3 +188,37 @@ def test_reconciles_late_nav_without_replacing_stock_pnl_or_using_future_nav(tmp
     daily_pnl.upsert_fund_pnl(day, 2, 200, 0, 0, fund_fresh_count=0, basis=basis)
     monkeypatch.setattr(fund_ledger, "read", lambda **_: None)
     assert daily_pnl.reconcile_fund_pnl("2026-11-20")[day]["fund_daily_pnl"] == 7.5
+
+    # A stale fund is repairable after the routine 35-day source refresh window.
+    report = daily_pnl._fund_review("2027-02-20", 365, write=False)
+    assert report["days"][0]["gaps"][0]["reason"] == "nav_date_mismatch"
+    assert report["days"][0]["basis"] == "snapshot"
+    assert account_books()["summary"]["period_status"] == "partial"
+    monkeypatch.setattr(fund_db, "nav_pairs_by_date", lambda dates: {
+        day: {code: {"unit_nav": 1.1, "prev_nav": 1.0, "nav_date": day} for code in dates[day]}})
+    assert daily_pnl.reconcile_fund_pnl("2027-02-20")[day]["fund_fresh_count"] == 2
+    summary = account_books()["summary"]
+    assert summary["partial_metrics"] == [] and summary["mtd_pnl"] == 22.5
+
+
+def test_historical_refresh_is_bounded_and_rotates_without_writing_incomplete_nav(monkeypatch):
+    import pandas as pd
+    import fund_data
+    import fund_db
+    from fund import fund_ledger
+    day = "2026-01-05"
+    queue = [{"pending": [{"code": code, "date": day} for code in ("000001", "000002")]}]
+    def fetch(code, require_date):
+        assert require_date == day
+        df = pd.DataFrame({"date": [day], "unit_nav": [1.2]})
+        df.attrs["actions_status"] = "ready" if code == "000002" else "unknown"
+        return df
+    save = mock.Mock()
+    monkeypatch.setattr(fund_data, "get_nav_history", fetch)
+    monkeypatch.setattr(fund_db, "save_nav", save)
+    monkeypatch.setattr(fund_ledger, "save", lambda kind, key, value: queue.__setitem__(0, value))
+    daily_pnl.retry_historical_nav(queue, float("inf"), limit=1)
+    assert queue[0]["offset"] == 1 and not save.called
+    daily_pnl.retry_historical_nav(queue, float("inf"), limit=1)
+    assert save.call_args.args[0] == "000002" and save.call_args.kwargs["refresh_through"] == day
+    assert queue[0]["offset"] == 0

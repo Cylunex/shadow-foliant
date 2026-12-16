@@ -521,6 +521,11 @@ def send(category: str, title: str, content: str,
         # route configuration must not create a second channel attempt.
         targets = ["qq"]
         fallback = None
+    retry_of = (critical_event or {}).get("retry_of")
+    if retry_of:
+        if not _certified_critical_event(source, idempotency_key, critical_event):
+            raise ValueError("invalid_critical_retry")
+        idempotency_key += ":retry1"
     source_run_id = source_run_id or os.getenv("FOLIANT_TASK_RUN_ID") or None
     # 即时消息统一去掉装饰和专业术语，并限制手机端长度；archive 长文保持完整。
     delivery_content = compact_notification(category, content) if compact else content
@@ -558,7 +563,7 @@ def send(category: str, title: str, content: str,
                 "channel": ch, "final_body": _submitted_body(ch, title, channel_content),
                 "idempotency_key": idempotency_key, "business_as_of": business_as_of,
                 "sensitivity": sensitivity, "planned_at": planned_at,
-                "fallback_from": fallback_from, "retry_of": None,
+                "fallback_from": fallback_from, "retry_of": retry_of,
                 **({"target_label": target_label} if target_label else {}),
             })
             results.message_id = prepared["message_id"]

@@ -234,6 +234,8 @@ def daily_decision_loop(store=None):
             "recovered_original_sessions": recovered,
             "reliability": reliability, "corporate_evidence": corporate,
             "model_books": model_books, "formal_nav": formal_nav,
+            "global_settlement": {"waiting_books": waiting_books, "oldest_pending_date": pending_day,
+                                  "pending_reason": pending_reason, "scope": "all_books"},
             "quality_report": cached_quality(service.store)}
 
 

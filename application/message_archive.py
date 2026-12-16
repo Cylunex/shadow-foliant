@@ -114,6 +114,17 @@ class MessageArchiveService:
         conn = self.store.connect()
         try:
             cur = conn.cursor()
+            if idempotency_key and idempotency_key.startswith("critical-stop:") and (
+                    retry_of or idempotency_key.endswith(":retry1")):
+                if not retry_of or not idempotency_key.endswith(":retry1") or channel != "qq":
+                    raise ValueError("message_archive_idempotency_conflict")
+                cur.execute("""SELECT d.status FROM notification_deliveries d JOIN notification_messages m
+                               ON d.message_id=m.message_id WHERE d.delivery_id=? AND m.idempotency_key=?
+                               AND m.source=? AND d.channel=? AND m.category=?""",
+                            (retry_of, idempotency_key.removesuffix(":retry1"), source, channel, category))
+                prior = cur.fetchone()
+                if not prior or prior[0] != "failed":
+                    raise ValueError("message_archive_idempotency_conflict")
             cur.execute("""INSERT INTO notification_messages
                 (message_id,source,source_run_id,category,title_cipher,original_cipher,
                  original_sha256,generated_at,business_as_of,idempotency_key,

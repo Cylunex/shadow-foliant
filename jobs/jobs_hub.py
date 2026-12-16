@@ -1291,8 +1291,10 @@ def task_fund_nav_refresh(*, backfill_only=False):
                                 {'slot': cursor_key, 'offset': code_offsets[code]})
         progress = (f"attempted={attempted}/{len(codes)} already_ready={len(codes) - len(pending)} "
                     f"deferred={len(pending) - attempted} budget_s={budget}")
-        from portfolio.daily_pnl import reconcile_fund_pnl
-        corrected = reconcile_fund_pnl(snap_date) if codes else {}
+        from portfolio.daily_pnl import reconcile_fund_pnl, retry_historical_nav
+        if backfill_only:
+            retry_historical_nav(list_saved("pnl_retry"), deadline)
+        corrected = reconcile_fund_pnl(snap_date)
         if backfill_only:
             from portfolio.daily_pnl import get_pnl
             snapshot = (get_pnl(target_day) or {}) if target_day else {}

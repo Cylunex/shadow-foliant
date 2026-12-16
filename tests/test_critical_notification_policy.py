@@ -318,3 +318,76 @@ def test_legacy_monitor_delivery_cannot_bypass_silence(source, category):
         sender=lambda: calls.append("sent") or True,
         source=source, category=category)
     assert result is False and calls == []
+
+
+def test_mixed_batch_reports_eligible_and_unverified_separately():
+    stamp = datetime(2026, 10, 9, 10, 5, tzinfo=TZ)
+    prior, _ = cycle(row(stamp), {}, stamp)
+    stamp += timedelta(minutes=20)
+    prior, _ = cycle(row(stamp), prior, stamp)
+    stamp += timedelta(minutes=20)
+    breached = row(stamp, price=8.9)
+    missing = dict(breached, symbol="600002", plan_valid_until=None, sellable_quantity=None)
+    policy, events = monitor._critical_stop_policy([breached, missing], prior, stamp,
+        {"run_id": "formal-run-1", "metadata": {"market_as_of": breached["plan_as_of"]}})
+    assert policy["delivery_gate"] == "partial"
+    assert [e["symbol"] for e in events] == policy["eligible_symbols"] == ["600001"]
+    assert policy["input_gaps"]["600001"] == []
+    assert set(policy["input_gaps"]["600002"]) == {"explicit_plan_valid_until", "broker_sellable_quantity"}
+
+
+def test_attempt_recovery_requires_same_live_event_and_a_failed_archive():
+    from application.critical_alerts import prepare_history
+    stamp = datetime(2026, 10, 9, 10, 5, tzinfo=TZ)
+    def snapshot(minutes):
+        return {"trade_date": "2026-10-09", "generated_at": (stamp + timedelta(minutes=minutes)).isoformat(),
+                "events": [], "selection_run_id": "run", "critical_notification_policy": {"input_gaps": {}}}
+    key = "critical-stop:600001:aaaaaaaaaaaa:sell:1"
+    event = {"symbol": "600001", "idempotency_key": key}
+    original = snapshot(0)
+    assert len(prepare_history(original, {}, [event], [], enabled=True)) == 1
+    def replay(previous, target, status):
+        return prepare_history(target, previous, [], [dict(event, retry=True)], enabled=True,
+                               lookup=lambda _: {key: {"status": status, "delivery_id": "prior"}})
+    for status in ("accepted", "unknown"):
+        assert not replay(original, snapshot(20), status)
+    assert not replay(original, snapshot(31), "failed")
+    assert not replay(original, dict(snapshot(20), selection_run_id="another"), "failed")
+    retry = snapshot(20)
+    sends = replay(original, retry, "failed")
+    assert len(sends) == 1 and sends[0][0]["retry_of"] == "prior"
+    assert not replay(retry, snapshot(25), "failed")
+
+
+def test_alert_history_rejects_fallback_snapshot_and_marks_legacy_unknown(monkeypatch):
+    from application.critical_alerts import notification_history
+    monkeypatch.setattr("jobs.jobs_hub.get_indicator_snapshot", lambda *args: {
+        "trade_date": "2026-10-09", "events": [{"trigger_type": "stop", "symbol": "600001"}]})
+    assert notification_history("2026-10-08")["status"] == "missing"
+    assert notification_history("2026-10-09", "600001")["items"][0]["status"] == "unknown"
+    assert not notification_history("2026-10-09", "600002")["items"]
+
+
+def test_execution_evidence_requires_matching_position_exchange_quote_and_clock(tmp_path, monkeypatch):
+    import json
+    from application.alert_inputs import bind_execution_evidence
+    now = datetime(2026, 10, 9, 10, 5, tzinfo=TZ)
+    file = tmp_path / "authority.json"
+    monkeypatch.setenv("FOLIANT_INTRADAY_EVIDENCE_FILE", str(file))
+    data = row(now)
+    position = dict(symbol=data["symbol"], exchange="sh", sources=["holding"], quantity=100)
+    quote = dict(price=data["price"], quote_provider=data["quote_provider"], quote_time_source="provider",
+                 quote_as_of=now.isoformat(), quote_adjustment="", price_actionable=True, tradeable=False)
+    proof = dict(data, exchange="sh", adjustment_basis="qfq", sellability_as_of=now.isoformat(),
+                 broker_receipt="broker-example", quote_receipt="quote-example")
+    def bind(**changes):
+        file.write_text(json.dumps({"version": 1, "selection_run_id": "run",
+            "holdings": {data["symbol"]: dict(proof, **changes)}}))
+        return bind_execution_evidence([position], {data["symbol"]: quote}, "run", now)["matched"]
+    assert bind(sellability_as_of=(now - timedelta(minutes=9)).isoformat()) == 0
+    assert bind(adjustment_basis="raw") == bind(quantity=200) == bind(price=9) == bind(exchange="sz") == 0
+    assert bind(quote_receipt="") == bind(sellability_source="estimate") == 0
+    assert "sellable_quantity" not in position and not quote["tradeable"]
+    assert bind() == 1 and quote["tradeable"] and position["sellable_quantity"] == 100
+    quote["trading_blocked"] = True
+    assert bind() == 1 and not quote["tradeable"]
