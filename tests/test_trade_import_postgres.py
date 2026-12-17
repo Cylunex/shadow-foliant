@@ -183,8 +183,8 @@ def test_realized_backfill_batches_and_rolls_back_on_error(database, monkeypatch
 
     _, connect = database
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO trade_records(stock_code,trade_type,quantity,price,pos_cost_price)
-            SELECT '600001','卖出',1,10+i,10 FROM generate_series(1,5001) AS i""")
+        cur.execute("""INSERT INTO trade_records(stock_code,trade_type,quantity,price,pos_cost_price,commission,tax)
+            SELECT '600001','卖出',1,10+i,10,0,0 FROM generate_series(1,5001) AS i""")
         cur.execute("ALTER TABLE trade_records ADD CONSTRAINT fail_last CHECK (profit_loss < 5001)")
     failing = connect()
     monkeypatch.setattr(database_pg, 'get_conn', lambda: failing)

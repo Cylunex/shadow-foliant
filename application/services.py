@@ -193,10 +193,17 @@ class MarketOverviewService:
 
         store = ResearchStore(ensure_schema=False)
         policy = SelectionPolicy.from_env()
-        now = datetime.now().astimezone()
+        from application.market_prices import SHANGHAI, market_session
+        now = datetime.now(SHANGHAI)
         today = now.date().isoformat()
-        confirmed = store.expected_market_as_of(today, inclusive=True)
         warnings: list[str] = []
+        try:
+            confirmed = store.expected_market_as_of(today, inclusive=True)
+        except Exception:
+            confirmed = None
+        if not confirmed:
+            warnings.append("trade calendar consensus unavailable")
+        session, phase = market_session(now, confirmed)
         indices: list[Any] = []
         try:
             import datahub
@@ -204,9 +211,7 @@ class MarketOverviewService:
             indices = clean_json(datahub.indices() or [])
         except Exception:  # noqa: BLE001 - live indices are an optional degradation
             warnings.append("live index snapshot is unavailable")
-        is_weekday = now.weekday() < 5
-        is_trading_hours = is_weekday and (9 <= now.hour < 15)
-        snapshot_id = payload_hash({"date": today, "confirmed": confirmed, "indices": indices})
+        snapshot_id = payload_hash({"date": today, "confirmed": confirmed, "phase": phase, "indices": indices})
         prov = provenance(
             run_id=f"market-{snapshot_id[:16]}",
             decision_at=now.isoformat(timespec="seconds"),
@@ -220,7 +225,9 @@ class MarketOverviewService:
         data = {
             "calendar_date": today,
             "latest_confirmed_trade_date": confirmed,
-            "market_session": "trading" if is_trading_hours else "closed",
+            "market_session": session,
+            "market_phase": phase,
+            "session_as_of": now.isoformat(timespec="seconds"),
             "indices": indices,
         }
         return tool_result(

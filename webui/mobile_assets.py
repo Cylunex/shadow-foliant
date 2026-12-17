@@ -92,9 +92,18 @@ def _cash(date_limit):
     from application.account_reconciliation import AccountReconciliation
     from data.research_store import ResearchStore
 
-    return AccountReconciliation(ResearchStore(ensure_schema=False)).mobile_cash(
-        owner="portfolio-primary", through=date_limit,
+    store = ResearchStore(ensure_schema=False)
+    local = datetime.now(TZ)
+    try:
+        event_date = store.expected_market_as_of(date_limit, inclusive=(local.hour, local.minute) >= (9, 15))
+    except Exception:
+        event_date = None
+    result = AccountReconciliation(store).mobile_cash(
+        owner="portfolio-primary", through=date_limit, event_date=event_date,
     )
+    if not event_date:
+        result["cash_events_basis"] = "calendar_unavailable"
+    return result
 
 
 def combined_overview(read_stocks, read_funds, *, timings=None):
@@ -135,14 +144,18 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
     stocks, stock_ms, stock_error = results["stocks"]
     stocks, trading = stocks if stocks is not None else (None, None)
     funds, fund_ms, fund_error = results["funds"]
-    exited = [row for row in funds or () if _amount(row.get("shares")) == 0
-              and (row.get("today_pnl") is not None or row.get("today_pnl_cny") is not None)]
+    exited = [row for row in funds or () if _amount(row.get("shares")) == 0]
     if funds is not None:
         funds = [row for row in funds if (_amount(row.get("shares")) or Decimal(0)) > 0]
     # Retain market value of active stocks, suppress only overlapping exit-day P&L.
-    exited_codes = {str(row["code"]) for row in exited}
-    if stocks and exited_codes:
-        stocks = [{**row, "today_pnl": None} if potential_fund_duplicate(row, exited_codes) else row for row in stocks]
+    exit_dates = {str(row["code"]): asset_business_day(row.get("nav_date")) for row in exited
+                  if row.get("today_pnl") is not None or row.get("today_pnl_cny") is not None}
+    if stocks and exit_dates:
+        stocks = [{**row, "today_pnl": None} if potential_fund_duplicate(row, exit_dates)
+                  and exit_dates[str(row["code"])] and exit_dates[str(row["code"])] == asset_business_day(row.get("quote_as_of"))
+                  else row for row in stocks]
+    uncertain = {str(row["code"]) for row in stocks or () if funds is None
+                 and potential_fund_duplicate(row, {str(row["code"])})}
     cash, cash_ms, cash_error = results["cash"]
     cash = cash or {}
     if timings is not None:
@@ -153,7 +166,7 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
     cash_reason = cash_error or cash.get("status", "unavailable")
     components = [
         _positions(
-            "stocks", stocks, excluded={str(row["code"]) for row in funds or ()},
+            "stocks", stocks, excluded={str(row["code"]) for row in funds or ()} | uncertain,
             stamp=lambda row: row.get("quote_as_of") or row.get("valuation_date"), error=stock_error,
         ),
         _positions(
@@ -161,13 +174,19 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
             value=market_value_cny, exited=exited,
         ),
         {
+            **({"cash_events_basis": cash["cash_events_basis"]} if cash.get("cash_events_basis") else {}),
             **({"cash_events": cash["cash_events"]} if cash.get("cash_events") else {}),
             "kind": "cash", "amount": cash_amount, "status": "complete" if cash_amount is not None and cash_date else "unavailable",
             "reason": cash_reason, "as_of_from": cash_date, "as_of_to": cash_date,
         },
     ]
+    if funds is None and stocks:
+        components[0].update(status="partial", reason="fund_overlap_unverified")
+        if uncertain and components[0]["excluded_count"] == len(stocks):
+            components[0]["amount"] = None
     if trading and funds is not None:
-        fund_codes = {str(row["code"]) for row in funds + exited}
+        fund_codes = {str(row["code"]) for row in funds} | {
+            code for code, day in exit_dates.items() if day and day == trading.get("date")}
         if not any(potential_fund_duplicate({"code": code}, fund_codes) for code in trading["codes"]):
             components[0]["trading_day"] = trading
     known = [item["amount"] for item in components if item["amount"] is not None]

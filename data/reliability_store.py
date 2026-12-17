@@ -134,12 +134,12 @@ class ReliabilityStore:
 
     @staticmethod
     def list_latest(cur, kind, owner, limit=100):
-        complete_facts = kind == "account_fact" and limit is None
+        complete_account = kind in {"account_fact", "account_preview", "account_confirmation"} and limit is None
         cur.execute("SELECT r.payload FROM research_reliability_records r WHERE r.kind=? AND r.owner_id=? "
                     "AND NOT EXISTS (SELECT 1 FROM research_reliability_records n WHERE n.kind=r.kind "
                     "AND n.object_id=r.object_id AND n.owner_id=r.owner_id AND n.revision>r.revision) "
-                    "ORDER BY r.created_at DESC" + ("" if complete_facts else " LIMIT ?"),
-                    (kind, owner) if complete_facts else (kind, owner, min(max(int(limit), 1), 2000)))
+                    "ORDER BY r.created_at DESC" + ("" if complete_account else " LIMIT ?"),
+                    (kind, owner) if complete_account else (kind, owner, min(max(int(limit), 1), 2000)))
         return [json.loads(r[0]) for r in cur.fetchall()]
 
     def enqueue(self, kind, key, payload, *, priority=2, available_at=None):

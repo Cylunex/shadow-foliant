@@ -186,7 +186,7 @@ def plan_currency(value):
 def _unbooked_income(opening, rate, transactions, positions, as_of):
     """Only the unmatched part of a distribution remains receivable."""
     def key(row):
-        return row.get("account", "default"), row.get("channel", "default")
+        return row.get("account") or "default", row.get("channel") or "default"
     paid = {}
     for row in transactions:
         kind = row.get("txn_type")

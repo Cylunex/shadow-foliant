@@ -195,7 +195,7 @@ def add_transaction(code: str, txn_type: str, nav: float, amount=None, shares=No
             'skipped': result['skipped']}
 
 
-def get_transactions(code: str = None, *, recent: int = 0) -> List[Dict]:
+def get_transactions(code: str = None, *, recent: int = 0, through=None) -> List[Dict]:
     """Default to chronological history. A bounded recent view is newest first."""
     if not 0 <= recent <= 500:
         raise ValueError("最近流水笔数须在 0 至 500 之间")
@@ -205,6 +205,9 @@ def get_transactions(code: str = None, *, recent: int = 0) -> List[Dict]:
     if code:
         sql += " WHERE code=?"
         params.append(str(code).zfill(6))
+    if through is not None:
+        sql += (" AND" if code else " WHERE") + " trade_date <= ?"
+        params.append(through)
     if recent:
         sql += " ORDER BY trade_date DESC NULLS LAST, id DESC LIMIT ?"
         params.append(recent)
@@ -223,7 +226,8 @@ def get_transactions(code: str = None, *, recent: int = 0) -> List[Dict]:
             'pos_shares', 'pos_cost_nav', 'delta_shares', 'source', 'note']
     old = [{**dict(zip(cols,r)), 'history_status':'legacy_unverified'} for r in rows]
     from fund.fund_ledger import read
-    new = read([str(code).zfill(6)] if code else None)['transactions']
+    books = read([str(code).zfill(6)] if code else None, as_of=through)
+    new = books['transactions'] if books is not None else []
     history = sorted(old + new, key=lambda r: str(r.get('trade_date') or ''))
     return history[-recent:][::-1] if recent else history
 
@@ -298,9 +302,15 @@ def import_plans(rows, dedup: bool = True) -> Dict:
     init_db()
     from fund.fund_contracts import plan_currency
     identity=lambda p:(plan_currency(p.get('currency')),str(p['code']).zfill(6),p.get('period','monthly'),float(p['amount']),int(p.get('day_of') or 1),p.get('account','default'),p.get('channel','default'),p.get('anchor_date'),p.get('strategy','normal'))
-    existing={identity(p) for p in get_plans()} if dedup else set()
+    existing = set()
     imported = skipped = 0
     errors = []
+    if dedup:
+        for plan in get_plans():
+            try:
+                existing.add(identity(plan))
+            except (ValueError, TypeError, KeyError):
+                errors.append("已有计划字段无效，未参与去重")
 
     def _g(r, *names):
         for n in names:

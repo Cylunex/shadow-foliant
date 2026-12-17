@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
+from portfolio.realized_pnl import trade_fees
 from application.market_prices import SHANGHAI, shanghai_instant
 
 
@@ -13,12 +14,6 @@ def _number(value, *, signed=False):
     except InvalidOperation:
         return None
     return amount if amount.is_finite() and (signed or amount >= 0) else None
-
-
-def trade_fees(row):
-    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
-    fees = [_number(extra.get(key) if row.get(key) in (None, "") else row[key]) for key in ("commission", "tax")]
-    return None if None in fees else sum(fees)
 
 
 def _money(value):

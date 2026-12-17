@@ -810,7 +810,9 @@ def test_day_result_reconciles_applied_fills_and_never_counts_record_only_or_unk
     assert run(0, 0, [sell, buy, dict(buy, position_effect="record_only")])["net"] == "95.00"
     assert run(200, 100, [dict(sell, pos_quantity=100)], change=90) is None
     assert run(0, 100, [dict(buy, position_effect="unknown")]) is None
-    assert run(0, 100, [dict(buy, tax=None)]) is None
+    assert run(0, 100, [dict(buy, tax=None)])["net"] == "-2.00"
+    assert run(0, 100, [dict(buy, commission=None)]) is None
+    assert run(100, 0, [dict(sell, tax=None)]) is None
     assert run(0, 100, [dict(buy, delta_qty=None)]) is None
     assert run(0, 100, [dict(buy, trade_time="2026-12-15T16:00:00+08:00")]) is None
     assert run(0, 200, [buy]) is None

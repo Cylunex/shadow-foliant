@@ -10,6 +10,7 @@ pos_cost_price 是 import_trades 写入的成交时点成本快照(移动加权)
 """
 import json
 import math
+from decimal import Decimal, InvalidOperation
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
@@ -25,23 +26,32 @@ _PROFIT_FIELDS = """
 """
 
 
-def _fees(extra: Any, commission=None, tax=None) -> float:
-    """分项优先使用独立列，只有缺失项才回退到旧记录的 extra。"""
+def trade_fees(row):
+    """Only an identified domestic A-share purchase has an implicit zero stamp duty."""
+    extra = row.get("extra")
     if isinstance(extra, str):
         try:
             extra = json.loads(extra)
         except ValueError:
-            extra = None
+            extra = {}
     if not isinstance(extra, dict):
         extra = {}
-    total = 0.0
-    for key, value in (('commission', commission), ('tax', tax)):
-        if value in (None, ''):
+    total = Decimal(0)
+    for key in ("commission", "tax"):
+        value = row.get(key)
+        if value in (None, ""):
             value = extra.get(key)
+        if key == "tax" and value in (None, "") and row.get("trade_type") == "买入":
+            code = str(row.get("code") or row.get("stock_code") or "")
+            if len(code) == 6 and code.isdigit() and code.startswith(("00", "30", "60", "68", "920", "43", "83", "87", "88")):
+                continue
         try:
-            total += float(value or 0)
-        except (TypeError, ValueError):
-            pass
+            fee = Decimal(str(value))
+        except InvalidOperation:
+            return None
+        if not fee.is_finite() or fee < 0:
+            return None
+        total += fee
     return total
 
 
@@ -56,8 +66,10 @@ def realized_profit(row: Dict) -> Optional[float]:
         return None
     try:
         qty = float(qty)
-        fees = _fees(row.get('extra'), row.get('commission'), row.get('tax'))
-        pl = (float(price) - float(cost)) * qty - fees
+        fees = trade_fees(row)
+        if fees is None:
+            return None
+        pl = (float(price) - float(cost)) * qty - float(fees)
         return round(pl, 2) if math.isfinite(pl) and qty > 0 else None
     except (TypeError, ValueError, OverflowError):
         return None
@@ -106,11 +118,12 @@ def summary(days: Optional[int] = None, limit: Optional[int] = None) -> Dict[str
 
 def _aggregate(rows, days):
     """逐笔按分累计，只保留每只股票的汇总。"""
-    count = wins = losses = won = lost = 0
+    count = wins = losses = won = lost = skipped = 0
     by_stock: Dict[str, Dict] = {}
     for row in rows:
         pl = realized_profit(row)
         if pl is None:
+            skipped += 1
             continue
         cents = round(pl * 100)
         count += 1
@@ -125,7 +138,7 @@ def _aggregate(rows, days):
         b['pl'] += cents
         b['n'] += 1
     if not count:
-        return {'count': 0, 'total': 0.0, 'win_rate': None, 'by_stock': [], 'days': days}
+        return {'count': 0, 'unverified_count': skipped, 'total': None if skipped else 0.0, 'win_rate': None, 'by_stock': [], 'days': days}
     for b in by_stock.values():
         b['pl'] /= 100
     ranked = sorted(by_stock.values(), key=lambda x: x['pl'], reverse=True)
@@ -133,7 +146,7 @@ def _aggregate(rows, days):
     avg_win = won / 100 / wins if wins else 0
     avg_loss = lost / 100 / losses if losses else 0
     return {
-        'count': count, 'total': (won - lost) / 100,
+        'count': count, 'unverified_count': skipped, 'total': (won - lost) / 100,
         'wins': wins, 'losses': losses,
         'win_rate': round(wins / count * 100, 1),
         'avg_win': round(avg_win, 2), 'avg_loss': round(avg_loss, 2),
@@ -144,6 +157,8 @@ def _aggregate(rows, days):
 
 def format_text(s: Dict[str, Any], top_n: int = 5) -> str:
     """汇总 → 推送文本"""
+    if s and not s.get('count') and s.get('unverified_count'):
+        return '卖出费税或成本待核实，无法确认已实现盈亏'
     if not s or not s.get('count'):
         rng = f"近{s.get('days')}天" if s and s.get('days') else '累计'
         return f'({rng}无已实现卖出记录)'
@@ -152,6 +167,8 @@ def format_text(s: Dict[str, Any], top_n: int = 5) -> str:
     lines = [f"{icon} 已实现盈亏({rng}): {s['total']:+,.0f}元 | "
              f"{s['count']}笔 胜率{s['win_rate']}%"
              + (f" 盈亏比{s['profit_factor']}" if s.get('profit_factor') else '')]
+    if s.get('unverified_count'):
+        lines.append(f"仅含已核实部分，另有{s['unverified_count']}笔待核实")
     for b in s['by_stock'][:top_n]:
         lines.append(f"  · {b['name']} {b['code']}: {b['pl']:+,.0f}元({b['n']}笔)")
     if len(s['by_stock']) > top_n:

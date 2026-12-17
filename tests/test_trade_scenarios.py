@@ -177,6 +177,10 @@ def test_read_only_profit_projection_and_chronological_fifo(database, monkeypatc
             SELECT '600001', side, price, 100, 10, '2026-10-12 10:00+08', '{"commission": 1}'::jsonb
             FROM generate_series(1,3) i CROSS JOIN (VALUES ('买入',10,1),('卖出',11,2)) t(side,price,n)
             ORDER BY i,n""")
+    assert portfolio_trade_records(days=0)["data"][0]["profit_loss"] is None
+    assert trades_realized()["data"]["unverified_count"] == 3
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE trade_records SET tax=0 WHERE trade_type='卖出'")
     assert portfolio_trade_records(days=0)["data"][0]["profit_loss"] == 99
     assert trades_realized()["data"]["total"] == 297
     with connect() as conn, conn.cursor() as cur:

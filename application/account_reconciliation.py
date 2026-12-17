@@ -58,10 +58,10 @@ class AccountReconciliation:
             return self.repo.append(cur, "account_confirmation", preview_id, owner, result)
 
     def view(self, *, owner):
-        confirmations = self.repo.list("account_confirmation", owner=owner, limit=2000)
+        confirmations = self.repo.list("account_confirmation", owner=owner, limit=None)
         confirmed = {r["object_id"] for r in confirmations}
-        return {"facts": self.repo.list("account_fact", owner=owner, limit=2000),
-                "pending_previews": [p for p in self.repo.list("account_preview", owner=owner)
+        return {"facts": self.repo.list("account_fact", owner=owner, limit=None),
+                "pending_previews": [p for p in self.repo.list("account_preview", owner=owner, limit=None)
                                      if p["object_id"] not in confirmed],
                 "confirmations": confirmations, "scope": "confirmed_inputs_only",
                 "completeness_inferred": False}
@@ -70,17 +70,18 @@ class AccountReconciliation:
         """Return one explicit confirmed cash balance, never a derived estimate."""
         return self._cash_balance(self.repo.list("account_fact", owner=owner, limit=None), through)
 
-    def mobile_cash(self, *, owner, through):
+    def mobile_cash(self, *, owner, through, event_date=None):
         """Account-wide confirmed facts. Do not assign them to a security or deduct fees twice."""
         rows = self.repo.list("account_fact", owner=owner, limit=None)
         result = self._cash_balance(rows, through)
+        event_date = event_date or through
         events = {}
         for row in rows:
             kind = row.get("kind")
-            if kind in ("dividend", "fee") and row.get("date") == through and row.get("currency") == "CNY":
+            if kind in ("dividend", "fee") and row.get("date") == event_date and row.get("currency") == "CNY":
                 events[kind] = events.get(kind, Decimal(0)) + money(row["amount"])
         if events:
-            result["cash_events"] = {"date": through, **{key: str(value) for key, value in events.items()}}
+            result["cash_events"] = {"date": event_date, **{key: str(value) for key, value in events.items()}}
         return result
 
     @staticmethod
@@ -106,7 +107,7 @@ class AccountReconciliation:
         }
 
     def reconcile(self, *, owner, opening, closing, securities_pnl, start, end):
-        rows = [r for r in self.repo.list("account_fact", owner=owner, limit=2000) if start < r["date"] <= end]
+        rows = [r for r in self.repo.list("account_fact", owner=owner, limit=None) if start < r["date"] <= end]
         sums = {k: sum((money(r["amount"]) for r in rows if r["kind"] == k), Decimal(0))
                 for k in ("deposit", "withdrawal", "fee", "dividend")}
         explained = money(securities_pnl) + sums["deposit"] - sums["withdrawal"] - sums["fee"] + sums["dividend"]

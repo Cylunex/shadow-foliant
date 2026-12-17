@@ -1997,7 +1997,7 @@ def portfolio_trade_records(code: str = "", ttype: str = "", days: int = 30):
             "tax": float(r[14]) if r[14] is not None else None,
         } for r in rows]
         for record, row in zip(out, rows):
-            if record["trade_type"] == "卖出" and record["profit_loss"] is None:
+            if record["trade_type"] == "卖出":
                 record["profit_loss"] = realized_profit({**record, "extra": row[15]})
         return _ok(out)
     except Exception as e:

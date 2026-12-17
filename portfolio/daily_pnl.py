@@ -367,13 +367,22 @@ def reconcile_fund_pnl(before_date: str) -> dict[str, dict]:
         if row["status"] in {"updated", "awaiting_evidence"}:
             for gap in row["gaps"]:
                 if gap["reason"] in {"missing_nav", "nav_date_mismatch", "missing_previous_nav", "corporate_actions"}:
-                    candidates.setdefault(gap["code"], {"code": gap["code"], "date": row["date"]})
+                    candidates[(gap["code"], row["date"])] = {"code": gap["code"], "date": row["date"]}
     conn = _conn()
     try:
         cur = conn.cursor()
         state = _retry_state(cur)
         if report["days"] or state:
-            _save(cur, "pnl_retry", "queue", {**state, "pending": list(candidates.values()),
+            # Preserve the next untried pair even when earlier gaps disappear.
+            previous = state.get("pending") or []
+            start = int(state.get("offset", 0)) % max(len(previous), 1)
+            queue = []
+            for entry in previous[start:] + previous[:start]:
+                item = candidates.pop((entry["code"], entry["date"]), None)
+                if item:
+                    queue.append(item)
+            queue.extend(candidates.values())
+            _save(cur, "pnl_retry", "queue", {**state, "pending": queue, "offset": 0,
                                               "last_repaired": sorted(report["updated"]) or state.get("last_repaired", [])})
             conn.commit()
     finally:

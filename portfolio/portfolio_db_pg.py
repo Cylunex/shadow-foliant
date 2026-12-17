@@ -774,11 +774,9 @@ class PortfolioDBPG:
                     # 卖出时顺手算已实现盈亏 = (卖价-成本快照)×数量-佣金-印花税(2026-06-12)
                     pl = None
                     if n['ttype'] == '卖出' and pos_c is not None:
-                        try:
-                            fees = float(n['extra'].get('commission') or 0) + float(n['extra'].get('tax') or 0)
-                            pl = round((n['price'] - float(pos_c)) * n['qty'] - fees, 2)
-                        except (TypeError, ValueError):
-                            pl = None
+                        from portfolio.realized_pnl import realized_profit
+                        pl = realized_profit(dict(trade_type=n['ttype'], price=n['price'], quantity=n['qty'],
+                                                  pos_cost_price=pos_c, extra=n['extra']))
                     # 成交记录行同时写入持仓快照 → 一行既是成交又是变动记录
                     cur.execute("""
                         INSERT INTO trade_records
@@ -1055,6 +1053,10 @@ class PortfolioDBPG:
                 cols.extend(("profit_loss", "note"))
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
             for row in rows:
+                if row.get('profit_loss') is not None:
+                    from portfolio.realized_pnl import trade_fees
+                    if trade_fees(row) is None:
+                        row['profit_loss'] = None
                 if ((row.get('extra') or {}).get('trade_time_basis') == 'asia_shanghai_v1'
                         and isinstance(row.get('trade_time'), datetime)):
                     row['trade_time'] = row['trade_time'].astimezone(ZoneInfo('Asia/Shanghai'))

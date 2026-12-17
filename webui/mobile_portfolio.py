@@ -343,14 +343,22 @@ def funds():
         snapshot = holdings_snapshot()
     result = fields(snapshot, ("as_of", "total_count", "fresh_count", "valuation_count", "confirmed_daily_pnl"))
     result["currency"] = "CNY"
-    known = [v for row in snapshot["holdings"] if (v := _finite_decimal(row.get("mv_cny"))) is not None]
-    result["known_mv"] = sum(known, Decimal(0)) if known else None
+    active = [row for row in snapshot["holdings"] if _finite_decimal(row.get("shares")) != 0]
+    exited = [row for row in snapshot["holdings"] if _finite_decimal(row.get("shares")) == 0]
+    known = [v for row in active if (v := _finite_decimal(row.get("mv_cny"))) is not None]
+    result["known_mv"] = sum(known, Decimal(0)) if known or not active else None
     result["currency_subtotals"] = snapshot.get("currency_subtotals", {})
-    result["total_mv"] = snapshot["total_mv"] if snapshot["valuation_count"] else None
+    result["total_count"] = len(active)
+    result["valuation_count"] = len(known)
+    result["fresh_count"] = sum(row.get("today_pnl_cny") is not None for row in active)
+    result["total_mv"] = result["known_mv"] if len(known) == len(active) else None
     columns = ("code", "name", "currency", "mv_cny", "today_pnl_cny", "shares", "cost_nav", "cost", "nav", "nav_date", "mv", "today_pnl",
                "pnl", "pnl_pct", "state", "unknown_cost_history", "unit_nav_kind",
                "reported_unit_nav", "income_per_10000", "yield_7d")
-    result["holdings"] = [fields(row, columns) for row in snapshot["holdings"]]
+    result["holdings"] = [fields(row, columns) for row in active]
+    result["exited"] = [dict(fields(row, columns), exited=True) for row in exited]
+    result["daily_pnl_position_count"] = len(active) + len(exited)
+    result["daily_pnl_count"] = snapshot["fresh_count"]
     return result
 
 
@@ -491,7 +499,12 @@ def fund_history(code: str, to: date | None = None):
     if not re.fullmatch(r"[0-9]{6}", code):
         raise HTTPException(404, "fund not found")
     with existing_fund_storage():
-        transactions = fund_db.get_transactions(code)
+        transactions = fund_db.get_transactions(code, through=to.isoformat()) if to else fund_db.get_transactions(code)
+        if to:
+            cutoff = to.isoformat()
+            transactions = [row for row in transactions if row.get("trade_date")
+                            and str(row["trade_date"])[:10] <= cutoff
+                            and str(row.get("confirmation_date") or row["trade_date"])[:10] <= cutoff]
         if not transactions and not any(str(row["code"]).zfill(6) == code for row in fund_db.get_holdings()):
             raise HTTPException(404, "fund not found")
         navs = fund_db.recorded_nav_history(code, limit=HISTORY_DAYS + 1, through=to)

@@ -21,7 +21,7 @@ def archive_receipts(keys):
                            FROM notification_messages m JOIN notification_deliveries d
                            ON d.message_id=m.message_id WHERE m.source=? AND d.channel='qq'
                            AND m.category='alert' AND m.idempotency_key IN ("""
-                        + ",".join("?" for _ in batch) + ")", (SOURCE, *batch))
+                        + ",".join("?" for _ in batch) + ") ORDER BY d.attempted_at ASC NULLS FIRST, d.delivery_id", (SOURCE, *batch))
             for key, message, delivery, status, started, finished, retry in cur.fetchall():
                 result[key] = {"message_id": message, "delivery_id": delivery,
                                "status": status if status in ("accepted", "failed") else "unknown",
