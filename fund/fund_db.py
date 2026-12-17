@@ -239,6 +239,8 @@ def add_plan(code: str, amount: float, period: str = 'monthly', day_of: int = 1,
     from fund.fund_calendar import scheduled_dates
     code6(code); number(amount,positive=True)
     settings={k:v for k,v in settings.items() if v is not None}
+    from fund.fund_contracts import plan_currency
+    if 'currency' in settings: settings['currency'] = plan_currency(settings['currency'])
     anchor = settings.get('anchor_date') or now()[:10]
     list(scheduled_dates(anchor,anchor,period,day_of,anchor))
     if strategy not in ('normal','price_position','valuation','value_avg'): raise ValueError('无效策略')
@@ -294,7 +296,8 @@ def import_plans(rows, dedup: bool = True) -> Dict:
       name/名称(可选,缺则按 code 补)、target_profit_pct/止盈%(可选)、auto_record/自动记账(可选)、note/备注。
     dedup=True 时跳过已存在同 code 的计划(避免重复导入)。返回 {imported, skipped, errors:[...]}。"""
     init_db()
-    identity=lambda p:(str(p['code']).zfill(6),p.get('period','monthly'),float(p['amount']),int(p.get('day_of') or 1),p.get('account','default'),p.get('channel','default'),p.get('anchor_date'),p.get('strategy','normal'))
+    from fund.fund_contracts import plan_currency
+    identity=lambda p:(plan_currency(p.get('currency')),str(p['code']).zfill(6),p.get('period','monthly'),float(p['amount']),int(p.get('day_of') or 1),p.get('account','default'),p.get('channel','default'),p.get('anchor_date'),p.get('strategy','normal'))
     existing={identity(p) for p in get_plans()} if dedup else set()
     imported = skipped = 0
     errors = []
@@ -315,7 +318,7 @@ def import_plans(rows, dedup: bool = True) -> Dict:
             if amount in (None, ''):
                 errors.append(f'行{i}({code}): 缺 amount'); continue
             from fund.fund_contracts import now
-            candidate={**r,'anchor_date':r.get('anchor_date') or now()[:10],'code':code,'amount':amount,'period':_g(r,'period','周期') or 'monthly','day_of':_g(r,'day_of','扣款日') or 1}
+            candidate={**r,'currency':_g(r,'currency','币种'),'anchor_date':r.get('anchor_date') or now()[:10],'code':code,'amount':amount,'period':_g(r,'period','周期') or 'monthly','day_of':_g(r,'day_of','扣款日') or 1}
             if dedup and identity(candidate) in existing:
                 skipped += 1; continue
             name = _g(r, 'name', '名称')
@@ -326,7 +329,7 @@ def import_plans(rows, dedup: bool = True) -> Dict:
                 except Exception:
                     name = None
             add_plan(
-                code=code, amount=float(amount),
+                code=code, amount=float(amount), currency=candidate['currency'],
                 period=str(_g(r, 'period', '周期') or 'monthly'),
                 day_of=int(_g(r, 'day_of', '扣款日') or 1),
                 strategy=str(_g(r, 'strategy', '策略') or 'normal'),

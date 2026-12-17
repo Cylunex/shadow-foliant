@@ -174,7 +174,44 @@ def nav_state(info, as_of, *, expected_date=None):
     )
 
 
-def daily_result(holding, info, as_of, transactions=()):
+def plan_currency(value):
+    code = str(value or "").strip().upper()
+    if not code:
+        return "CNY"
+    if not re.fullmatch("[A-Z]{3}", code):
+        raise ValueError("定投币种无效")
+    return code
+
+
+def _unbooked_income(opening, rate, transactions, positions, as_of):
+    """Only the unmatched part of a distribution remains receivable."""
+    def key(row):
+        return row.get("account", "default"), row.get("channel", "default")
+    paid = {}
+    for row in transactions:
+        kind = row.get("txn_type")
+        if kind not in {"现金分红", "红利再投", "收益结转"}:
+            continue
+        if row.get("nav_date") and row["nav_date"] != as_of:
+            # Previous-period accrual cannot be proved from today's NAV.
+            return None
+        amount = (float(row.get("cash_received") or row.get("amount") or 0) if kind == "现金分红"
+                  else float(row.get("amount") or float(row.get("delta_shares") or 0) * float(row.get("nav") or 0)))
+        if not amount and rate:
+            return None
+        paid[key(row)] = paid.get(key(row), 0) + amount
+    if rate <= 0 or not paid:
+        return opening * rate
+    if positions is None:
+        return max(0, opening * rate - sum(paid.values()))
+    opening_by_account = {key(p): float(p["shares"]) for p in positions}
+    for row in transactions:
+        bucket = key(row)
+        opening_by_account[bucket] = opening_by_account.get(bucket, 0) - float(row.get("delta_shares") or 0)
+    return sum(max(0, shares * rate - paid.get(bucket, 0)) for bucket, shares in opening_by_account.items())
+
+
+def daily_result(holding, info, as_of, transactions=(), *, positions=None):
     """Close-to-close economic P&L with dated flows; missing facts stay unknown."""
     shares = number(holding.get("shares") or 0)
     state = nav_state(info, as_of, expected_date=holding.get("expected_nav_date"))
@@ -189,19 +226,16 @@ def daily_result(holding, info, as_of, transactions=()):
         cash_received = sum(float(t.get("cash_received") or 0) for t in transactions)
         if opening >= -1e-8:
             denominator = opening * float(prev)
-            dividend_recorded = any(
-                t.get("txn_type") == "现金分红" for t in transactions
-            )
-            if dividend_recorded or opening == 0:
+            if opening == 0:
                 dividend = 0.0
             elif info.get("unit_nav_kind") == "accounting_reference":
                 try:
                     income = float(info.get("income_per_10000"))
-                    dividend = opening * income / 10000 if math.isfinite(income) else None
+                    dividend = _unbooked_income(opening, income / 10000, transactions, positions, as_of) if math.isfinite(income) else None
                 except (TypeError, ValueError):
                     dividend = None
             else:
-                dividend = opening * float(info.get("cash_dividend") or 0)
+                dividend = _unbooked_income(opening, float(info.get("cash_dividend") or 0), transactions, positions, as_of)
             if dividend is None:
                 state = "partial"
             else:

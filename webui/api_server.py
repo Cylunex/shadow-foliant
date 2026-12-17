@@ -1645,6 +1645,7 @@ def fund_plans():
 
 
 class FundPlanReq(BaseModel):
+    currency: str | None = None
     code: str
     amount: float
     period: str = "monthly"

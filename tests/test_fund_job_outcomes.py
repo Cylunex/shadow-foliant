@@ -69,10 +69,11 @@ def test_nav_refresh_returns_its_actual_outcome(monkeypatch, fresh, total, expec
         'fund_total_count':total, 'fund_fresh_count':fresh, 'fund_count':total,
         'fund_mv':100, 'fund_daily_pnl':1, 'fund_daily_pct':1}))
     monkeypatch.setattr(daily_pnl, 'upsert_fund_pnl', Mock())
+    monkeypatch.setattr(daily_pnl, 'reconcile_fund_pnl', Mock(return_value={}))
     logs = Mock()
     monkeypatch.setattr(hub, '_log_run', logs)
     result = hub.task_fund_nav_refresh()
-    assert result['status'] == expected
+    assert result['status'] == expected, result
     assert logs.call_args.args == ('fund_nav_refresh', expected)
     assert f'fresh={fresh}/{total}' in result['error']
 

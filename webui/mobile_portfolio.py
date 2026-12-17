@@ -250,6 +250,8 @@ class CapturedTrade(BaseModel):
     quantity: int = Field(strict=True, gt=0, le=2147483647)
     price: Decimal = Field(gt=0, max_digits=14, decimal_places=4)
     amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=4)
+    commission: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    tax: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
     broker_execution_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,48}$")
     broker_order_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,48}$")
 
@@ -295,7 +297,8 @@ def trade(trade_id: int):
         raise HTTPException(404, "trade not found")
     result = fields(row, TRADE_FIELDS + ("source", "note"))
     if row.get("trade_type") == "卖出":
-        result["profit_loss"] = row.get("profit_loss")
+        result["fees_known"] = trade_fees(row) is not None
+        result["profit_loss"] = row.get("profit_loss") if result["fees_known"] else None
         if result["profit_loss"] is None and trade_fees(row) is not None:
             from portfolio.realized_pnl import realized_profit
             estimate = realized_profit(row)
@@ -493,7 +496,7 @@ def fund_history(code: str, to: date | None = None):
             raise HTTPException(404, "fund not found")
         navs = fund_db.recorded_nav_history(code, limit=HISTORY_DAYS + 1, through=to)
         currency = fund_currency(saved_item("profile", code))
-    columns = ("txn_type", "trade_date", "confirmation_date", "nav", "amount", "shares", "fee", "history_status")
+    columns = ("txn_type", "currency", "trade_date", "confirmation_date", "nav", "amount", "shares", "fee", "history_status")
     return {"code": code, "currency": currency, "navs": navs[:HISTORY_DAYS],
             "through": to, "navs_truncated": len(navs) > HISTORY_DAYS,
             "transaction_count": len(transactions),

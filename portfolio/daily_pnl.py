@@ -101,7 +101,7 @@ def calculate_fund_pnl(holdings: List[Dict], nav_cache: Dict[str, Dict],
         total_count+=1
         code=str(h.get('code') or '').zfill(6)
         transactions=h.get('day_transactions',[])
-        r=daily_result(h,nav_cache.get(code,{}),snap_date,transactions)
+        r=daily_result(h,nav_cache.get(code,{}),snap_date,transactions,positions=h.get('positions') or None)
         mv = to_cny(r['mv'], h.get('profile'), r['nav_date'])
         pnl, opening = daily_cny(r, nav_cache.get(code, {}), h.get('profile'))
         if pnl is None and gaps is not None:
@@ -446,6 +446,7 @@ def _fund_review(before_date, days, *, write):
                 code = position["code"]
                 item = by_code.setdefault(code, {"code": code, "shares": 0, "day_transactions": []})
                 item["shares"] += position["shares"]
+                item.setdefault("positions", []).append(position)
             for event in book["transactions"]:
                 if event["confirmation_date"] == day:
                     code = event["code"]

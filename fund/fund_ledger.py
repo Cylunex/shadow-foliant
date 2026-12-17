@@ -172,6 +172,9 @@ def normalize(row, index=0):
         "ratio": str(r.get("ratio") or 1),
         "occurrence_id": r.get("occurrence_id"),
     }
+    if r.get("currency"):
+        from fund.fund_contracts import plan_currency
+        result["currency"] = plan_currency(r["currency"])
     if result["application_date"] > result["nav_date"] or result["nav_date"] > td:
         raise ValueError("申请/净值/确认日期顺序不一致")
     earliest = result["application_date"] if kind in BUY else td
@@ -490,6 +493,9 @@ def _occurrence_updates(cur, added, by_id, transactions):
         for event in affected[key]:
             if event["txn_type"] == "冲正":
                 continue
+            from fund.fund_contracts import plan_currency
+            if plan_currency(event.get("currency")) != plan_currency(item.get("currency")):
+                raise ValueError("成交与定投币种不匹配")
             if event["confirmation_date"] < item["execution_date"]:
                 raise ValueError("成交确认早于计划执行日")
             if (
@@ -503,11 +509,11 @@ def _occurrence_updates(cur, added, by_id, transactions):
                 raise ValueError("已撤销/失败事项不能确认成交")
         matches = confirmed_events[key]
         confirmed = sum(D(str(e["amount"])) for e in matches)
-        if confirmed > D(str(item["amount"])) + D(".01"):
+        if confirmed > D(str(item["amount"])):
             raise ValueError("累计成交金额超过计划金额")
         item.update(
             status="confirmed"
-            if confirmed >= D(str(item["amount"])) - D(".01")
+            if confirmed == D(str(item["amount"]))
             else "partial"
             if confirmed
             else "pending",

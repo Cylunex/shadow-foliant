@@ -162,7 +162,9 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
     incomplete_history = {row["code"] for row in (books or {}).get("history", [])
                           if row["history_status"] != "complete_from_zero"}
     lots = defaultdict(list)
+    positions = defaultdict(list)
     for position in (books or {}).get("positions", []):
+        positions[position["code"]].append(position)
         lots[position["code"]].extend(position["lots"])
     for h in holdings:
         code = code6(h["code"])
@@ -173,7 +175,7 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
             {**h, "expected_nav_date": profile.get("expected_nav_date")},
             info,
             as_of,
-            tx,
+            tx, positions=positions.get(code),
         )
         cost = float(h.get("shares") or 0) * float(h.get("cost_nav") or 0)
         mv = daily["mv"]
@@ -566,7 +568,10 @@ def configure_plan(plan_id, settings):
     p = next((p for p in fund_db.get_plans() if p["id"] == plan_id), None)
     if not p:
         raise ValueError("计划不存在")
-    allowed = {"anchor_date", "calendar_id", "open_dates", "account", "channel"}
+    from fund.fund_contracts import plan_currency
+    if "currency" in settings:
+        settings["currency"] = plan_currency(settings["currency"])
+    allowed = {"anchor_date", "calendar_id", "open_dates", "account", "channel", "currency"}
     if set(settings) - allowed:
         raise ValueError("已生成事项的计划规则应新建后续计划，不能重写旧周期")
     if any(r.get("plan_id") == plan_id for r in ledger.list_saved("occurrence")):

@@ -1329,12 +1329,14 @@ def task_fund_nav_refresh(*, backfill_only=False):
         holdings = valuation_profiles(fund_db.get_holdings())
         from portfolio.daily_pnl import calculate_fund_pnl, upsert_fund_pnl
         from fund.fund_ledger import read as read_fund_ledger
-        events=read_fund_ledger()['transactions']
+        book = read_fund_ledger()
+        events = book['transactions']
         for holding in holdings:
+            holding['positions'] = [{k: p[k] for k in ('account','channel','shares')} for p in book.get('positions', []) if p['code'] == holding['code']]
             holding['day_transactions']=[e for e in events if e['code']==holding['code'] and e['confirmation_date']==snap_date]
         fund_result = calculate_fund_pnl(holdings, nav_cache, snap_date)
-        flow_fields = ("txn_type", "delta_shares", "cash_paid", "cash_received")
-        basis = [{"code": holding["code"], "shares": holding["shares"],
+        flow_fields = ("txn_type", "delta_shares", "cash_paid", "cash_received", "nav_date", "account", "channel", "amount", "nav")
+        basis = [{"code": holding["code"], "shares": holding["shares"], "positions": holding["positions"],
                   "day_transactions": [{field: event.get(field) for field in flow_fields}
                                        for event in holding["day_transactions"]]}
                  for holding in holdings]

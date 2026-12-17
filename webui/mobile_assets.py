@@ -82,7 +82,7 @@ def _positions(kind, rows, *, exited=(), excluded=(), value=lambda row: row.get(
         "position_count": len(rows), "valued_count": len(values), "excluded_count": len(rows) - len(included),
         "dated_count": len(dates), "as_of_from": dates[0] if dates else None, "as_of_to": dates[-1] if dates else None,
         **({"anomaly_count": anomalies} if anomalies else {}),
-        **({"daily_pnl_position_count": len(included) + len(exited)} if exited else {}),
+        **({"daily_pnl_position_count": len(included) + len(exited)} if exited or len(included) != len(rows) else {}),
         **({"daily_pnl": f"{sum(latest_changes, Decimal(0)):.2f}", "daily_pnl_on": latest,
             "daily_pnl_count": len(latest_changes)} if latest_changes else {}),
     }
@@ -139,6 +139,10 @@ def combined_overview(read_stocks, read_funds, *, timings=None):
               and (row.get("today_pnl") is not None or row.get("today_pnl_cny") is not None)]
     if funds is not None:
         funds = [row for row in funds if (_amount(row.get("shares")) or Decimal(0)) > 0]
+    # Retain market value of active stocks, suppress only overlapping exit-day P&L.
+    exited_codes = {str(row["code"]) for row in exited}
+    if stocks and exited_codes:
+        stocks = [{**row, "today_pnl": None} if potential_fund_duplicate(row, exited_codes) else row for row in stocks]
     cash, cash_ms, cash_error = results["cash"]
     cash = cash or {}
     if timings is not None:

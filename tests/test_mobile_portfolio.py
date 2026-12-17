@@ -118,7 +118,8 @@ class MobilePortfolioTest(TestCase):
         fill.update(trade_type="卖出", profit_loss=0, source="ui_manual", note="分批卖出")
         self.ledger.trade_page.return_value["data"]["records"] = [fill]
         detail = self.client.get(PREFIX + "/trades/19", headers=headers).json()
-        self.assertEqual((detail["profit_loss"], detail["source"], detail["note"]), (0, "ui_manual", "分批卖出"))
+        self.assertEqual((detail["profit_loss"], detail["source"], detail["note"]), (None, "ui_manual", "分批卖出"))
+        self.assertFalse(detail["fees_known"])
         listed = self.client.get(PREFIX + "/trades", headers=headers).json()["records"][0]
         self.assertTrue({"source", "note", "profit_loss"}.isdisjoint(listed))
         fill["profit_loss"] = None
@@ -828,7 +829,7 @@ def test_combined_preserves_closed_day_result_and_separates_cash_events():
     account.repo = SimpleNamespace(list=lambda *args, **kwargs: facts)
     cash = account.mobile_cash(owner="example", through=day)
     account.repo = SimpleNamespace(list=lambda *args, **kwargs: facts * 500)
-    assert "cash_events" not in account.mobile_cash(owner="example", through=day)
+    assert account.mobile_cash(owner="example", through=day)["cash_events"]["fee"] == "1000.00"
     stock = {"holdings": [], "trading_day": {"date": day, "net": "197.00", "codes": ["510000"]}}
     with patch("webui.mobile_assets._cash", return_value=cash):
         result = combined_overview(lambda: stock, lambda: {"holdings": []})

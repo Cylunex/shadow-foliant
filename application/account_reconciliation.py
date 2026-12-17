@@ -68,15 +68,12 @@ class AccountReconciliation:
 
     def latest_cash_balance(self, *, owner, through=None):
         """Return one explicit confirmed cash balance, never a derived estimate."""
-        return self._cash_balance(self.repo.list("account_fact", owner=owner, limit=2000), through)
+        return self._cash_balance(self.repo.list("account_fact", owner=owner, limit=None), through)
 
     def mobile_cash(self, *, owner, through):
         """Account-wide confirmed facts. Do not assign them to a security or deduct fees twice."""
-        rows = self.repo.list("account_fact", owner=owner, limit=2000)
+        rows = self.repo.list("account_fact", owner=owner, limit=None)
         result = self._cash_balance(rows, through)
-        # The store caps results by insertion time. A partial page cannot prove a daily sum.
-        if len(rows) >= 2000:
-            return result
         events = {}
         for row in rows:
             kind = row.get("kind")

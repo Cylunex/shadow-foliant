@@ -4,7 +4,7 @@ import json
 from decimal import Decimal
 
 from fund import fund_ledger as ledger
-from fund.fund_contracts import fingerprint, now
+from fund.fund_contracts import fingerprint, now, plan_currency
 
 
 class OccurrenceConflict(ValueError):
@@ -18,6 +18,10 @@ class OccurrenceMissing(ValueError):
 def actions_for(item, today):
     if not item.get("execution_date") or item["execution_date"] > today:
         return []
+    try:
+        plan_currency(item.get("currency"))
+    except ValueError:
+        return ["skip"] if item["status"] == "pending" else []
     if item["status"] == "pending":
         return ["confirm", "skip"]
     if item["status"] == "partial":
@@ -52,7 +56,7 @@ def resolve(occurrence_id, *, action, revision, trade, source_scope, request_key
             ledger._save(cur, "occurrence", occurrence_id, item)
         else:
             row = {
-                **trade, "code": item["code"], "name": item.get("name"),
+                **trade, "currency": plan_currency(item.get("currency")), "code": item["code"], "name": item.get("name"),
                 "account": item.get("account"), "channel": item.get("channel"),
                 "txn_type": "定投", "occurrence_id": occurrence_id, "source": "mobile_receipt",
             }
