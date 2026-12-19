@@ -6,6 +6,8 @@ import json
 import re
 from zoneinfo import ZoneInfo
 
+from fund.nav_disclosure import FIELDS, describe
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FAILED_STATES = {"error", "failed", "timeout", "interrupted", "degraded", "partial"}
 
@@ -139,6 +141,22 @@ def effective_task_run(task: dict) -> dict | None:
     return scheduled or manual
 
 
+def _disclosure_counts(detail):
+    return {key: int(m[1]) for key in FIELDS.values()
+            if (m := re.search(rf"\b{key}=(\d+)\b", detail))}
+
+
+def _waiting_only(name, detail):
+    if name not in {"fund_nav_refresh", "fund_nav_backfill", "daily_pnl_snapshot", "fund_evening"}:
+        return False
+    coverage = re.search(r"\b(?:fresh|fund)=(\d+)/(\d+)\b", detail)
+    counts = _disclosure_counts(detail)
+    waiting = counts.pop("overseas_pending", 0)
+    if not coverage or not waiting or int(coverage[2]) - int(coverage[1]) != waiting or any(counts.values()):
+        return False
+    return not re.search(r"notification_failed|fund_(?!nav_refresh=)\w+=(?:partial|degraded|error|timeout)", detail)
+
+
 def summarize_task_health(tasks: list[dict], *, recent_limit: int = 5) -> dict:
     failed, disabled_core, paused = [], [], []
     for task in tasks:
@@ -150,6 +168,8 @@ def summarize_task_health(tasks: list[dict], *, recent_limit: int = 5) -> dict:
             continue
         last = effective_task_run(task)
         if last and last.get("status") in FAILED_STATES:
+            if last["status"] == "partial" and _waiting_only(task["name"], last.get("error") or ""):
+                continue
             failed.append({"name": task["name"], "status": last["status"],
                            "error": last.get("error"),
                            "at": last.get("finished_at") or last.get("started_at")})
@@ -183,11 +203,9 @@ def _nav_summary(name, detail, day):
     if not coverage or int(coverage[1]) >= int(coverage[2]):
         return None
     facts = [f"收益已计入 {coverage[1]}/{coverage[2]} 只"]
-    for field, label in (("awaiting_disclosure", "来源未披露"), ("source_unavailable", "来源不可用"),
-                         ("actions_pending", "分红拆分待核实"), ("deferred", "本轮未处理")):
-        count = re.search(rf"\b{field}=(\d+)\b", detail)
-        if count and int(count[1]):
-            facts.append(f"{label} {count[1]} 只")
+    disclosure = describe(_disclosure_counts(detail))
+    if disclosure:
+        facts.append(disclosure)
     if name == "fund_evening":
         for step, label in (("fund_weekly_review", "周复盘"), ("fund_target_check", "目标检查")):
             if re.search(rf"\b{step}=(partial|degraded)\b", detail):
@@ -246,6 +264,8 @@ def task_issues(tasks):
                 reported.add(day)
             elif measured and day not in reported:
                 issue["summary"] = summary
+                if _waiting_only(name, detail):
+                    issue["title"] = "境外基金正常待披露"
                 reported.add(day)
         issue["runs"].append({"name": name, "cn": cn, "at": at, "status": status, "summary": summary})
     return sorted(groups.values(), key=lambda issue: not issue["failure"])

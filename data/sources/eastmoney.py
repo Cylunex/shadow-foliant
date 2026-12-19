@@ -183,6 +183,30 @@ def recent_money_income(code):
     return frame
 
 
+def _accumulation_evidence(row, previous):
+    """Validate a single BC RMB return. Neither an empty BONUS nor a share name alone suffices."""
+    from decimal import Decimal, InvalidOperation
+
+    if "BONUS" not in row or isinstance(row["BONUS"], bool) or row["BONUS"] not in ("", 0, "0", "0.0000"):
+        return None
+    try:
+        current = Decimal(str(row["NAV"]))
+        prior = Decimal(str(previous["NAV"]))
+        change = Decimal(str(row["NAVCHG"]))
+        rate = Decimal(str(row["NAVCHGRT"]))
+        if not all(x.is_finite() for x in (current, prior, change, rate)) or min(current, prior) <= 0:
+            return None
+        # NAVCHGRT is quoted in percentage points to four decimals. Large
+        # discontinuities need separate split evidence even on this bond class.
+        if current - prior != change or abs(rate) >= 10 or abs(change * 100 / prior - rate) > Decimal("0.00005"):
+            return None
+    except (InvalidOperation, KeyError, ValueError):
+        return None
+    return {"actions_status": "ready", "basis": "hk_accumulation_nav_change",
+            "previous_date": previous["PDATE"], "previous_nav": float(prior),
+            "nav_change": float(change), "return_pct": float(rate)}
+
+
 def recent_hk_nav(code):
     """Resolve the exact RMB share class before reading its dated HKFDApi NAVs."""
     from urllib.parse import urlencode
@@ -195,11 +219,12 @@ def recent_hk_nav(code):
     day = now()[:10]
     directory = fetch(dict(m='MethodFundList', action=1, pageindex=0, pagesize=5000, dy=1,
                            date1=day, date2=day, sortfield='Y', sorttype=-1, isbuy=0))
-    ids = {row['HKFCODE'] for row in directory if str(row.get('FCODE')) == code and
-           row.get('CURRENCY') == '人民币' and row.get('HKFCODE')}
-    if len(ids) != 1:
+    matches = [row for row in directory if str(row.get('FCODE')) == code and
+               row.get('CURRENCY') == '人民币' and row.get('HKFCODE')]
+    if len(matches) != 1:
         return pd.DataFrame()
-    identity = ids.pop()
+    share = matches[0]
+    identity = share['HKFCODE']
     rows = fetch(dict(m='MethodJZ', action=2, hkfcode=identity, pageindex=0, pagesize=40, date1='', date2=''))
     if not rows or any(str(row.get('FCODE')) != code or row.get('HKFCODE') != identity or
                        row.get('CURRENCY') not in ('人民币', '元') for row in rows):
@@ -210,11 +235,25 @@ def recent_hk_nav(code):
     frame['date'] = pd.to_datetime(frame['date'], errors='coerce')
     for col in ('unit_nav', 'acc_nav', 'daily_return'):
         frame[col] = pd.to_numeric(frame[col], errors='coerce')
-    frame = frame.dropna(subset=['date', 'unit_nav']).sort_values('date').reset_index(drop=True)
-    if frame['date'].duplicated().any() or (frame['unit_nav'] <= 0).any():
+    frame = frame.sort_values('date').reset_index(drop=True)
+    if (frame['date'].isna().any() or frame['date'].duplicated().any()
+            or any(not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r["PDATE"])) for r in rows)
+            or not frame['unit_nav'].between(0, float('inf'), inclusive='neither').all()
+            or frame['date'].max() > pd.Timestamp(day)):
         return pd.DataFrame()
+    # HSBC Asian Bond BC RMB is an accumulation class (968103). Other
+    # classes, including distributing classes of this fund, remain unknown.
+    dated = {}
+    if (code, str(identity), share.get("SHORTNAME")) == ("968103", "1002200697", "汇丰亚洲债券BC类-人民币"):
+        ordered = sorted(rows, key=lambda r: r["PDATE"])
+        frame.attrs["unpaired_date"] = ordered[0]["PDATE"]
+        for previous, row in zip(ordered, ordered[1:]):
+            evidence = _accumulation_evidence(row, previous)
+            if evidence:
+                dated[row["PDATE"]] = evidence
     frame.attrs.update(source='eastmoney_hk_nav', upstream='eastmoney', recent_only=True,
                        retrieved_at=now(), actions_status='unknown', unit_nav_kind='confirmed',
+                       dated_actions=dated,
                        actions={'reasons': ['hk_corporate_actions_unverified']},
                        quality={'status':'ready', 'reasons':[]})
     return frame

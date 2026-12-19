@@ -52,7 +52,7 @@ export default {
           <thead><tr><component :is="sortHeader" v-for="c in hcols" :key="c.k" :column="c.k" :label="c.t"/><th></th></tr></thead>
           <tbody><tr v-for="h in sortedHoldings" :key="h.code">
             <td><a class="link" :href="symbolHref('fund',h.code)">{{h.code}}</a></td><td>{{h.name||'—'}}</td><td>{{fmt(h.shares)}}</td>
-            <td>{{fmt4(h.cost_nav)}}</td><td>{{fmt4(h.est_nav)}}<span v-if="h.nav_date" style="color:var(--muted);font-size:11px"> {{h.nav_date.slice(5)}}</span></td>
+            <td>{{fmt4(h.cost_nav)}}</td><td>{{fmt4(h.est_nav)}}<span v-if="h.nav_date" style="color:var(--muted);font-size:11px"> {{h.nav_date.slice(5)}}</span><div v-if="h.nav_note" class="sub">{{h.nav_note}}</div></td>
             <td>{{money(h.mv)}} {{h.currency||'CNY'}}</td><td :class="cls(h.pnl_pct)">{{money(h.pnl)}}</td><td :class="cls(h.pnl_pct)">{{pct(h.pnl_pct)}}</td>
             <td :class="cls(h.daily_return)">{{h.daily_return!=null ? pct(h.daily_return/100) : '—'}}</td><td :class="cls(h.today_pnl)">{{h.today_pnl!=null ? money(h.today_pnl) : '—'}}</td>
             <td><button type="button" class="ghost" :disabled="m.removing" @click="del(h)">移除</button></td>

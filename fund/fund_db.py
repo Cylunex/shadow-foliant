@@ -612,6 +612,11 @@ def _attach_nav_evidence(out, snapshots):
         evidence = (record.get('evidence') or metadata) if record else {}
         evidence = evidence if isinstance(evidence, dict) else {}
         info.update({k: evidence.get(k) for k in ('source', 'upstream', 'actions_status', 'unit_nav_kind')})
+        if evidence.get("basis") == "hk_accumulation_nav_change" and (
+                info["prev_nav_date"] != evidence.get("previous_date")
+                or info["prev_nav"] != evidence.get("previous_nav")
+                or info["daily_return"] != evidence.get("return_pct")):
+            info["actions_status"] = "unknown"
         if not info.get('actions_status'):
             info['actions_status'] = 'unknown'
     return out
@@ -648,7 +653,9 @@ def save_nav(code: str, nav_df, *, refresh_through: str = None):
         if nav_df.empty:
             return 0
     incoming = nav_records(nav_df)
-    metadata = nav_df.attrs
+    metadata = dict(nav_df.attrs)
+    dated_actions = metadata.pop('dated_actions', {})
+    unpaired_date = metadata.pop("unpaired_date", None)
     evidence_fields = ('source', 'upstream', 'actions_status', 'unit_nav_kind')
     evidence = {key: metadata.get(key) for key in evidence_fields}
     keys = ['code', 'nav_date']
@@ -682,7 +689,14 @@ def save_nav(code: str, nav_df, *, refresh_through: str = None):
             old = records.get(when, {})
             old_evidence = old.get('evidence') or {}
             same_unit = _f(old.get('unit_nav')) == values[2]
-            if (same_unit and old_evidence.get('actions_status') == 'ready'
+            if metadata.get("source") == "eastmoney_hk_nav":
+                row_evidence = {**evidence, **dated_actions.get(when, {})}
+                # The page boundary has no preceding observation. A rolling
+                # refresh must not erase previously verified evidence there.
+                if (when == unpaired_date and same_unit and old_evidence.get('basis') == 'hk_accumulation_nav_change'
+                        and old.get("daily_return") == row.get("daily_return") and when not in dated_actions):
+                    continue
+            elif (same_unit and old_evidence.get('actions_status') == 'ready'
                     and evidence['actions_status'] != 'ready'):
                 # A failed distribution request cannot retract dated evidence.
                 row = {**row, **{k: old[k] for k in ('cash_dividend', 'split_ratio',

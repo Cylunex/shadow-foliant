@@ -4,6 +4,8 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from typing import Any
 
+from fund.nav_disclosure import progress as _nav_progress
+
 router = APIRouter(prefix="/api/fund")
 
 
@@ -27,23 +29,6 @@ def call(fn, *args, **kwargs):
 class LedgerRequest(BaseModel):
     rows: list[dict[str, Any]] = Field(max_length=2000)
     expected_version: str | None = None
-
-
-def _nav_progress(overview):
-    """Show disclosure coverage separately from the current day's cash P&L."""
-    from data.research_store import ResearchStore
-    day = overview["as_of"]
-    store = ResearchStore(ensure_schema=False)
-    state = store.calendar_consensus(day, inclusive=True)
-    if not state.get("ready"):
-        return None
-    target = day if state.get("latest_confirmed_open_date") == day else store.closed_session_reference(day)
-    if not target:
-        return None
-    holdings = overview["holdings"]
-    covered = sum(target <= (row.get("nav_date") or "") <= day for row in holdings)
-    return {"target": target, "closed": target != day, "covered": covered,
-            "pending": len(holdings) - covered}
 
 
 @router.get("/workspace")

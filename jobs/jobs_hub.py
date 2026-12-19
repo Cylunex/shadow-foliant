@@ -1247,9 +1247,10 @@ def task_fund_nav_refresh(*, backfill_only=False):
         import time as fund_refresh_time
         ordered=sorted(codes)
         from data.research_store import ResearchStore
+        from fund.nav_disclosure import absence, diagnostics, recent_sessions
+        store = ResearchStore(ensure_schema=False)
         target_day = snap_date
         if backfill_only:
-            store = ResearchStore(ensure_schema=False)
             state = store.calendar_consensus(snap_date, inclusive=True)
             target_day = None
             if state.get('ready'):
@@ -1281,6 +1282,9 @@ def task_fund_nav_refresh(*, backfill_only=False):
         saved = attempted = 0
         gaps = {}
         recent_hk = {}
+        profiles = {p['code']: p for p in list_saved('profile')} if pending else {}
+        sessions = recent_sessions(store, snap_date) if pending else []
+        fetched = {}
         for code in pending:
             if fund_refresh_time.monotonic() >= deadline:
                 break
@@ -1295,13 +1299,34 @@ def task_fund_nav_refresh(*, backfill_only=False):
             else:
                 if backfill_only and df.attrs.get('source') == 'eastmoney_hk_nav':
                     recent_hk[code] = df
-                saved += fund_db.save_nav(code, df, refresh_through=target_day)
-                if not df['date'].astype(str).str[:10].eq(target_day).any():
-                    gaps[code] = 'target_date_absent_at_source'
-                elif df.attrs.get('actions_status') != 'ready':
-                    gaps[code] = ','.join((df.attrs.get('actions') or {}).get('reasons', [])) or 'actions_unknown'
+                from fund.fund_contracts import audit_nav
+                audit = audit_nav(df)
+                dates = df['date'].astype(str).str[:10] if 'date' in df else None
+                if audit['status'] != 'ready':
+                    gaps[code] = 'nav_anomaly'
+                else:
+                    saved += fund_db.save_nav(code, df, refresh_through=target_day)
+                    if not dates.eq(target_day).any():
+                        gaps[code] = absence(code, profiles.get(code), audit['end'], target_day, snap_date, sessions)
+                    else:
+                        fetched[code] = float(df.loc[dates.eq(target_day), 'unit_nav'].iloc[0])
             save_fund_workspace('nav_refresh_cursor', cursor_key,
                                 {'slot': cursor_key, 'offset': code_offsets[code]})
+        if fetched:
+            written = fund_db.get_nav_pairs(fetched, upto_date=target_day)
+            for code, value in fetched.items():
+                pair = written.get(code) or {}
+                if pair.get('nav_date') != target_day or pair.get('unit_nav') != value or not pair.get('prev_nav'):
+                    gaps[code] = 'nav_anomaly'
+                elif pair.get('actions_status') != 'ready':
+                    gaps[code] = 'actions_pending'
+        counts = diagnostics(gaps, pending[attempted:])
+        classification = ' '.join(f"{k}={v}" for k, v in counts.items() if k != 'deferred')
+        def record_gaps(fresh, total):
+            save_fund_workspace('nav_backfill_diagnostics', target_day, {
+                'target': target_day, 'observed_at': started, 'source_gaps': gaps,
+                'deferred_codes': pending[attempted:], 'fresh': fresh, 'total': total, 'counts': counts})
+
         progress = (f"attempted={attempted}/{len(codes)} already_ready={len(codes) - len(pending)} "
                     f"deferred={len(pending) - attempted} budget_s={budget}")
         from portfolio.daily_pnl import reconcile_fund_pnl, retry_historical_nav
@@ -1316,16 +1341,10 @@ def task_fund_nav_refresh(*, backfill_only=False):
             complete = not codes or (total is not None and fresh == total
                                      and not gaps and attempted == len(pending))
             status = 'success' if complete else 'partial'
-            awaiting = sum(v == 'target_date_absent_at_source' for v in gaps.values())
-            unavailable = sum(v == 'source_unavailable' for v in gaps.values())
             detail = (f"nav_rows={saved} {progress} "
-                      f"target={target_day} fresh={fresh}/{total} "
-                      f"awaiting_disclosure={awaiting} source_unavailable={unavailable} "
-                      f"actions_pending={len(gaps) - awaiting - unavailable} "
+                      f"target={target_day} fresh={fresh}/{total} {classification} "
                       f"corrected_dates={','.join(corrected) or 'none'}")
-            save_fund_workspace('nav_backfill_diagnostics', target_day, {
-                'target': target_day, 'observed_at': started, 'source_gaps': gaps,
-                'deferred_codes': pending[attempted:], 'fresh': fresh, 'total': total})
+            record_gaps(fresh, total)
             _log_run(job, status, error=detail, started_at=started,
                      finished_at=datetime.now(_RUN_TIMEZONE).isoformat(), notify=False)
             return {'status': status, 'error': detail}
@@ -1355,10 +1374,12 @@ def task_fund_nav_refresh(*, backfill_only=False):
                  for holding in holdings]
         upsert_fund_pnl(snap_date, **fund_result, basis=basis)
         status = ('success' if fund_result['fund_fresh_count'] == fund_result['fund_total_count']
-                  else 'partial')
+                  and not gaps and attempted == len(pending) else 'partial')
+        if codes:
+            record_gaps(fund_result['fund_fresh_count'], fund_result['fund_total_count'])
         detail = (f'funds={len(codes)} nav_rows={saved} {progress} snap={snap} '
                   f'fund_pnl={fund_result["fund_daily_pnl"]:.0f} '
-                  f'fresh={fund_result["fund_fresh_count"]}/{fund_result["fund_total_count"]}')
+                  f'fresh={fund_result["fund_fresh_count"]}/{fund_result["fund_total_count"]} {classification}')
         _log_run(job, status, error=detail, started_at=started,
                  finished_at=datetime.now(ZoneInfo('Asia/Shanghai')).isoformat())
         return {'status': status, 'error': detail}
@@ -1449,6 +1470,12 @@ def task_daily_pnl_snapshot():
                     if r.get('stock_anomaly_count'):
                         _stock_note += f"（含{r['stock_anomaly_count']}只异常报价）"
                 coverage_note = f'，另有 {fund_missing} 只未计入' if fund_missing else ''
+                if fund_missing:
+                    from fund.nav_disclosure import snapshot_disclosure
+                    note, metrics = snapshot_disclosure(snap_date, fund_fresh, fund_total)
+                    if note:
+                        coverage_note += '，' + note
+                        err += ' ' + metrics
                 pnl_label = '已更新部分盈亏' if partial else '今日盈亏'
                 lines = [
                     f"{emoji} {pnl_label} {tp:+,.0f} 元 ({tpct:+.2f}%){_fund_note}{_stock_note}",

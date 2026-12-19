@@ -16,7 +16,8 @@ export default {
       <p v-if="s.workspace?.overview.nav_progress">
         {{s.workspace.overview.nav_progress.closed ? '休市 · 最近交易日' : '交易日'}}
         {{s.workspace.overview.nav_progress.target}} · 净值已更新 {{s.workspace.overview.nav_progress.covered}} / {{s.workspace.overview.total_count}} 只
-        <span v-if="s.workspace.overview.nav_progress.pending"> · {{s.workspace.overview.nav_progress.pending}} 只待披露或核验</span>
+        <span v-if="s.workspace.overview.nav_progress.summary"> · {{s.workspace.overview.nav_progress.summary}}</span>
+        <span v-else-if="s.workspace.overview.nav_progress.pending"> · {{s.workspace.overview.nav_progress.pending}} 只待披露或核验</span>
       </p>
       <p v-if="s.workspace && !s.workspace.overview.nav_progress?.closed">{{s.workspace.overview.as_of}} · 已确认 {{s.workspace.overview.fresh_count}} / {{s.workspace.overview.total_count}} 只 · 已确认部分收益 {{money(s.workspace.overview.confirmed_daily_pnl)}}</p>
       <p v-if="s.workspace?.overview.investor_performance?.status==='ready'">已核验现金流收益 {{money(s.workspace.overview.investor_performance.net_profit)}} · 资金加权年化 {{pct(s.workspace.overview.investor_performance.annualized_irr)}}</p>

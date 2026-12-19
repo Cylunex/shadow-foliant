@@ -198,6 +198,7 @@ def holdings_snapshot(as_of=None, *, holdings=None, navs=None, transactions=None
                 "profile": profile,
                 "data_basis": info.get("unit_nav_kind") or "confirmed_nav",
                 "source": info.get("source"),
+                "actions_status": info.get("actions_status"),
                 "unknown_cost_history": not books or code in incomplete_history,
                 "lots": lots[code],
             }

@@ -355,7 +355,7 @@ def retry_historical_nav(queue, deadline, *, limit=4, recent_hk=None):
                 status = "date_missing"
                 if df["date"].astype(str).str[:10].eq(day).any():
                     status = "awaiting_evidence"
-                    if df.attrs.get("actions_status") == "ready":
+                    if df.attrs.get("dated_actions", {}).get(day, df.attrs).get("actions_status") == "ready":
                         fund_db.save_nav(code, df, refresh_through=day)
                         status = "refreshed"
         except Exception as error:
@@ -407,13 +407,28 @@ def _retry_state(cur):
 def fund_gap_report(days=90):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
-    until = datetime.now(ZoneInfo("Asia/Shanghai")).date() + timedelta(days=1)
+    from fund.nav_disclosure import LABELS, gap_reason, recent_sessions
+    from fund.fund_ledger import list_saved
+    from data.research_store import ResearchStore
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    until = today + timedelta(days=1)
     report = _fund_review(until.isoformat(), days, write=False)
     conn = _conn()
     try:
         report["last_reconciliation"] = _retry_state(conn.cursor())
     finally:
         conn.close()
+    missing = [(row["date"], gap) for row in report["days"] for gap in row["gaps"]
+               if gap["reason"] in ("missing_nav", "nav_date_mismatch")]
+    if missing:
+        profiles = {row["code"]: row for row in list_saved("profile")}
+        diagnostics = {row["target"]: row for row in list_saved("nav_backfill_diagnostics")}
+        sessions = recent_sessions(ResearchStore(ensure_schema=False), today.isoformat())
+        for target, gap in missing:
+            code = gap["code"]
+            kind = gap_reason(code, profiles.get(code), gap["nav_date"], target,
+                              today.isoformat(), sessions, diagnostics.get(target, {}))
+            gap.update(nav_status=kind, nav_note=LABELS[kind])
     return report
 
 

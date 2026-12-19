@@ -355,6 +355,12 @@ def funds():
     columns = ("code", "name", "currency", "mv_cny", "today_pnl_cny", "shares", "cost_nav", "cost", "nav", "nav_date", "mv", "today_pnl",
                "pnl", "pnl_pct", "state", "unknown_cost_history", "unit_nav_kind",
                "reported_unit_nav", "income_per_10000", "yield_7d")
+    from fund.nav_disclosure import progress
+    try:
+        result["nav_progress"] = progress({**snapshot, "holdings": active})
+    except Exception:
+        result["nav_progress"] = None
+    columns += ("nav_status", "nav_note")
     result["holdings"] = [fields(row, columns) for row in active]
     result["exited"] = [dict(fields(row, columns), exited=True) for row in exited]
     result["daily_pnl_position_count"] = len(active) + len(exited)
