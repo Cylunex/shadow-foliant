@@ -222,3 +222,26 @@ def test_historical_refresh_is_bounded_and_rotates_without_writing_incomplete_na
     daily_pnl.retry_historical_nav(queue, float("inf"), limit=1)
     assert save.call_args.args[0] == "000002" and save.call_args.kwargs["refresh_through"] == day
     assert queue[0]["offset"] == 0
+
+
+def test_hk_history_reuses_only_this_runs_page_and_validates_each_date(monkeypatch):
+    import pandas as pd
+    import fund_data
+    import fund_db
+    from fund import fund_ledger
+
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    queue = [{"pending": [{"code": "968999", "date": day} for day in days]}]
+    frame = pd.DataFrame({"date": days[:2], "unit_nav": [1.2, 1.3]})
+    frame.attrs.update(source="eastmoney_hk_nav", actions_status="unknown")
+    fetch, save = mock.Mock(return_value=frame), mock.Mock()
+    monkeypatch.setattr(fund_data, "get_nav_history", fetch)
+    monkeypatch.setattr(fund_db, "save_nav", save)
+    monkeypatch.setattr(fund_ledger, "save", lambda kind, key, value: queue.__setitem__(0, value))
+    daily_pnl.retry_historical_nav(queue, float("inf"), recent_hk={"968999": frame})
+    fetch.assert_not_called()
+    assert [a["status"] for a in queue[0]["attempts"]] == [
+        "awaiting_evidence", "awaiting_evidence", "date_missing"]
+    daily_pnl.retry_historical_nav(queue, float("inf"))
+    fetch.assert_called_once_with("968999", require_date=days[0])
+    save.assert_not_called()

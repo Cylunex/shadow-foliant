@@ -13,6 +13,9 @@ Agent 工具分组 — 借鉴 go-stock tool_groups.go 设计
 """
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from typing import Dict, Any, List
 
 
@@ -377,11 +380,27 @@ def collect_chipset_context(symbol: str) -> Dict[str, Any]:
     return ctx
 
 
+_batch_macro_us = ContextVar('batch_macro_us', default=None)
+
+
+@contextmanager
+def share_macro_us_for_scan():
+    """同一轮逐股分析共用一次宏观采集，含来源暂不可用的结果。"""
+    token = _batch_macro_us.set({})
+    try:
+        yield
+    finally:
+        _batch_macro_us.reset(token)
+
+
 def collect_macro_us_context(symbol: str = None) -> Dict[str, Any]:
     """采集美国宏观面板（FRED API + yfinance fallback）
 
     无 symbol 依赖，纯市场层面。返回 snapshot + 文本摘要。
     """
+    batch = _batch_macro_us.get()
+    if batch:
+        return deepcopy(batch)
     ctx: Dict[str, Any] = {'errors': []}
     try:
         from fred_economic_data import get_fed_snapshot, format_snapshot
@@ -390,7 +409,9 @@ def collect_macro_us_context(symbol: str = None) -> Dict[str, Any]:
         ctx['fred_summary_text'] = format_snapshot(snap)
         ctx['fred_api_configured'] = bool(__import__('os').getenv('FRED_API_KEY', '').strip())
     except Exception as e:
-        ctx['errors'].append(f'fred_snapshot: {e}')
+        ctx['errors'].append(f'fred_snapshot: {type(e).__name__}')
+    if batch is not None:
+        batch.update(deepcopy(ctx))
     return ctx
 
 

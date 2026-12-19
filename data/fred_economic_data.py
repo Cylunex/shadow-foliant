@@ -81,7 +81,8 @@ def _fetch_fred_series(series_id: str, days: int = 365) -> List[Dict[str, Any]]:
                 continue
         return out
     except Exception as e:
-        print(f'[FRED] {series_id} 拉取失败: {e}')
+        # HTTP 异常文本可能含查询参数中的凭据。
+        print(f'[FRED] {series_id} 拉取失败: {type(e).__name__}')
         return []
 
 
@@ -89,11 +90,9 @@ def _fetch_yfinance_fallback(ticker: str, days: int = 90) -> List[Dict[str, Any]
     """无 FRED key 时用 Yahoo Finance V8 API（比 yfinance 库稳定）"""
     import requests
     headers = {'User-Agent': 'Mozilla/5.0'}
-    import config as _cfg
-    proxies = _cfg.PROXIES.copy()
-    if not proxies.get('http') and not proxies.get('https'):
-        proxies = None
     try:
+        from config import PROXIES
+        proxies = dict(PROXIES) if PROXIES else None
         # 映射 ticker 到 Yahoo V8 格式
         v8_map = {'^TNX': '%5ETNX', '^VIX': '%5EVIX', 'DX-Y.NYB': 'DX-Y.NYB'}
         sym = v8_map.get(ticker, ticker)
@@ -113,7 +112,7 @@ def _fetch_yfinance_fallback(ticker: str, days: int = 90) -> List[Dict[str, Any]
                 out.append({'date': d, 'value': float(closes[i])})
         return out[::-1]  # 最新在前
     except Exception as e:
-        print(f'[FRED-fallback] Yahoo V8 {ticker} 失败: {e}')
+        print(f'[FRED-fallback] Yahoo V8 {ticker} 失败: {type(e).__name__}')
         return []
 
 

@@ -32,6 +32,7 @@ import concurrent.futures
 from db_compat import USE_POSTGRES, connect as db_connect
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
+from agent_tool_groups import share_macro_us_for_scan
 from jobs.isolated_runtime import record_outcome
 from jobs.task_health import scheduled_outcome
 from jobs.task_history import dependency_satisfied, scheduled_today
@@ -616,6 +617,11 @@ def _wait_kline_prefetch(job: str, max_wait: int = None, poll: int = 10) -> bool
     return _wait_task_dependency(job, 'kline_prefetch', max_wait=max_wait, poll=poll)
 
 
+# 首次策略扫描还要逐股取数和深度分析。留出 15 分钟，另留 1 分钟收尾。
+_SCAN_RESERVE_SECONDS = 900
+_BACKTEST_WRAP_SECONDS = 60
+
+
 def task_daily_backtest(*, retry_only=False):
     """盘后批量回测 + 策略基因组进化：全股池回测 → 横截面评分 → 变异 → 反哺AI。
 
@@ -630,6 +636,7 @@ def task_daily_backtest(*, retry_only=False):
       6. 推送进化日报（替换旧纯文本）
     """
     job = 'daily_backtest'
+    deadline = time.monotonic() + _TASK_HARD_TIMEOUTS[job]
     try:
         from automation_config import is_enabled
         if not is_enabled(job):
@@ -646,8 +653,9 @@ def task_daily_backtest(*, retry_only=False):
         detail = latest.get('error') or ''
         if not (detail.startswith('execution_timeout:') or 'resume_pending' in detail):
             return
+    # 部分扫描也可能已经写入信号，回测续跑不得再次分析和入库。
     scan_result = _latest_job_run_since('wf_daily_strategy_scan', day_start) if retry_only else None
-    scan_done = (scan_result or {}).get('status') in {'success', 'skipped'}
+    scan_done = (scan_result or {}).get('status') in {'success', 'skipped', 'partial'}
     # NAS 最重的“全池 × 全变体”进化无需每天重复。默认一/三/五跑完整进化，
     # 二/四仍执行当日策略命中扫描，交易决策不断档，CPU/发热显著下降。
     try:
@@ -659,14 +667,15 @@ def task_daily_backtest(*, retry_only=False):
         full_days = {1, 3, 5}
     if current.isoweekday() not in full_days:
         try:
-            _daily_strategy_scan()
-            _log_run(job, 'success', error='light_mode=strategy_scan_only',
-                     started_at=started, finished_at=datetime.now().isoformat())
+            status = scan_result['status'] if scan_done else _daily_strategy_scan()
+            # 轻扫描没有其他工作，终态沿用子任务，异常由子任务负责告警。
+            _log_run(job, status, error=f'light_mode=strategy_scan_only scan={status}',
+                     started_at=started, finished_at=datetime.now(_RUN_TIMEZONE).isoformat(),
+                     notify=False)
         except Exception as e:
             _log_run(job, 'error', error=f'light_mode scan failed: {e}',
-                     started_at=started, finished_at=datetime.now().isoformat())
+                     started_at=started, finished_at=datetime.now(_RUN_TIMEZONE).isoformat())
         return
-    deadline = time.monotonic() + _TASK_HARD_TIMEOUTS.get(job, 3600)
     try:
         from portfolio_db import portfolio_db
         from stock_data import StockDataFetcher
@@ -815,9 +824,10 @@ def task_daily_backtest(*, retry_only=False):
         tasks = [(code, name, df, all_variants, plan['split_date'], n_pool)
                  for code, name, df in valid_stocks]
         cancel_event = _TASK_CANCEL_EVENTS.get(job)
+        reserve = 420 if scan_done else _SCAN_RESERVE_SECONDS + _BACKTEST_WRAP_SECONDS
         _per_stock = portfolio_batch(
             tasks, get_indicator_snapshot, save_indicator_snapshot,
-            deadline=min(time.monotonic() + 3000, deadline - 420),
+            deadline=min(time.monotonic() + 3000, deadline - reserve),
             cancelled=cancel_event.is_set if cancel_event else lambda: False,
         )
         completed = len(_per_stock)
@@ -834,7 +844,7 @@ def task_daily_backtest(*, retry_only=False):
             add_section('strategy_evolution', '🧬 策略回测',
                         f'已完成 {completed}/{n_pool} 只，剩余 {n_pool - completed} 只。'
                         '本轮策略评分暂未更新。', max_chars=900, day=day)
-            if not scan_done and time.monotonic() < deadline - 240:
+            if not scan_done and time.monotonic() <= deadline - _SCAN_RESERVE_SECONDS:
                 _daily_strategy_scan()
             _log_run(job, 'partial', error=f'{coverage} resume_pending stale_skipped={stale_skipped}',
                      started_at=started, finished_at=datetime.now(_RUN_TIMEZONE).isoformat(),
@@ -1270,6 +1280,7 @@ def task_fund_nav_refresh(*, backfill_only=False):
         deadline = fund_refresh_time.monotonic() + budget
         saved = attempted = 0
         gaps = {}
+        recent_hk = {}
         for code in pending:
             if fund_refresh_time.monotonic() >= deadline:
                 break
@@ -1282,6 +1293,8 @@ def task_fund_nav_refresh(*, backfill_only=False):
             if df is None or df.empty:
                 gaps[code] = 'source_unavailable'
             else:
+                if backfill_only and df.attrs.get('source') == 'eastmoney_hk_nav':
+                    recent_hk[code] = df
                 saved += fund_db.save_nav(code, df, refresh_through=target_day)
                 if not df['date'].astype(str).str[:10].eq(target_day).any():
                     gaps[code] = 'target_date_absent_at_source'
@@ -1293,7 +1306,7 @@ def task_fund_nav_refresh(*, backfill_only=False):
                     f"deferred={len(pending) - attempted} budget_s={budget}")
         from portfolio.daily_pnl import reconcile_fund_pnl, retry_historical_nav
         if backfill_only:
-            retry_historical_nav(list_saved("pnl_retry"), deadline)
+            retry_historical_nav(list_saved("pnl_retry"), deadline, recent_hk=recent_hk)
         corrected = reconcile_fund_pnl(snap_date)
         if backfill_only:
             from portfolio.daily_pnl import get_pnl
@@ -3226,7 +3239,8 @@ def _parse_tp_sl(text: str, ref_price=None):
     return tp, sl, target
 
 
-def _daily_strategy_scan():
+@share_macro_us_for_scan()
+def _daily_strategy_scan() -> str:
     """🔗 工作流 B：盘后 InStock 13 策略扫描 → 命中股深度 AI 分析 → 入推荐池
 
     股票池：正式 TOP5 + 正式 TOP15其余 + 持仓 + 强势股 TOP30 + 龙虎榜 TOP20（去重）
@@ -3241,11 +3255,11 @@ def _daily_strategy_scan():
         if not is_enabled(job):
             _log_run(job, 'skipped', error='disabled', started_at=datetime.now().isoformat(),
                      finished_at=datetime.now().isoformat())
-            return
+            return 'skipped'
     except Exception:
         pass
     if _skip_if_not_trading(job):
-        return
+        return 'skipped'
 
     started = datetime.now().isoformat()
     try:
@@ -3298,7 +3312,7 @@ def _daily_strategy_scan():
         if not pool:
             _log_run(job, 'success', error='empty_pool',
                      started_at=started, finished_at=datetime.now().isoformat())
-            return
+            return 'success'
 
         # 2. 对池内逐只跑 InStock 13 策略(基因组最优参数 + 组合新策略)
         from instock_strategy_runner import run_one
@@ -3308,25 +3322,26 @@ def _daily_strategy_scan():
         live_set = get_live_strategy_set() or {}
 
         scan_results = []
-        scan_pool = list(pool.items())
-        if len(scan_pool) > 100:   # 截断不再静默:让"被丢弃的候选"可见,排查"为何漏了某票"
-            print(f'[wf_daily_strategy_scan] 股票池 {len(scan_pool)} 超上限,只扫前 100(丢弃 {len(scan_pool)-100})')
-        scan_fail = 0
-        for code, name in scan_pool[:100]:  # 上限 100 防过载
+        scan_pool = list(pool.items())[:100]
+        limited = len(pool) - len(scan_pool)
+        scan_fail = incomplete = 0
+        for code, name in scan_pool:
             try:
-                df = fetcher.get_stock_data(code, '2y', adjust='qfq')  # 盘后策略扫描(形态)用前复权
+                df = fetcher.get_stock_data(code, '2y', adjust='qfq')
                 if df is None or len(df) == 0:
                     scan_fail += 1
                     continue
                 r = run_one(code, df, name=name, evolved=True, live_set=live_set)
                 if r['matched_count'] > 0:
                     scan_results.append(r)
-            except Exception as _e:
+                if r.get('errors'):
+                    incomplete += 1
+            except Exception:
                 scan_fail += 1
-                continue
-        if scan_fail:   # 批量取数失败不再无声:>1/3 失败往往是数据源抖动/被墙,值得告警排查
-            print(f'[wf_daily_strategy_scan] 扫描取数失败 {scan_fail}/{min(len(scan_pool),100)} 只'
-                  + ('(失败过半,疑数据源异常)' if scan_fail > min(len(scan_pool), 100) / 2 else ''))
+        scanned = len(scan_pool) - scan_fail
+        coverage = (f'pool={len(pool)} scanned={scanned} limited={limited} '
+                    f'failed={scan_fail} incomplete={incomplete}')
+        print(f'[wf_daily_strategy_scan] {coverage}', flush=True)
 
         scan_results.sort(key=lambda x: (x.get('match_score', 0), x['matched_count']), reverse=True)
         top_n = scan_results[:5]  # 仅 TOP 5 跑 AI
@@ -3418,12 +3433,21 @@ def _daily_strategy_scan():
             except Exception as e:
                 print(f'[wf_daily_strategy_scan] {r["symbol"]} AI 失败: {e}')
 
-        # ─── 推送摘要到通知通道 ───
+        # 摘要写入失败不能记作完整成功，也不能为修复摘要重复写入交易信号。
+        status = 'partial' if scan_fail or incomplete else 'success'
         try:
+            summary = [f'股票池: {len(pool)}只', f'已扫{scanned}只']
+            if limited:
+                summary.append(f'限额未扫{limited}只')
+            if scan_fail:
+                summary.append(f'失败{scan_fail}只')
+            if incomplete:
+                summary.append(f'策略缺项{incomplete}只')
+            summary.extend([f'命中{len(scan_results)}只', f'新增推荐{ai_inserted}只'])
             lines = [
                 f'🔍 盘后策略扫描报告 — {datetime.now().strftime("%Y-%m-%d %H:%M")}',
                 '',
-                f'股票池: {len(pool)} 只 | 命中策略: {len(scan_results)} 只 | 新AI推荐: {ai_inserted} 只',
+                '｜'.join(summary),
                 '',
             ]
             if scan_results:
@@ -3437,14 +3461,17 @@ def _daily_strategy_scan():
             from postmarket_digest import add_section
             add_section('strategy_scan', '🔍 策略扫描', '\n'.join(lines), max_chars=900)
         except Exception as ne:
-            print(f'[wf_daily_strategy_scan] 推送失败: {ne}')
+            status = 'partial'
+            coverage += f' digest_failed={type(ne).__name__}'
 
-        _log_run(job, 'success',
-                 error=f'pool={len(pool)} matched={len(scan_results)} ai_inserted={ai_inserted}',
+        _log_run(job, status,
+                 error=f'{coverage} matched={len(scan_results)} ai_inserted={ai_inserted}',
                  started_at=started, finished_at=datetime.now().isoformat())
+        return status
     except Exception as e:
         _log_run(job, 'error', error=str(e),
                  started_at=started, finished_at=datetime.now().isoformat())
+        return 'error'
 
 
 def _safe_float(v):

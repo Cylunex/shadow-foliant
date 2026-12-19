@@ -20,6 +20,7 @@ SQLite 兼容分支只服务隔离单元测试。
   summary(days=30) -> dict   # 总量 / 按 model / 按 call_type / 按天 / 最近 N 条
 """
 
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -34,48 +35,44 @@ def _ensure_table():
     if _table_ready:
         return
     try:
-        conn = _connect(_DB_PATH)
-        cur = conn.cursor()
-        if USE_POSTGRES:
-            cur.execute('''CREATE TABLE IF NOT EXISTS llm_usage (
-                id SERIAL PRIMARY KEY,
-                ts TEXT, call_type TEXT, provider TEXT, model TEXT,
-                prompt_tokens INTEGER DEFAULT 0,
-                completion_tokens INTEGER DEFAULT 0,
-                total_tokens INTEGER DEFAULT 0,
-                cache_hit_tokens INTEGER DEFAULT 0,
-                cache_miss_tokens INTEGER DEFAULT 0,
-                thinking INTEGER DEFAULT 0, ok INTEGER DEFAULT 1)''')
-        else:
-            cur.execute('''CREATE TABLE IF NOT EXISTS llm_usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT, call_type TEXT, provider TEXT, model TEXT,
-                prompt_tokens INTEGER DEFAULT 0,
-                completion_tokens INTEGER DEFAULT 0,
-                total_tokens INTEGER DEFAULT 0,
-                cache_hit_tokens INTEGER DEFAULT 0,
-                cache_miss_tokens INTEGER DEFAULT 0,
-                thinking INTEGER DEFAULT 0, ok INTEGER DEFAULT 1)''')
-        try:
-            cur.execute('CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts)')
-        except Exception:
-            pass
-        conn.commit()
-        # 旧表迁移:补 cache 列(已存在则忽略)。PG 失败会脏事务 → 每条单独 rollback。
-        for _col in ('cache_hit_tokens', 'cache_miss_tokens'):
-            try:
-                cur.execute(f'ALTER TABLE llm_usage ADD COLUMN {_col} INTEGER DEFAULT 0')
-                conn.commit()
-            except Exception:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-        conn.close()
+        with closing(_connect(_DB_PATH)) as conn:
+            cur = conn.cursor()
+            # 调度子进程各自初始化。正常表只读检查，避免反复加排他锁或用报错探测列。
+            if USE_POSTGRES:
+                cur.execute("""SELECT attname, to_regclass('idx_llm_usage_ts') IS NOT NULL
+                               FROM pg_attribute WHERE attrelid=to_regclass('llm_usage')
+                               AND attnum > 0 AND NOT attisdropped""")
+                rows = cur.fetchall()
+                columns = {row[0] for row in rows}
+                indexed = bool(rows and rows[0][1])
+            else:
+                cur.execute('PRAGMA table_info(llm_usage)')
+                columns = {row[1] for row in cur.fetchall()}
+                cur.execute('PRAGMA index_list(llm_usage)')
+                indexed = any(row[1] == 'idx_llm_usage_ts' for row in cur.fetchall())
+            if not columns:
+                identity = 'SERIAL PRIMARY KEY' if USE_POSTGRES else 'INTEGER PRIMARY KEY AUTOINCREMENT'
+                cur.execute(f"""CREATE TABLE IF NOT EXISTS llm_usage (
+                    id {identity},
+                    ts TEXT, call_type TEXT, provider TEXT, model TEXT,
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    total_tokens INTEGER DEFAULT 0,
+                    cache_hit_tokens INTEGER DEFAULT 0,
+                    cache_miss_tokens INTEGER DEFAULT 0,
+                    thinking INTEGER DEFAULT 0, ok INTEGER DEFAULT 1)""")
+            else:
+                guard = ' IF NOT EXISTS' if USE_POSTGRES else ''
+                for name in ('cache_hit_tokens', 'cache_miss_tokens'):
+                    if name not in columns:
+                        cur.execute(f'ALTER TABLE llm_usage ADD COLUMN{guard} {name} INTEGER DEFAULT 0')
+            if not indexed:
+                cur.execute('CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts)')
+            conn.commit()
         _table_ready = True
     except Exception as e:
-        # 建表失败(无库/权限)→ 本次不可用,下次再试。绝不抛。
-        print(f'[llm_usage] 建表失败(忽略遥测): {type(e).__name__}: {str(e)[:80]}')
+        # 失败时关闭未提交事务，保留下次初始化机会。
+        print(f'[llm_usage] 建表失败(忽略遥测): {type(e).__name__}')
 
 
 def _split_used(used: str):

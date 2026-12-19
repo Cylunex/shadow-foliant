@@ -323,7 +323,7 @@ def upsert_fund_pnl(snap_date: str, fund_count: int, fund_mv: float,
         conn.close()
 
 
-def retry_historical_nav(queue, deadline, *, limit=4):
+def retry_historical_nav(queue, deadline, *, limit=4, recent_hk=None):
     """Rotate missing historical codes independently from today's holdings and budget."""
     import time
     import fund_data
@@ -337,13 +337,20 @@ def retry_historical_nav(queue, deadline, *, limit=4):
         return
     index = int(state.get("offset", 0)) % len(pending)
     attempts = []
+    # 互认基金接口固定返回最近 40 行，与目标日期无关。只在本轮复用，
+    # 仍逐日核验净值和公司行动。其他来源按 require_date 选择，不能跨日复用。
+    recent_hk = dict(recent_hk or {})
     for entry in (pending[index:] + pending[:index])[:limit]:
         if time.monotonic() >= deadline:
             break
         code, day = entry["code"], entry["date"]
         status = "source_unavailable"
         try:
-            df = fund_data.get_nav_history(code, require_date=day)
+            df = recent_hk.get(code)
+            if df is None:
+                df = fund_data.get_nav_history(code, require_date=day)
+                if df is not None and df.attrs.get("source") == "eastmoney_hk_nav":
+                    recent_hk[code] = df
             if df is not None and not df.empty:
                 status = "date_missing"
                 if df["date"].astype(str).str[:10].eq(day).any():

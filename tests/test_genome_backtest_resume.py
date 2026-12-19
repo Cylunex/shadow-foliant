@@ -5,6 +5,35 @@ import pandas as pd
 from analysis.genome_bt_worker import portfolio_batch
 
 
+def test_trigger_windows_match_dated_strategy_calls_and_isolate_work_columns():
+    from datetime import datetime
+    import numpy as np
+    from analysis.backtest_engine import _trigger_dates, _normalize_df, STRATEGIES
+    from analysis.strategy_composer import check_composed
+
+    rng = np.random.default_rng(177)
+    close = 11 * np.exp(np.cumsum(rng.normal(0.002, .032, 310)))
+    bars = _normalize_df(pd.DataFrame({
+        'Open': close * .98, 'High': close * 1.01, 'Low': close * .97,
+        'Close': close, 'Volume': rng.lognormal(17, 1, len(close)),
+    }, index=pd.bdate_range('2024-01-01', periods=len(close)))[::-1])
+    original = bars.copy()
+    dates = bars.date.iloc[260:300].tolist()
+    # Legacy path: each strategy filters the entire frame by its own date argument.
+    genes = [{'b': 'ma_above', 'p': {'period': 15}}]
+    for sid in [*STRATEGIES, 'composed']:
+        if sid == 'composed':
+            func, params = check_composed, {'genes': genes}
+        else:
+            func = STRATEGIES[sid]['func']
+            params = {'threshold': 15} if sid == 'turtle_trade' else {}
+        expected = [day for day in dates
+                    if func(('', ''), original, date=datetime.fromisoformat(day), **params)]
+        assert _trigger_dates(bars, sid, dates[0], dates[-1], params) == expected, sid
+    assert expected
+    pd.testing.assert_frame_equal(bars, original)
+
+
 def test_batch_reuses_only_results_with_matching_frozen_inputs(monkeypatch):
     bars = pd.DataFrame(
         {"Open": [10.0, 11.0], "High": [11.0, 12.0], "Low": [9.0, 10.0],
@@ -50,6 +79,26 @@ def test_worker_excludes_trades_crossing_split_and_pools_actual_wins(monkeypatch
     assert pooled_returns([row, other]) == (10, -1, 10)
 
 
+def test_light_mode_keeps_partial_scan_status_and_does_not_replay_signals(monkeypatch):
+    from unittest.mock import Mock
+    import automation_config
+    from jobs import jobs_hub as hub
+
+    monkeypatch.setenv('DAILY_BACKTEST_FULL_WEEKDAYS', '')
+    monkeypatch.setattr(automation_config, 'is_enabled', lambda job: True)
+    monkeypatch.setattr(hub, '_skip_if_not_trading', lambda job: False)
+    monkeypatch.setattr(hub, '_latest_job_run_since', lambda job, since: (
+        {'status': 'error', 'error': 'execution_timeout: worker'}
+        if job == 'daily_backtest' else {'status': 'partial'}))
+    scan, logs = Mock(return_value='partial'), Mock()
+    monkeypatch.setattr(hub, '_daily_strategy_scan', scan)
+    monkeypatch.setattr(hub, '_log_run', logs)
+    hub.task_daily_backtest()
+    hub.task_daily_backtest(retry_only=True)
+    scan.assert_called_once_with()
+    assert [call.args for call in logs.call_args_list] == [('daily_backtest', 'partial')] * 2
+
+
 def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
     from datetime import datetime
     import json
@@ -82,9 +131,13 @@ def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
     monkeypatch.setattr(automation_config, 'is_enabled', lambda job: True)
     monkeypatch.setattr(hub, '_latest_job_run_since', lambda job, since: {
         'status': 'partial', 'error': 'resume_pending'
-    } if job == 'daily_backtest' else {'status': 'success'})
+    } if job == 'daily_backtest' else {'status': 'partial'})
     monkeypatch.setattr(hub, '_log_run', lambda job, status, **kw: outcomes.append((status, kw['error'])))
-    monkeypatch.setattr(hub, '_daily_strategy_scan', lambda: None)
+    from types import SimpleNamespace
+    now = [0]
+    scans, deadlines = [], []
+    monkeypatch.setattr(hub, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(hub, '_daily_strategy_scan', lambda: scans.append(now[0]))
     monkeypatch.setattr(hub, 'get_indicator_snapshot', lambda key, *args: snapshots.get(key))
 
     def save_snapshot(key, value, *, freeze_on=None):
@@ -108,6 +161,8 @@ def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
 
     attempts = []
     def batch(tasks, *args, **kwargs):
+        deadlines.append(kwargs['deadline'] - now[0])
+        now[0] = kwargs['deadline']
         attempts.append([(code, frame['Close'].tolist(), variants, split, size)
                          for code, _, frame, variants, split, size in tasks])
         return [[('enter:1', {'code': '600001', 'trigger_count': 0})]]
@@ -120,6 +175,8 @@ def test_scheduled_retry_reuses_the_saved_cohort_and_variants(monkeypatch):
     bars['Close'] += 10
     hub.task_daily_backtest(retry_only=True)
 
+    assert deadlines == [2640, 3000]
+    assert scans == [2640]
     assert selections == ['enter', 'composed']
     assert [task[0] for task in attempts[0]] == ['600001', '600002']
     assert attempts[1] == attempts[0]

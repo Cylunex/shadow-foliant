@@ -80,6 +80,73 @@ def test_digest_pair_uses_one_read_and_reports_miaoxiang_unavailable(monkeypatch
     assert "当日持仓事实" in original
 
 
+def test_scan_reports_coverage_and_marks_missing_digest_partial(tmp_path, monkeypatch, archive):
+    from unittest.mock import Mock
+    import automation_config
+    import decision_signal
+    import instock_strategy_runner
+    import portfolio_db
+    import postmarket_digest
+    import stock_data
+    from analysis import strategy_genome
+    from jobs import jobs_hub as hub
+
+    monkeypatch.setattr(postmarket_digest, '_DIR', str(tmp_path))
+    monkeypatch.setattr(automation_config, 'is_enabled', lambda _: True)
+    monkeypatch.setattr(hub, '_skip_if_not_trading', lambda _: False)
+    monkeypatch.setattr(hub, '_formal_selection_rows', lambda _: [])
+    monkeypatch.setattr(hub, '_source_feedback', lambda _: {})
+    monkeypatch.setattr(decision_signal, 'feedback_text', lambda **kw: '')
+    monkeypatch.setattr(hub.datahub, 'hot_stocks', lambda: None)
+    monkeypatch.setattr(hub.datahub, 'dragon_tiger', lambda: [])
+    monkeypatch.setattr(strategy_genome, 'get_live_strategy_set', lambda: {})
+    pool = [{'code': f'600{i:03d}'} for i in range(109)]
+    monkeypatch.setattr(portfolio_db.portfolio_db, 'get_all_stocks', lambda: pool)
+    fetch = Mock(side_effect=lambda code, *a, **kw: None if code == '600001' else [1])
+    monkeypatch.setattr(stock_data.StockDataFetcher, 'get_stock_data', fetch)
+    monkeypatch.setattr(instock_strategy_runner, 'run_one', lambda code, *a, **kw: {
+        'matched_count': 0, 'errors': ['missing'] if code == '600002' else []})
+    logs = Mock()
+    monkeypatch.setattr(hub, '_log_run', logs)
+    assert hub._daily_strategy_scan() == 'partial'
+    assert fetch.call_count == 100
+    assert logs.call_args.args == ('wf_daily_strategy_scan', 'partial')
+    assert 'pool=109 scanned=99 limited=9 failed=1 incomplete=1' in logs.call_args.kwargs['error']
+    brief, original = postmarket_digest.render_digest()
+    sent = []
+    monkeypatch.setitem(router.CHANNELS, 'qq', lambda title, body: (sent.append(body) or True, 'HTTP 200'))
+    kwargs = dict(source='jobs.jobs_hub', only_channels=['qq'], original_body=original,
+                  idempotency_key='postmarket:scan-coverage')
+    first = router.send('report', '盘后汇总', brief, **kwargs)
+    router.send('report', '盘后汇总', brief, **kwargs)
+    assert sent == [brief]
+    archived = archive.detail(first.message_id)
+    for text in (archived['original_body'], archived['deliveries'][0]['final_body']):
+        assert '股票池: 109只｜已扫99只｜限额未扫9只｜失败1只｜策略缺项1只' in text
+
+    pool[:] = pool[:1]
+    monkeypatch.setattr(postmarket_digest, 'add_section', Mock(side_effect=OSError()))
+    assert hub._daily_strategy_scan() == 'partial'
+    assert 'digest_failed=OSError' in logs.call_args.kwargs['error']
+
+
+def test_macro_unavailability_is_shared_only_within_a_scan(monkeypatch):
+    from unittest.mock import Mock
+    import agent_tool_groups
+    import fred_economic_data
+
+    lookup = Mock(side_effect=[TimeoutError(), {'VIXCLS': {'latest': None}}])
+    monkeypatch.setattr(fred_economic_data, 'get_fed_snapshot', lookup)
+    with agent_tool_groups.share_macro_us_for_scan():
+        first = agent_tool_groups.collect('macro_us', '600001')['macro_us']
+        first['errors'].clear()
+        again = agent_tool_groups.collect('macro_us', '600002')['macro_us']
+        assert again['errors'] == ['fred_snapshot: TimeoutError']
+        assert lookup.call_count == 1
+    assert agent_tool_groups.collect_macro_us_context()['fred_summary_text'] == '（无数据）'
+    assert lookup.call_count == 2
+
+
 @pytest.mark.parametrize('channel', ['qq', 'dingtalk'])
 def test_digest_keeps_every_section_complete_original_and_one_delivery(tmp_path, monkeypatch, archive, channel):
     from core import postmarket_digest as digest

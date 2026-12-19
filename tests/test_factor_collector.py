@@ -10,6 +10,21 @@ import pytest
 from data import factor_collector as factors
 
 
+def test_kline_fallback_accepts_absent_proxy_and_redacts_errors(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+    import requests
+
+    monkeypatch.setitem(sys.modules, 'config', SimpleNamespace(PROXIES=None))
+    monkeypatch.setattr('datahub.kline', lambda *args, **kwargs: None)
+    request = Mock(side_effect=requests.ReadTimeout('https://example.com/?key=REPLACE_KEY'))
+    monkeypatch.setattr(requests, 'get', request)
+    assert factors.fetch_kline('600001') == []
+    assert request.call_args.kwargs['proxies'] is None
+    out = capsys.readouterr().out
+    assert 'ReadTimeout' in out and 'REPLACE_KEY' not in out
+
+
 def reference_macd(prices):
     close = pd.Series(prices, dtype=float)
     dif = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()

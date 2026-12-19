@@ -44,6 +44,21 @@ def test_mx_wrap_keeps_live_actions_and_labels_pnl_pending(monkeypatch):
     assert '今日收益快照待夜间汇总' in result['report']
 
 
+def test_fred_errors_keep_exception_type_without_request_parameters(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+    fred = fred_economic_data
+    monkeypatch.setitem(sys.modules, 'config', SimpleNamespace(PROXIES=None))
+    monkeypatch.setattr(fred, '_api_key', lambda: 'REPLACE_KEY')
+    monkeypatch.setattr(fred.requests, 'get', Mock(side_effect=fred.requests.ReadTimeout(
+        'https://example.com/?api_key=REPLACE_KEY')))
+    assert fred._fetch_fred_series.__wrapped__('DGS10') == []
+    assert fred._fetch_yfinance_fallback('^TNX') == []
+    assert fred.requests.get.call_args.kwargs['proxies'] is None
+    out = capsys.readouterr().out
+    assert out.count('ReadTimeout') == 2 and 'REPLACE_KEY' not in out
+
+
 def test_public_fred_accepts_split_daily_export(monkeypatch):
     stream = BytesIO()
     with ZipFile(stream, 'w') as archive:

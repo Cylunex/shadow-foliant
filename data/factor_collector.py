@@ -86,15 +86,13 @@ def fetch_kline(symbol: str, days: int = 120) -> List[Dict]:
     # ── 兜底:Yahoo V8(走代理)。用 adjclose/close 比例把 OHLC 一并复权 → 近似前复权 ──
     import requests
     headers = {'User-Agent': 'Mozilla/5.0'}
-    import config as _cfg
-    proxies = _cfg.PROXIES.copy()
-    if not proxies.get('http') and not proxies.get('https'):
-        proxies = None
     suffix = '.SS' if symbol.startswith(('6', '9')) else '.SZ'
     yahoo_sym = f'{symbol}{suffix}'
     url = f'https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_sym}?range={days}d&interval=1d'
     for attempt in range(3):
         try:
+            from config import PROXIES
+            proxies = dict(PROXIES) if PROXIES else None
             resp = requests.get(url, headers=headers, proxies=proxies, timeout=15)
             if resp.status_code != 200:
                 if attempt < 2:
@@ -130,7 +128,7 @@ def fetch_kline(symbol: str, days: int = 120) -> List[Dict]:
                 if attempt < 2:
                     time.sleep(3)
                     continue
-            print(f'  [kline] {symbol} 失败: {e}')
+            print(f'  [kline] {symbol} 失败: {type(e).__name__}')
             return []
     return []
 

@@ -12,7 +12,6 @@
 可入库：results 字段是 list[dict]，可序列化存 PG 的 backtest_results 表
 """
 
-from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
 
 import numpy as np
@@ -58,17 +57,16 @@ def _trigger_dates(df: pd.DataFrame, strategy_id: str,
             func = _wrapped
     
     triggers: List[str] = []
-    # 默认使用全数据范围
-    if not start:
-        start = df['date'].min()
-    if not end:
-        end = df['date'].max()
-    dates = df.loc[(df['date'] >= start) & (df['date'] <= end), 'date'].tolist()
-    for d in dates:
+    # 两个回测入口均已校验交易日有序且唯一。直接截取截至当日的全部历史，
+    # 保留区间起点以前的预热数据，避免每个变体每天再对整表做日期过滤。
+    dates = df['date']
+    first = dates.searchsorted(start) if start else 0
+    stop = dates.searchsorted(end, side='right') if end else len(df)
+    for i in range(first, stop):
         try:
-            ok = func(('', ''), df, date=datetime.strptime(d, '%Y-%m-%d'))
-            if ok:
-                triggers.append(d)
+            # 策略以 None 表示使用传入数据的最后一天。隔离策略临时添加的指标列。
+            if func((None, ''), df.iloc[:i + 1].copy(), date=None):
+                triggers.append(dates.iat[i])
         except Exception:
             continue
     return triggers
