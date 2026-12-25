@@ -1765,17 +1765,26 @@ def _write_kline_cache(code: str, period: str, interval: str, df: pd.DataFrame,
         return False
 
 
+def latest_daily_bar_date(frame: pd.DataFrame) -> str | None:
+    """Only an ordered, unambiguous daily series establishes its last session."""
+    if not isinstance(frame, pd.DataFrame) or frame.empty or not isinstance(frame.index, pd.DatetimeIndex):
+        return None
+    dates = frame.index
+    if dates.tz is not None:
+        dates = dates.tz_convert('Asia/Shanghai')
+    if dates.hasnans or not dates.is_monotonic_increasing or dates.normalize().has_duplicates:
+        return None
+    return dates[-1].date().isoformat()
+
+
 def prefetch_kline(code: str, periods=("1y", "6mo", "1mo"), interval: str = "1d",
-                   adjust: str = "both") -> dict:
-    """预拉一只股票 K线写各 period 磁盘缓存。主拉最长 period 一次,短 period 切片派生(零额外请求)。
-    ⭐ adjust='both'(默认):同时焐 raw + qfq 两套缓存,供技术分析(qfq)和回测/持仓(raw)盘后命中暖缓存,
-    避免盘中逐只冷拉 qfq(akshare 慢/东财封 → 吃源超时拖垮 unified_selection 等任务)。
-      - raw:新浪主源(快,全量)
-      - qfq:**仅东财 push2his fqt=1**(快速源,6s 失败即跳过不写防污染;不挂 akshare 慢源以免拖垮预热;
-        东财封时焐不上 → 盘中 kline(qfq) 自会 fallback raw,有数据不崩)
-    返回 {code, bars, wrote}。失败 bars=0。"""
+                   adjust: str = "both", *, expected_day: str | None = None) -> dict:
+    """盘后按交易日核对清洗后的末根日线。日期不符则继续路由，保留原缓存时间。"""
     base = max(periods, key=_period_days) if periods else "1y"
-    out = {"code": code, "bars": 0, "wrote": 0}
+    out = {"code": code, "bars": 0, "wrote": 0, "qfq_warmed": False}
+
+    def current(frame):
+        return expected_day is None or latest_daily_bar_date(_sanitize_kline(frame)) == expected_day
 
     # ── raw(新浪全量;2026-06-28 阶段3⑤摊平后直连原子源,不再经 fetcher)──
     if adjust in ('raw', 'both'):
@@ -1783,28 +1792,31 @@ def prefetch_kline(code: str, periods=("1y", "6mo", "1mo"), interval: str = "1d"
                     [("sina_raw", lambda: _kline_sina_raw(code, base, interval)),
                      ("baostock", lambda: _kline_baostock(code, base, interval, 'raw')),
                      ("east", lambda: _kline_eastmoney(code, base, interval, 'raw'))],
-                    empty=pd.DataFrame(), timeout=45)
+                    empty=pd.DataFrame(), timeout=45, accept=current)
         df = _sanitize_kline(df)   # 与 qfq 侧/kline() 对齐:脏 bar(倒挂/0价)不写共享磁盘缓存
         if isinstance(df, pd.DataFrame) and not df.empty:
-            out["bars"] = int(len(df))
             for p in periods:
                 sub = df if p == base else _slice_by_days(df, _period_days(p))
                 if _write_kline_cache(code, p, interval, sub, adjust='raw'):
                     out["wrote"] += 1
+                    if p == base:
+                        out["bars"] = len(df)
 
-    # ── qfq(仅东财快速源,焐技术分析两套缓存的 qfq 侧)──
+    # 前复权独立校验，原始行情不能替代前复权数据。
     if adjust in ('qfq', 'both'):
         try:
             qdf = _route("kline_qfq_prefetch",
                          [("east_qfq", lambda: _kline_eastmoney(code, base, interval, 'qfq')),
                           ("sina_qfq", lambda: _kline_sina_qfq(code, base, interval))],
-                         empty=pd.DataFrame(), timeout=10)
+                         empty=pd.DataFrame(), timeout=10, accept=current)
             qdf = _sanitize_kline(qdf)
             if isinstance(qdf, pd.DataFrame) and not qdf.empty:
                 for p in periods:
                     sub = qdf if p == base else _slice_by_days(qdf, _period_days(p))
                     if _write_kline_cache(code, p, interval, sub, adjust='qfq'):
                         out["wrote"] += 1
+                        if p == base:
+                            out["qfq_warmed"] = True
         except Exception:
             pass
     return out

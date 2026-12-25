@@ -1100,14 +1100,8 @@ def task_closing_trade_plans():
         from jobs.closing_trade_plans import refresh_closing_plans
         result = refresh_closing_plans()
         status = result.get('status')
-        # job_runs 的历史枚举没有 degraded。逐标的缓存缺口已经完整保留在
-        # closing-trade-plans 快照中；只要批任务正常收尾，就不能把部分可用误记为
-        # 整批运行错误并污染次日 cockpit.recent_task_failures。详情以 degraded
-        # 开头，供日志和受保护快照继续显式投影为降级，而不是静默伪装 complete。
-        run_status = (
-            'success' if status in {'complete', 'degraded'} else
-            'skipped' if status == 'skipped' else 'error'
-        )
+        run_status = {'complete': 'success', 'degraded': 'degraded',
+                      'skipped': 'skipped'}.get(status, 'error')
         detail_prefix = 'degraded ' if status == 'degraded' else ''
         _log_run(job, run_status,
                  error=f"{detail_prefix}closing_plans={status} "
@@ -4469,20 +4463,22 @@ def task_kline_prefetch():
         def _left():
             return _hard - (time.time() - _t0k)
 
-        ok = bars = attempted = 0
+        expected_day = datetime.now(_RUN_TIMEZONE).date().isoformat()
+        ok = qfq_ok = bars = attempted = 0
         for c in pool:
             if _left() < 300:
                 print(f'[kline_prefetch] ⏳ 预算剩 {_left():.0f}s,K线焐热提前收尾({attempted}/{len(pool)} 已试)', flush=True)
                 break
             attempted += 1
             try:
-                r = datahub.prefetch_kline(c)
+                r = datahub.prefetch_kline(c, expected_day=expected_day)
+                qfq_ok += int(bool(r.get('qfq_warmed')))
                 if r.get('bars'):
                     ok += 1
                     bars += r['bars']
             except Exception:
                 pass
-        msg = f'universe={len(pool)} attempted={attempted} warmed={ok} total_bars={bars}'
+        msg = f'universe={len(pool)} attempted={attempted} warmed={ok} total_bars={bars} qfq_warmed={qfq_ok}'
         print(f'[kline_prefetch] {msg}')
         # 优化(2026-06-29):K线焐热命中率过低 = 外部源整体不可达 → **跳过**后面更慢的因子焐热 + 多因子海选。
         # 它们注定也焐不上(同样的源),硬跑只会:①磨到 1800s 硬超时 ②占着源/_ROUTE_POOL 拖垮并发跑的
@@ -5211,6 +5207,7 @@ def _iwencai_shadow_open_retry():
         result = _iwencai_shadow_isolated(
             old, cached_verified=verified,
             expected_market_as_of=expected_market_as_of,
+            current_market_as_of=started[:10],
         )
         result['sampled_at'] = result['executed_at']
         result['base_sampled_at'] = premarket.get('sampled_at')

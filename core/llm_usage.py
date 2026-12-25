@@ -5,8 +5,8 @@ import _bootstrap  # noqa: F401  路径引导
 
 回答的问题:**多智能体系统每天/每个环节烧了多少 token、走了哪个 provider/model?**
 
-全项目 LLM 调用收口在 `llm_router.call`(主)与 `deepseek_client.call_api` 直连兜底(备),
-两处都在拿到响应后调用本模块 `record(...)` 落一行 `llm_usage`。本模块是**纯旁路遥测**:
+平台 SDK 由专用用量文件记录，普通路由与直连兜底调用 record 写入 llm_usage。
+查询时合并两条互斥路径，不回写平台记录。本模块是**纯旁路遥测**:
   - 任何异常都被吞掉(record 永不抛),绝不阻塞/拖慢真实 LLM 调用;
   - 拿不到 usage(provider 未回 usage 字段)也记一行(tokens=0,标 ok),保留调用计数。
 
@@ -20,13 +20,17 @@ SQLite 兼容分支只服务隔离单元测试。
   summary(days=30) -> dict   # 总量 / 按 model / 按 call_type / 按天 / 最近 N 条
 """
 
+import json
 from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 from db_compat import connect as _connect, USE_POSTGRES
 
 _DB_PATH = _bootstrap.db_path('jobs_snapshots.db')
+_SHANGHAI = ZoneInfo('Asia/Shanghai')
+_MAX_OUTBOX_BYTES = 16 * 1024 * 1024
 _table_ready = False
 
 
@@ -116,7 +120,7 @@ def record(call_type: str, used: str,
             (ts, call_type, provider, model, prompt_tokens, completion_tokens,
              total_tokens, cache_hit_tokens, cache_miss_tokens, thinking, ok)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-            (datetime.now().isoformat(), str(call_type or 'misc'), provider, model,
+            (datetime.now(_SHANGHAI).replace(tzinfo=None).isoformat(), str(call_type or 'misc'), provider, model,
              pt, ct, tt, ch, cm, 1 if thinking else 0, 1 if ok else 0))
         conn.commit()
         conn.close()
@@ -178,6 +182,56 @@ def record_from_resp(call_type: str, used: str, resp: Any, thinking: bool = Fals
            cache_hit_tokens=ch, cache_miss_tokens=cm)
 
 
+def _platform_rows(cutoff: datetime, now: datetime):
+    """Read only Foliant SDK receipts. Never return request IDs or arbitrary event data."""
+    path = os.getenv('SHADOW_LLM_USAGE_OUTBOX', '').strip()
+    rows, seen = [], set()
+    if not path:
+        return rows, 'not_configured'
+    partial = False
+    reasoning_alias = os.getenv('SHADOW_LLM_REASONING_ALIAS', 'reasoning-default').strip()
+    try:
+        with open(path, 'rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > _MAX_OUTBOX_BYTES:
+                partial = True
+                stream.seek(size - _MAX_OUTBOX_BYTES - 1)
+                stream.readline()
+            for line in stream:
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError
+                    if event.get('app_id') != 'foliant':
+                        continue
+                    stamp = datetime.fromisoformat(event['started_at'].replace('Z', '+00:00'))
+                    stamp = stamp.astimezone(_SHANGHAI) if stamp.tzinfo else stamp.replace(tzinfo=_SHANGHAI)
+                    if not cutoff <= stamp <= now:
+                        continue
+                    identity = event['request_id']
+                    if not isinstance(identity, str) or not identity:
+                        raise ValueError
+                    if identity in seen:
+                        continue
+                    agent = event['agent_id'].removeprefix('foliant-').replace('-', '_')
+                    pt = max(0, int(event.get('input_tokens') or 0))
+                    ct = max(0, int(event.get('output_tokens') or 0))
+                    hit = min(pt, max(0, int(event.get('cached_tokens') or 0)))
+                    miss = pt - hit if event.get('cached_tokens') is not None else 0
+                    rows.append((stamp.replace(tzinfo=None).isoformat(), agent or 'misc',
+                                 str(event.get('provider') or 'shadow'), str(event.get('actual_model') or ''),
+                                 pt, ct, pt + ct, event.get('model_alias') == reasoning_alias,
+                                 event['status'] == 'success', hit, miss))
+                    seen.add(identity)
+                except (KeyError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    partial = True
+    except OSError:
+        return rows, 'unavailable'
+    return rows, 'partial' if partial else 'ok'
+
+
 def summary(days: int = 30) -> Dict[str, Any]:
     """近 N 天用量汇总。返回 totals / by_model / by_call_type / by_day / recent。"""
     out: Dict[str, Any] = {
@@ -193,15 +247,21 @@ def summary(days: int = 30) -> Dict[str, Any]:
         if not _table_ready:
             out['enabled'] = False
             return out
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-        conn = _connect(_DB_PATH)
-        cur = conn.cursor()
-        cur.execute('''SELECT ts, call_type, provider, model,
+        now = datetime.now(_SHANGHAI)
+        cutoff = now - timedelta(days=days)
+        with closing(_connect(_DB_PATH)) as conn:
+            cur = conn.cursor()
+            cur.execute('''SELECT ts, call_type, provider, model,
                               prompt_tokens, completion_tokens, total_tokens, thinking, ok,
                               cache_hit_tokens, cache_miss_tokens
-                       FROM llm_usage WHERE ts >= ? ORDER BY ts DESC''', (cutoff,))
-        rows = cur.fetchall()
-        conn.close()
+                       FROM llm_usage WHERE ts >= ? AND ts <= ?''',
+                        (cutoff.replace(tzinfo=None).isoformat(), now.replace(tzinfo=None).isoformat()))
+            rows = cur.fetchall()
+        platform, state = _platform_rows(cutoff, now)
+        out['sources'] = {'direct_calls': len(rows), 'platform_calls': len(platform),
+                          'platform_status': state}
+        rows.extend(platform)
+        rows.sort(key=lambda row: row[0], reverse=True)
     except Exception as e:
         out['enabled'] = False
         out['error'] = f'{type(e).__name__}: {str(e)[:80]}'

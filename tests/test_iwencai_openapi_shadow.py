@@ -268,8 +268,11 @@ def test_open_retry_only_resamples_unverified_group(monkeypatch):
             saved.append((run_id, artifact_type, payload))
             artifacts[artifact_type] = {'payload': payload}
 
-    def fake_isolated(_old, *, cached_verified, expected_market_as_of=None):
+    def fake_isolated(_old, *, cached_verified, expected_market_as_of=None, current_market_as_of=None):
         assert expected_market_as_of == '2026-09-22'
+        assert current_market_as_of == today
+        assert source.market_date_for_group('小市值', expected_market_as_of, current_market_as_of) == today
+        assert source.market_date_for_group('主力资金', expected_market_as_of, current_market_as_of) == '2026-09-22'
         sampled.extend(name for name in ORDER if name not in cached_verified)
         return source.run_shadow(group_runner=lambda name: (
             dict(cached_verified[name]) if name in cached_verified else

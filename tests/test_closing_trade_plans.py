@@ -212,14 +212,14 @@ def test_partial_closing_job_is_not_promoted_to_whole_task_error(monkeypatch):
 
     hub.task_closing_trade_plans()
 
-    assert events[0][0] == ('closing_trade_plans', 'success')
+    assert events[0][0] == ('closing_trade_plans', 'degraded')
     assert events[0][1]['error'] == (
         'degraded closing_plans=degraded available=71 requested=72'
     )
     assert events[0][1]['notify'] is False
 
     projected = _job_run({
-        'job_name': 'closing_trade_plans', 'status': 'success',
+        'job_name': 'closing_trade_plans', 'status': events[0][0][1],
         'started_at': '2026-09-10T20:20:00+08:00',
         'finished_at': '2026-09-10T20:21:00+08:00',
         'error': events[0][1]['error'],

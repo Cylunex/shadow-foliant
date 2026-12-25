@@ -75,7 +75,7 @@ export default {
 
     <!-- Token 用量 -->
     <div v-if="tab==='usage'">
-      <p class="sub">LLM Token 用量遥测:多智能体每天/每环节烧了多少 token、走哪个 provider/model(近 {{u.days}} 天)。</p>
+      <p class="sub">近 {{u.days}} 天各模型和任务的调用次数与 Token 用量，按上海时间统计。</p>
       <div class="row" style="gap:8px;align-items:flex-end;margin-bottom:10px">
         <div><label>区间(天)</label>
           <select v-model.number="u.days" @change="loadUsage" style="width:90px">
@@ -86,6 +86,13 @@ export default {
       <div v-if="u.err" class="err">{{u.err}}</div>
       <div v-if="u.loading" class="loading">加载中…</div>
       <div v-if="u.data" class="card">
+        <div v-if="!u.data.enabled" class="err">用量统计暂时不可用</div>
+        <div v-else-if="u.data.sources" class="sub">
+          直连 {{u.data.sources.direct_calls}} 次
+          <span v-if="u.data.sources.platform_status==='not_configured'"> · 未配置平台用量记录</span>
+          <span v-else> · 平台 {{u.data.sources.platform_calls}} 次</span>
+          <span v-if="['partial','unavailable'].includes(u.data.sources.platform_status)" class="err"> · 平台记录读取不完整，合计仅含已读取的调用</span>
+        </div>
         <div class="metrics">
           <div class="metric"><div class="k">调用次数</div><div class="v">{{u.data.totals.calls}}</div></div>
           <div class="metric"><div class="k">总 Token</div><div class="v">{{fmt(u.data.totals.total_tokens)}}</div></div>
@@ -94,7 +101,7 @@ export default {
           <div class="metric" v-if="u.data.totals.cache_hit_ratio!=null" :title="'命中 '+fmt(u.data.totals.cache_hit_tokens)+' / 未命中 '+fmt(u.data.totals.cache_miss_tokens)+' 输入 token。DeepSeek 上下文缓存命中约 1/10 计价。'">
             <div class="k">缓存命中率</div><div class="v">{{(u.data.totals.cache_hit_ratio*100).toFixed(1)}}%</div></div>
         </div>
-        <div v-if="!u.data.totals.calls" class="sub" style="margin-top:12px">暂无用量数据(尚未发生 LLM 调用,或遥测表未建)。</div>
+        <div v-if="u.data.enabled && !u.data.totals.calls" class="sub" style="margin-top:12px">此时间段内未读到用量记录。</div>
         <div v-if="u.data.by_model.length" class="row" style="gap:24px;flex-wrap:wrap;margin-top:16px;align-items:flex-start">
           <div style="flex:1;min-width:280px">
             <div class="sub" style="margin-bottom:6px">按模型</div>

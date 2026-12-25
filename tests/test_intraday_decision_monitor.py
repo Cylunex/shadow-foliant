@@ -921,3 +921,39 @@ def test_scheduler_registers_twenty_minute_monitor():
 
     source = inspect.getsource(jobs_hub.register_default_jobs)
     assert "'intraday_decision_monitor',   'every:20:minutes'" in source
+
+
+def test_fixed_node_confirms_bar_day_instead_of_copying_manifest_date(monkeypatch):
+    import datahub
+    from data import research_store
+    from analysis import trade_plan
+
+    panel = pd.DataFrame({"symbol": ["600001"], "trade_date": ["2026-09-08"], "close": [10]})
+    monkeypatch.setattr(research_store, 'ResearchStore', lambda **kw: SimpleNamespace(
+        load_daily_panel_from_manifest=lambda *a, **k: panel))
+    built = []
+
+    def load(symbol, *args, **kwargs):
+        assert kwargs == {"adjust": "qfq", "cache_only": True}
+        day = {"510001": "2026-09-02", "510002": "2026-09-09", "510003": "2026-09-10"}[symbol]
+        return pd.DataFrame({"Close": [10]}, index=pd.to_datetime([day]))
+
+    def build(symbol, frame, **kwargs):
+        built.append(symbol)
+        return {"available": True}
+
+    monkeypatch.setattr(datahub, "kline", load)
+    monkeypatch.setattr(trade_plan, "build_trade_plan", build)
+    pool = [{"symbol": code, "sources": ["holding"]} for code in ("510001", "510002", "510003", "600001")]
+    plans = {}
+    monitor._build_missing_plans(_formal(), pool, plans, lambda key: {})
+    assert built == ["510002"]
+    assert plans["510002"]["input_bar_date"] == plans["510002"]["plan_as_of"] == "2026-09-09"
+    assert plans["510001"]["input_bar_date"] == "2026-09-02"
+    for symbol in ("510001", "510003", "600001"):
+        assert plans[symbol]["plan_as_of"] is None and not plans[symbol]["available"]
+    plans["510001"] = {"available": True, "plan_as_of": "2026-09-09",
+                       "price_basis": "trade_plan；fixed_node_warmed_qfq_cache:fresh_cache"}
+    reused = monitor._plans_from_previous({"selection_run_id": "example", "plans": plans}, "example")
+    assert reused["510002"]["available"] and not reused["510001"]["available"]
+    assert plans["510001"]["available"]

@@ -952,7 +952,10 @@ def agent_cockpit(recent_limit: int = 5, compact: bool = True, *, include_jobs: 
 
     try:
         from llm_usage import summary as llm_usage_summary
-        data['llm_telemetry'] = llm_usage_summary(days=7).get('totals')
+        usage = llm_usage_summary(days=7)
+        data['llm_telemetry'] = usage.get('totals') if usage.get('enabled') else None
+        if not usage.get('enabled') or (usage.get('sources') or {}).get('platform_status') in {'partial', 'unavailable'}:
+            warn('模型用量记录不完整', 'llm_telemetry_unavailable')
     except Exception as exc:
         data['llm_telemetry'] = None
         warn(f'LLM 遥测读取失败: {exc}', 'llm_telemetry_unavailable')

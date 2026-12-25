@@ -125,3 +125,26 @@ def test_cache_ttl_cannot_relax_decision_age_limit(clock, monkeypatch, tmp_path)
     os.utime(path, (clock.time() - 4 * 86400,) * 2)
     frame = datahub.kline("600001", cache_only=True)
     assert not datahub.kline_quality(frame, max_stale_days=3)["actionable"]
+
+
+def test_prefetch_requires_clean_current_bar_and_preserves_stale_cache(clock, tmp_path, monkeypatch):
+    past = pd.DataFrame({"Close": [10]}, index=pd.to_datetime(["2026-12-07"]))
+    dirty = pd.DataFrame({"Close": [10, 0]}, index=pd.to_datetime(["2026-12-07", "2026-12-08"]))
+    valid = pd.DataFrame({"Close": [11]}, index=pd.to_datetime(["2026-12-07T16:00:00Z"]))
+    assert datahub._write_kline_cache("600001", "1y", "1d", past, adjust="qfq")
+    path = tmp_path / "600001_1y_1d_qfq.pkl"
+    os.utime(path, (clock.time() - 86400,) * 2)
+    before = path.stat().st_mtime_ns
+
+    def route(key, sources, *, accept, empty, **kwargs):
+        assert not accept(past) and not accept(dirty)
+        assert not accept(pd.concat([valid, valid]))
+        assert accept(valid)
+        return valid if key == "kline" else empty
+
+    monkeypatch.setattr(datahub, "_route", route)
+    result = datahub.prefetch_kline("600001", periods=("1y",), expected_day="2026-12-08")
+    assert result["bars"] == 1 and result["wrote"] == 1
+    assert not result["qfq_warmed"]
+    assert path.stat().st_mtime_ns == before
+    pd.testing.assert_frame_equal(pd.read_pickle(path), past)

@@ -375,7 +375,14 @@ def _plans_from_previous(previous: dict[str, Any], run_id: str) -> dict[str, dic
     if str(previous.get("selection_run_id") or "") != str(run_id or ""):
         return {}
     plans = previous.get("plans") or {}
-    return {str(k): dict(v) for k, v in plans.items() if isinstance(v, dict)}
+    # Older snapshots copied the manifest date onto unverified holding bars.
+    result = {str(k): dict(v) for k, v in plans.items() if isinstance(v, dict)}
+    for symbol, plan in result.items():
+        if ("fixed_node_warmed_qfq_cache" in str(plan.get("price_basis")) and plan.get("available")
+                and (not plan.get("input_bar_date") or plan["input_bar_date"] != plan.get("plan_as_of"))):
+            result[symbol] = {"available": False, "action": "hold", "action_cn": "不动",
+                              "blockers": ["历史计划缺少可核对的日线日期"]}
+    return result
 
 
 def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
@@ -386,6 +393,7 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
         return
     try:
         import pandas as pd
+        import datahub
 
         from analysis.trade_plan import build_trade_plan
         from data.research_store import ResearchStore
@@ -412,20 +420,21 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
             "action_cn": "数据不足·默认持有",
             "reason": "市场动作信号不可用，不进行尾盘加仓。",
         }
+    expected_day = str((formal.get("metadata") or {}).get("market_as_of") or "")[:10]
     for item in pool:
         symbol = item["symbol"]
         if symbol not in missing:
             continue
+        basis = "formal_manifest_qfq"
+        bar_day = None
         try:
-            frame = panel[panel["symbol"].astype(str).str[-6:] == symbol].copy()
-            basis = "formal_manifest_qfq"
+            frame = panel[panel["symbol"].astype(str).str[-6:] == symbol].copy() if not panel.empty else pd.DataFrame()
             if frame.empty and "holding" in (item.get("sources") or []):
                 # Funds/ETFs and holdings outside the A-share selection universe
                 # are absent from the formal manifest. Fixed nodes may reuse the
                 # warmed qfq cache; the 20-minute loop never enters this branch.
-                import datahub
-
-                frame = datahub.kline(symbol, "1y", "1d", use_cache=True, adjust="qfq")
+                # A live request can fall back to raw prices or include today's unfinished bar.
+                frame = datahub.kline(symbol, "1y", "1d", cache_only=True, adjust="qfq")
                 quality = datahub.kline_quality(frame)
                 if not quality.get("actionable"):
                     plans[symbol] = {
@@ -438,6 +447,14 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
             if not frame.empty and "trade_date" in frame.columns:
                 frame = frame.sort_values("trade_date")
                 frame.index = pd.to_datetime(frame["trade_date"], errors="coerce")
+            bar_day = datahub.latest_daily_bar_date(frame)
+            if not bar_day or bar_day != expected_day:
+                plans[symbol] = {
+                    "available": False, "action": "hold", "action_cn": "不动",
+                    "blockers": [f"日线日期不符，需 {expected_day or '待核'}，实际 {bar_day or '缺失'}"],
+                    "price_basis": basis, "input_bar_date": bar_day, "plan_as_of": None,
+                }
+                continue
             frame = frame.rename(columns={
                 "open": "Open", "high": "High", "low": "Low",
                 "close": "Close", "volume": "Volume",
@@ -453,9 +470,10 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
             }
         plan["price_basis"] = (
             f"trade_plan；{basis}；manifest {manifest_id[:12]}；"
-            f"qfq 日线截至 {(formal.get('metadata') or {}).get('market_as_of') or '未知'}"
+            f"qfq 日线截至 {bar_day or '未知'}"
         )
-        plan["plan_as_of"] = (formal.get("metadata") or {}).get("market_as_of")
+        plan["input_bar_date"] = bar_day
+        plan["plan_as_of"] = bar_day
         if plan.get("available") and not frame.empty:
             # Only the frozen qfq panel or a verified warmed qfq series reaches here.
             if basis == "formal_manifest_qfq" or frame.attrs.get("adjustment") == "qfq":
