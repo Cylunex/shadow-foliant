@@ -434,3 +434,87 @@ def test_missing_older_target_prevents_newer_fills(store):
         assert not book["positions"] and not book["marks"]
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("mode", ["baseline_drift", "tampered_artifact", "verified"])
+def test_revision_isolated_from_selection_drift(store, monkeypatch, mode):
+    import hashlib
+    from application.revision_replay import replay_impact
+
+    original = '[{"symbol":"600001","total_score":10}]'
+    sha = hashlib.sha256(original.encode()).hexdigest()
+    hashes = {key: {"expected_hash": sha, "actual_hash": sha, "exact_match": True}
+              for key in ("formal_top15", "formal_top5")}
+    if mode == "baseline_drift":
+        hashes["formal_top5"].update(actual_hash="other", exact_match=False)
+    monkeypatch.setattr(store, "load_selection_manifest", lambda _: {"run_id": "run"})
+    monkeypatch.setattr(store, "financial_revision_in_manifest", lambda *_: True)
+    monkeypatch.setattr(store, "manifest_market_coverage", lambda _: {"symbols_with_required_history": 1})
+    calls = []
+
+    def replay(identity, *, financial_overrides=None):
+        calls.append(financial_overrides)
+        return {"exact_match": mode != "baseline_drift" and not financial_overrides,
+                "artifacts": hashes, "replay_status": "success",
+                "formal_top15": [{"symbol": "600001", "total_score": 11}],
+                "formal_top5": [{"symbol": "600001", "total_score": 10, "final_score": 0}]}
+
+    monkeypatch.setattr(store, "replay_selection", replay)
+    with store.connect() as conn:
+        conn.execute("""INSERT INTO selection_artifacts
+                     (artifact_id,run_id,artifact_type,payload,payload_hash,created_at,rule_version,policy_hash)
+                     VALUES ('a','run','formal_top15',?,?,'2026-10-13','v1','policy')""",
+                     ("[]" if mode == "tampered_artifact" else original, sha))
+        conn.execute("""INSERT INTO selection_artifacts
+                     (artifact_id,run_id,artifact_type,payload,payload_hash,created_at,rule_version,policy_hash)
+                     VALUES ('b','run','formal_top5',?,?,'2026-10-13','v1','policy')""",
+                     (original, sha))
+    impact = dict(table="income", symbol="600001", stat_date="2026-06-30", new_values={"profit": 4})
+    result = replay_impact(store, impact=impact, manifest_id="m")
+    assert calls[0] is None
+    if mode == "verified":
+        assert result["status"] == "complete" and not result["published"]
+        assert result["baseline_hashes"] == hashes
+        assert result["comparison"]["score_changed"] == ["600001"]
+        assert result["top5_comparison"]["score_changed"] == ["600001"]
+    else:
+        assert result["status"] == "unavailable"
+        assert ReliabilityStore(store).list("revision_replay") == []
+        if mode == "baseline_drift":
+            assert len(calls) == 1
+            assert result["reason"] == "original_selection_not_reproduced"
+        else:
+            assert result["reason"] == "original_formal_artifact_mismatch"
+
+
+def test_replay_reuses_verified_archive_only_for_original_inputs(store, monkeypatch):
+    import hashlib
+    from application.results import payload_hash
+    from application.revision_replay import replay_impact
+
+    repo = ReliabilityStore(store)
+    manifest = {"run_id": "run", "manifest_id": "m"}
+    impact = {"symbol": "600001"}
+    monkeypatch.setattr(store, "load_selection_manifest", lambda _: manifest)
+    monkeypatch.setattr(store, "financial_revision_in_manifest", lambda *_: True)
+    monkeypatch.setattr(store, "manifest_market_coverage", lambda _: pytest.fail("must use archived evidence"))
+    rows = '[{"symbol":"600001","final_score":10}]'
+    sha = hashlib.sha256(rows.encode()).hexdigest()
+    baseline = {}
+    with store.connect() as conn:
+        for kind in ("formal_top5", "formal_top15"):
+            conn.execute("""INSERT INTO selection_artifacts
+                         (artifact_id,run_id,artifact_type,payload,payload_hash,created_at,rule_version,policy_hash)
+                         VALUES (?,'run',?,?,?,'2026-10-13','v1','policy')""", (kind, kind, rows, sha))
+            baseline[kind] = {"expected_hash": sha, "actual_hash": sha, "exact_match": True}
+    proof = {"manifest_sha": payload_hash(manifest), "baseline": baseline}
+    key = payload_hash(proof)
+    repo.once("revision_selection_archive", key, proof)
+    identity = payload_hash({"impact": impact, "manifest": "m"})
+    stored = repo.once("revision_replay", identity, {
+        "status": "complete", "published": False, "archive_evidence": key,
+        "impact_hash": payload_hash(impact), "run_id": "run", "manifest_id": "m",
+    })
+    assert replay_impact(store, impact=impact, manifest_id="m") == stored
+    manifest["run_id"] = "changed"
+    assert replay_impact(store, impact=impact, manifest_id="m")["reason"] == "revision_archive_mismatch"

@@ -1,11 +1,17 @@
 """Bounded hindsight impact replay; original manifests/results are never replaced."""
+import hashlib
+import json
+
 from data.reliability_store import ReliabilityStore
 from application.results import payload_hash
 
 
 def compare_rankings(before, after):
-    left = {r["symbol"]: (i, r.get("total_score")) for i, r in enumerate(before, 1)}
-    right = {r["symbol"]: (i, r.get("total_score")) for i, r in enumerate(after, 1)}
+    def indexed(rows):
+        return {row["symbol"]: (rank, row.get("final_score", row.get("total_score")))
+                for rank, row in enumerate(rows, 1)}
+
+    left, right = indexed(before), indexed(after)
     return {"members_added": sorted(set(right) - set(left)), "members_removed": sorted(set(left) - set(right)),
             "rank_changed": sorted(s for s in left.keys() & right.keys() if left[s][0] != right[s][0]),
             "score_changed": sorted(s for s in left.keys() & right.keys() if left[s][1] != right[s][1])}
@@ -29,34 +35,70 @@ def _exclude_unchanged_work(repo, *, now):
 
 
 def replay_impact(store, *, impact, manifest_id):
-    import json
     manifest = store.load_selection_manifest(manifest_id)
     if not manifest:
         raise ValueError("manifest_missing")
     if not store.financial_revision_in_manifest(manifest, impact):
         return {"status": "excluded", "reason": "source_revision_not_in_original_inputs", "manifest_id": manifest_id}
-    coverage = store.manifest_market_coverage(manifest_id)
-    if not coverage["symbols_with_required_history"]:
-        return {"status": "unavailable", "reason": "frozen_market_history_insufficient",
-                "manifest_id": manifest_id, "frozen_market": coverage}
+    repo = ReliabilityStore(store)
+    identity = payload_hash({"impact": impact, "manifest": manifest_id})
+    previous = repo.get("revision_replay", identity)
+    if previous and previous.get("archive_evidence"):
+        # An isolated replay may have used a pre-decision warehouse snapshot.
+        # Reuse its verified comparison without injecting bars into the manifest.
+        key = previous["archive_evidence"]
+        proof = repo.get("revision_selection_archive", key) or {}
+        evidence = {k: v for k, v in proof.items() if k not in ("object_id", "revision")}
+        if (not evidence or payload_hash(evidence) != key
+                or evidence.get("manifest_sha") != payload_hash(manifest)
+                or previous.get("impact_hash") != payload_hash(impact)
+                or previous.get("status") != "complete" or previous.get("published") is not False):
+            return {"status": "unavailable", "reason": "revision_archive_mismatch",
+                    "manifest_id": manifest_id}
+        baseline = {"artifacts": evidence["baseline"]}
+    else:
+        coverage = store.manifest_market_coverage(manifest_id)
+        if not coverage["symbols_with_required_history"]:
+            return {"status": "unavailable", "reason": "frozen_market_history_insufficient",
+                    "manifest_id": manifest_id, "frozen_market": coverage}
+        # A successful selector run alone does not establish that the old strategy
+        # and its history were reproduced. Isolate drift before changing one fact.
+        baseline = store.replay_selection(manifest_id)
+        if not baseline["exact_match"]:
+            return {"status": "unavailable", "reason": "original_selection_not_reproduced",
+                    "manifest_id": manifest_id, "detail": baseline.get("reason"),
+                    "baseline_hashes": baseline["artifacts"], "frozen_market": coverage}
+    conn = store.connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("""SELECT artifact_type,payload,payload_hash FROM selection_artifacts
+                       WHERE run_id=? AND artifact_type IN ('formal_top15','formal_top5')""",
+                    (manifest["run_id"],))
+        originals = {kind: (raw, sha) for kind, raw, sha in cur.fetchall()}
+    finally:
+        conn.close()
+    if len(originals) != 2:
+        return {"status": "unavailable", "reason": "original_formal_artifact_missing",
+                "manifest_id": manifest_id}
+    for kind, (raw, sha) in originals.items():
+        comparison = baseline["artifacts"].get(kind, {})
+        if not (comparison.get("exact_match") and hashlib.sha256(raw.encode()).hexdigest()
+                == sha == comparison.get("actual_hash") == comparison.get("expected_hash")):
+            return {"status": "unavailable", "reason": "original_formal_artifact_mismatch",
+                    "manifest_id": manifest_id}
+    if previous and previous.get("archive_evidence"):
+        return previous
     corrected = store.replay_selection(manifest_id, financial_overrides={impact["table"]: {
         "symbol": impact["symbol"], "stat_date": impact["stat_date"], "values": impact["new_values"]}})
     if corrected["replay_status"] != "success":
         return {"status": "unavailable", "reason": "frozen_replay_incomplete", "manifest_id": manifest_id,
                 "detail": corrected.get("reason"), "frozen_market": corrected.get("frozen_market")}
-    conn = store.connect()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT payload FROM selection_artifacts WHERE run_id=? AND artifact_type='formal_top15'", (manifest["run_id"],))
-        old = cur.fetchone()
-    finally:
-        conn.close()
-    if not old:
-        return {"status": "unavailable", "reason": "original_formal_artifact_missing"}
     result = {"status": "complete", "run_id": manifest["run_id"], "manifest_id": manifest_id,
-              "comparison": compare_rankings(json.loads(old[0]), corrected["formal_top15"]),
+              "comparison": compare_rankings(json.loads(originals["formal_top15"][0]), corrected["formal_top15"]),
+              "top5_comparison": compare_rankings(json.loads(originals["formal_top5"][0]), corrected["formal_top5"]),
+              "baseline_hashes": baseline["artifacts"], "published": False,
               "class": "hindsight_correction", "original_preserved": True, "recomputed_hashes": corrected["artifacts"]}
-    return ReliabilityStore(store).once("revision_replay", payload_hash({"impact": impact, "manifest": manifest_id}), result)
+    return repo.once("revision_replay", identity, result)
 
 
 def exhausted_replay_groups(store):

@@ -300,3 +300,29 @@ def test_holdout_broken_worker_rejected_in_preflight(tmp_path):
             'application.research_lab.run_isolated', return_value={'values': [2]}):
         with pytest.raises(RuntimeError, match='preflight_failed'):
             isolated_holdout_evaluator(facts, image='research@sha256:' + 'a' * 64, expected_digest='b' * 64)
+
+
+def test_replay_real_precision_is_scoped_and_keeps_unrounded_fields(store):
+    # Simulate PostgreSQL REAL text output without changing the SQLite fixture.
+    class Cursor:
+        def execute(self, sql, args):
+            assert sql == "SELECT unnest(?::real[])"
+            self.batch, = args
+            assert len(self.batch) <= 10000
+
+        def fetchall(self):
+            return [(float(f"{x:.7g}"),) for x in self.batch]
+
+    conn = Mock()
+    conn.cursor.return_value = Cursor()
+    frame = pd.DataFrame({"amount": [123456789.1, None, 123456789.1, *range(10001)],
+                          "dividend_yield": 0.123456789})
+    assert store._replay_real_columns(frame, ("amount",)) is frame
+    with patch.object(store, "_is_postgres", True), patch.object(store, "connect", return_value=conn):
+        restored = store._replay_real_columns(frame, ("amount",))
+    assert restored.amount.iloc[0] == restored.amount.iloc[2] == 123456800
+    assert pd.isna(restored.amount.iloc[1])
+    assert restored.amount.iloc[-1] == 10000
+    assert restored.dividend_yield.equals(frame.dividend_yield)
+    assert frame.amount.iloc[0] == 123456789.1
+    conn.close.assert_called_once()

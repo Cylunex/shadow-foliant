@@ -2457,6 +2457,32 @@ class ResearchStore:
         finally:
             conn.close()
 
+    def _replay_real_columns(self, frame, columns):
+        """Match the REAL columns read by the original PostgreSQL selector.
+
+        The immutable JSON retains provider precision. PostgreSQL returns REAL
+        via its own shortest decimal representation, which is not equivalent to
+        converting a float32 back to float64 in Python. Never round other fields.
+        """
+        if not self._is_postgres or frame.empty:
+            return frame
+        frame = frame.copy(deep=False)
+        conn = self.connect()
+        try:
+            cur = conn.cursor()
+            for column in columns:
+                values = frame[column].dropna().unique()
+                rounded = {}
+                for start in range(0, len(values), 10000):
+                    batch = values[start:start + 10000].tolist()
+                    cur.execute("SELECT unnest(?::real[])", (batch,))
+                    rounded.update(zip(batch, (row[0] for row in cur.fetchall()), strict=True))
+                if rounded:
+                    frame[column] = frame[column].map(rounded)
+            return frame
+        finally:
+            conn.close()
+
     def replay_selection(self, manifest_id: str, *, financial_overrides=None) -> dict:
         """Recompute a formal selection from immutable manifest inputs and compare artifacts."""
         manifest = self.load_selection_manifest(manifest_id)
@@ -2496,10 +2522,17 @@ class ResearchStore:
                 if frame.empty:
                     return frame
                 dates = sorted(frame["trade_date"].astype(str).unique())[-int(trading_days):]
-                return frame[frame["trade_date"].astype(str).isin(dates)].copy()
+                self._latest_market_day = dates[-1]
+                window = frame[frame["trade_date"].astype(str).isin(dates)]
+                return base._replay_real_columns(window, (
+                    "open", "high", "low", "close", "volume", "amount", "turnover_rate",
+                ))
 
             def load_valuations(self, _as_of, *, exact=False):
-                return base.load_valuations_from_manifest(manifest_id)
+                return base._replay_real_columns(base.load_valuations_from_manifest(manifest_id), (
+                    "market_cap", "circulating_market_cap", "turnover_ratio",
+                    "pe_ttm", "pe_lyr", "pb", "ps", "pcf",
+                ))
 
             def latest_valuation_as_of(self, _as_of):
                 frame = base.load_valuations_from_manifest(manifest_id)
@@ -2517,8 +2550,7 @@ class ResearchStore:
                 return value
 
             def calendar_consensus(self, _as_of, *, inclusive=False):
-                frame = base.load_daily_panel_from_manifest(manifest_id)
-                latest = None if frame.empty else str(frame["trade_date"].max())[:10]
+                latest = getattr(self, "_latest_market_day", None)
                 return {"ready": bool(latest), "latest_confirmed_open_date": latest}
 
         from analysis.local_stock_selector import LocalStockSelector, SelectionPolicy
