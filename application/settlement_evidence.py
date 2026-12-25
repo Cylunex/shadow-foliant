@@ -6,12 +6,18 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from analysis.decision_evaluation import missing_execution_fields
-from application.model_portfolios import FORMAL_BOOKS, dated_price, market_time, target_execution_at
+from application.model_portfolios import FORMAL_BOOKS, _visible_fact, dated_price, market_time, target_execution_at
 from application.results import payload_hash
-from data.reliability_store import ReliabilityStore
+from data.reliability_store import ReliabilityStore, utcnow
 
 
 MAX_RECOVERY_SESSIONS = 10
+
+
+def _usable_execution(fact, symbol, day):
+    return (not missing_execution_fields(fact, day) and dated_price(fact, day, "close")
+            and (not fact.get("suspended") or dated_price(fact, day, "previous_close"))
+            and _visible_fact(fact, symbol, day, datetime.now(ZoneInfo("Asia/Shanghai"))))
 
 
 @dataclass(frozen=True)
@@ -53,7 +59,7 @@ class SettlementEvidence:
                     result[(symbol, day)] = old
                 else:
                     result[(symbol, day)] = self.repo.append(cur, "execution_fact", identity, "research", content, old)
-                if historical and not missing_execution_fields(result[(symbol, day)], day):
+                if historical and _usable_execution(result[(symbol, day)], symbol, day):
                     execution_id = payload_hash({"kind": "execution", "key": identity})
                     cur.execute("UPDATE research_reliability_work SET state='complete' WHERE work_id=? AND state='pending'",
                                 (execution_id,))
@@ -62,6 +68,69 @@ class SettlementEvidence:
     def facts(self, symbols, day):
         records = self.repo.get_many("execution_fact", (f"{day}:{symbol}" for symbol in symbols))
         return {(key[11:], day): value for key, value in records.items()}
+
+    def recover_execution_queue(self, through_day, *, acquire):
+        """Use spare history budget for one dated queue batch, without replaying any book."""
+        conn = self.repo.store.connect()
+        try:
+            cur = conn.cursor()
+            day_field = ("CAST(w.payload AS jsonb)->>'trade_date'" if self.repo.store._is_postgres
+                         else "json_extract(w.payload,'$.trade_date')")
+            cur.execute("SELECT w.work_id,w.kind,w.attempts,w.payload FROM research_reliability_work w "
+                        f"JOIN research_trade_calendar c ON c.trade_date=({day_field}) "
+                        "WHERE w.state='pending' AND w.kind IN ('execution','historical_execution') "
+                        "AND c.trade_date<? AND w.available_at<=? ORDER BY w.updated_at,w.work_id LIMIT 500",
+                        (through_day, utcnow()))
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        sessions = defaultdict(dict)
+        batches = []
+        for identity, kind, attempts, raw in rows:
+            item = json.loads(raw)
+            day = item["trade_date"]
+            if kind == "execution":
+                sessions[day][item["symbol"]] = identity
+            else:
+                missing = set(item.get("last_outcome", {}).get("missing", {}))
+                if missing:
+                    batches.append(({**item, "work_id": identity, "attempt": attempts}, missing))
+        # A past failed batch can already be covered by several later requests.
+        # Preserve its original outcome and never infer completion from age.
+        complete = []
+        for row, keys in batches[:5]:
+            day = row["trade_date"]
+            facts = self.facts(keys, day)
+            missing = {s for s in keys if not _usable_execution(facts.get((s, day)), s, day)}
+            if missing and row["attempt"] < 3:
+                # A failed rebalance may include holdings with no separate
+                # live execution ticket. Keep those symbols in the retry.
+                for symbol in missing:
+                    sessions[day].setdefault(symbol, row["work_id"])
+            if not missing:
+                complete.append((row, {"source": "archived_original_sessions", "verified_count": len(keys),
+                                       "previous_outcome": row["last_outcome"], "missing": {}}, True))
+        self.repo.record_work_outcomes(complete)
+        if not sessions:
+            return {"reconciled_batches": len(complete), "requested": 0}
+        day = next(iter(sessions))
+        symbols = set(sessions[day])
+        prior = self.facts(symbols, day)
+        covered = {s for s in symbols if _usable_execution(prior.get((s, day)), s, day)}
+        if covered:
+            self.record_many({(s, day): prior[(s, day)] for s in covered}, historical=True)
+        wanted = symbols - covered
+        if wanted:
+            # Give other days a turn if a source stays unavailable. Do not
+            # reset attempts or change the provider's retry deadline.
+            with self.repo.transaction() as cur:
+                ids = sorted({sessions[day][symbol] for symbol in wanted})
+                placeholders = ",".join("?" for _ in ids)
+                cur.execute("UPDATE research_reliability_work SET updated_at=? WHERE state='pending' "
+                            f"AND work_id IN ({placeholders})", (utcnow(), *ids))
+            acquire(day, wanted)
+        return {"trade_date": day, "requested": len(wanted), "already_observed": len(covered),
+                "reconciled_batches": len(complete)}
 
     def pending_sessions(self, through_day, *, baseline=None):
         """Resolve the required original session from each frozen forward intent."""

@@ -136,11 +136,17 @@ def daily_decision_loop(store=None):
     sessions, _ = archive.pending_sessions(day)
     errors = []
     try:
+        acquire = _historical_acquirer(archive)
         recovered = archive.recover(portfolios, through_day=day, cohorts=service, sessions=sessions,
-                                    acquire=_historical_acquirer(archive))
+                                    acquire=acquire)
     except Exception as exc:
         recovered = {}
         errors.append({"component": "historical_settlement", "error_category": type(exc).__name__})
+    else:
+        try:
+            archive.recover_execution_queue(day, acquire=acquire)
+        except Exception as exc:
+            errors.append({"component": "execution_queue", "error_category": type(exc).__name__})
     held = set(portfolios.symbols(include_targets=False))
     requested_symbols = sorted(sessions.get(day, set()) | held)
     archive.request(requested_symbols, day, held=held)

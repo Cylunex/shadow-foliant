@@ -459,7 +459,7 @@ def _normalize_date(value: object) -> str:
         return ""
 
 
-def get_market_daily(trade_date: str, *, adjust: str = "qfq") -> pd.DataFrame:
+def get_market_daily(trade_date: str, *, adjust: str = "qfq", full_limit: bool = False) -> pd.DataFrame:
     """Fetch one whole-market trading-day snapshot in a single bounded request."""
     api = _get_api()
     if api is None:
@@ -470,7 +470,7 @@ def get_market_daily(trade_date: str, *, adjust: str = "qfq") -> pd.DataFrame:
         "daily_market", lambda: api.daily(
             trade_date=date_text,
             offset=0,
-            limit=contract.page_size,
+            limit=contract.hard_max_rows if full_limit else contract.page_size,
             fields="all",
             adj=adjust if adjust in {"qfq", "hfq"} else "",
             export_all=True,
@@ -512,12 +512,23 @@ def historical_execution_session(day, symbols):
     if not {"ts_code", "trade_date"}.issubset(frame.columns):
         return {}, {**detail, "reason": "provider_identity_fields_missing"}
     codes = {_ts_code(symbol): symbol for symbol in symbols}
+    # Some sessions repeat every row and exhaust the first page. Widen
+    # once, retaining both observations so conflicting quotes stay rejected.
+    contract = get_contract("zzshare", "daily_market")
+    if (len(frame) >= contract.page_size and frame["ts_code"].duplicated().any()
+            and not set(codes).issubset(frame["ts_code"])):
+        extra = get_market_daily(day, adjust="raw", full_limit=True)
+        if not extra.empty and set(extra.columns) == set(frame.columns):
+            frame = pd.concat([frame, extra], ignore_index=True)
+            detail["expanded_daily_limit"] = contract.hard_max_rows
     matching_codes = frame.loc[frame["ts_code"].isin(codes)]
     correct_date = matching_codes["trade_date"].astype(str).map(_normalize_date).eq(day)
     wrong_date = matching_codes.loc[~correct_date, "ts_code"]
     if not wrong_date.empty:
         detail["wrong_session_symbols"] = sorted({codes[code] for code in wrong_date})
-    frame = matching_codes.loc[correct_date]
+    frame = matching_codes.loc[correct_date].drop_duplicates()
+    if len(frame) < int(correct_date.sum()):
+        detail["identical_rows_removed"] = int(correct_date.sum()) - len(frame)
     if frame["ts_code"].duplicated().any():
         detail["reason"] = "duplicate_provider_rows"
     observed = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()

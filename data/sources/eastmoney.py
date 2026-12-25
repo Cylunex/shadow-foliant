@@ -836,3 +836,50 @@ if __name__ == '__main__':
     kq = kline('600519', '6mo', adjust='qfq')
     print(f'kline raw {len(kr)} 行 / qfq {len(kq)} 行; raw末收={kr["Close"].iloc[-1] if len(kr) else None}')
     print('OK' if (n and cb and not fn.empty and len(kr)) else '⚠️ 部分能力空(可能网络/被封)')
+
+
+def equity_action_rows(report: str, start: str, end: str) -> list[dict]:
+    """Fetch a complete bounded ex-date window, never convert errors to no events."""
+    from data.provider_governor import provider_slot
+
+    if report not in {"RPT_SHAREBONUS_DET", "RPT_IPO_ALLOTMENT"}:
+        raise ValueError("unknown_action_report")
+    for day in (start, end):
+        if datetime.fromisoformat(day).date().isoformat() != day:
+            raise ValueError("invalid_action_date")
+    if start > end:
+        raise ValueError("invalid_action_range")
+    rows, seen = [], set()
+    size = 500
+    expected = None
+    for page in range(1, 9):
+        params = dict(reportName=report, columns="ALL", pageNumber=page, pageSize=size,
+                      filter=f"(EX_DIVIDEND_DATE>='{start}')(EX_DIVIDEND_DATE<='{end}')",
+                      sortColumns="EX_DIVIDEND_DATE,SECURITY_CODE", sortTypes="1,1",
+                      source="WEB", client="WEB")
+        with provider_slot("eastmoney"):
+            response = _SESSION.get(_DC_URL, params=params, headers={"User-Agent": _DC_UA}, timeout=12)
+            response.raise_for_status()
+            body = response.json()
+        result = body.get("result") or {}
+        if body.get("success") is not True or body.get("code") != 0:
+            raise ValueError("action_provider_unavailable")
+        count, pages = result.get("count"), result.get("pages")
+        items = result.get("data")
+        if (type(count) is not int or type(pages) is not int or count < 0
+                or pages != (count + size - 1) // size or pages > 8
+                or expected not in (None, count) or not isinstance(items, list)
+                or len(items) != min(size, count - len(rows))):
+            raise ValueError("incomplete_action_pages")
+        expected = count
+        for row in items:
+            code = str(row.get("SECURITY_CODE") or "")
+            ex = str(row.get("EX_DIVIDEND_DATE") or "")[:10]
+            if (not re.fullmatch(r"[0-9]{6}", code) or not start <= ex <= end
+                    or datetime.fromisoformat(ex).date().isoformat() != ex or (code, ex) in seen):
+                raise ValueError("invalid_or_duplicate_action")
+            seen.add((code, ex))
+            rows.append(row)
+        if len(rows) == count:
+            return rows
+    raise ValueError("incomplete_action_pages")
