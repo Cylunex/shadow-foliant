@@ -471,11 +471,17 @@ def test_eod_model_metrics_are_shared_by_task_list_and_close_review():
         "pending_reason": "original_execution_or_mark_facts_missing",
         "model_books": {"top5": {"blocker": {"stage": "execution_evidence", "trade_date": "2026-11-25",
                                              "target_id": "a", "missing": {"600001": ["open"]}}}},
-        "recovered_original_sessions": {"2026-11-24": {"cohorts_settled": {"filled": 3}}},
+        "recovered_original_sessions": {"2026-11-24": {
+            "cohorts_settled": {"filled": 3},
+            "fusion": {"status": "indicative", "trade_date": "2026-11-24"},
+            "top5": {"status": "verified", "trade_date": "2026-11-24"},
+            "other": {"status": "waiting_data", "trade_date": "2026-11-24"},
+        }},
     })
     run = {**legacy, "status": "partial", "error": detail, "finished_at": "2026-11-26T19:15:00+08:00"}
     metrics = scheduled_outcome(run)["metrics"]
     assert metrics["model_settled"] == 7
+    assert metrics["model_recovered_marks"] == 2
     assert metrics["model_observed"] == 12 and metrics["model_requested"] == 15
     assert metrics["model_oldest_pending"] == "2026-11-25"
     assert metrics["model_book_blockers"]["top5"]["missing"] == {"600001": ["open"]}

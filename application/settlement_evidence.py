@@ -7,8 +7,11 @@ from zoneinfo import ZoneInfo
 
 from analysis.decision_evaluation import missing_execution_fields
 from application.model_portfolios import FORMAL_BOOKS, dated_price, market_time, target_execution_at
-from data.reliability_store import ReliabilityStore
 from application.results import payload_hash
+from data.reliability_store import ReliabilityStore
+
+
+MAX_RECOVERY_SESSIONS = 10
 
 
 @dataclass(frozen=True)
@@ -154,15 +157,15 @@ class SettlementEvidence:
         historical = {day for day in sessions if day < through_day}
         examined = set()
         plan = self._recovery_plan(through_day, [baseline] if baseline else None)
-        initial = {item.day for item in plan.values()}
         # Prioritize formal books, then a due cohort before unrelated research backlogs.
         cohort_examined = False
-        for _ in range(10):
+        for _ in range(MAX_RECOVERY_SESSIONS):
             remaining = {item.day for item in plan.values()} - examined
             formal = {item.day for book, item in plan.items() if book in FORMAL_BOOKS}
             cohort_days = historical - examined if cohorts is not None and not baseline else set()
-            candidates = (formal & remaining or (cohort_days if not cohort_examined else set())
-                          or initial & remaining or remaining)
+            # After priority work, let the oldest books catch up and merge
+            # with later ones before fetching that session's whole-market data.
+            candidates = formal & remaining or (cohort_days if not cohort_examined else set()) or remaining
             if not candidates and not baseline:
                 candidates = historical - examined
             if not candidates:

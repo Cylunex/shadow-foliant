@@ -132,3 +132,46 @@ def test_late_proof_rechecks_closed_formal_book_without_replaying_money(store):
     assert saved["cash"] == ledger["cash"] and saved["fees"] == ledger["fees"]
     assert saved["marks"][0]["late_empty_action_evidence"]["600001"]["revision"] == 1
     assert saved["marks"][1]["data_class"] == "reconstructed_history"
+
+
+def test_recovery_merges_research_books_before_loading_their_shared_session(store):
+    days = [f"2026-09-{d:02d}" for d in (1, 2, 3, 4, 7)]
+    with store.connect() as conn:
+        for day in days:
+            conn.execute("INSERT INTO research_trade_calendar VALUES (?,?,?)", (day, "fixture", day))
+        put_book(conn, "fusion", "600001", days[0])
+        put_book(conn, "other", "600002", days[2])
+    requested = []
+
+    def acquire(day, symbols):
+        requested.append((day, symbols))
+        return {(s, day): dict(symbol=s, trade_date=day, adjustment="raw", close=11,
+                               data_class="reconstructed_history") for s in symbols}
+
+    archive = SettlementEvidence(store)
+    result = archive.recover(ModelPortfolios(store), through_day=days[-1], sessions={}, acquire=acquire)
+    assert requested == [(days[1], {"600001"}), (days[2], {"600001"}), (days[3], {"600001", "600002"})]
+    assert set(result[days[3]]) == {"fusion", "other"}
+    assert archive.recover(ModelPortfolios(store), through_day=days[-1], sessions={}) == {}
+
+
+def test_historical_acquisition_stops_at_session_or_time_budget(store, monkeypatch):
+    from application.settlement_evidence import MAX_RECOVERY_SESSIONS
+    from data.sources import zzshare
+    from jobs import decision_loop_jobs
+
+    clock = Mock(return_value=0)
+    provider = Mock(return_value=({}, {"reason": "no_usable_provider_response"}))
+    monkeypatch.setattr(decision_loop_jobs, "monotonic", clock)
+    monkeypatch.setattr(zzshare, "available", lambda: True)
+    monkeypatch.setattr(zzshare, "historical_execution_session", provider)
+    archive = SettlementEvidence(store)
+    acquire = decision_loop_jobs._historical_acquirer(archive)
+    for i in range(MAX_RECOVERY_SESSIONS + 1):
+        acquire(f"2026-09-{i + 1:02d}", {"600001"})
+    assert provider.call_count == MAX_RECOVERY_SESSIONS == 10
+    acquire = decision_loop_jobs._historical_acquirer(archive)
+    clock.return_value = 90
+    assert acquire("2026-09-21", {"600002"}) == {}
+    assert provider.call_count == MAX_RECOVERY_SESSIONS
+    assert archive.repo.work_status("historical_execution") == {"pending": MAX_RECOVERY_SESSIONS}

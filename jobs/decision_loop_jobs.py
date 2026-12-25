@@ -1,6 +1,7 @@
 """Bounded additions to existing schedules; no extra weekend LLM window."""
 from dataclasses import asdict
 from datetime import datetime
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 
@@ -71,13 +72,17 @@ def _execution_fact(symbol, day, quote, provider):
 def _historical_acquirer(archive):
     from analysis.decision_evaluation import missing_execution_fields
     from application.results import payload_hash
+    from application.settlement_evidence import MAX_RECOVERY_SESSIONS
     from data.sources.zzshare import available, historical_execution_session
 
-    remaining = 3
+    # One raw market snapshot per recovery day. Leave the rest of the
+    # post-close window for live quotes and corporate actions on slow days.
+    remaining = MAX_RECOVERY_SESSIONS
+    deadline = monotonic() + 90
 
     def acquire(day, symbols):
         nonlocal remaining
-        if not symbols or not remaining or not available():
+        if not symbols or not remaining or monotonic() >= deadline or not available():
             return {}
         work_id = archive.repo.enqueue("historical_execution", f"{day}:{payload_hash(sorted(symbols))}",
                                        {"trade_date": day})

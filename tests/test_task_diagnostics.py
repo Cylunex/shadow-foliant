@@ -14,7 +14,7 @@ def test_cockpit_collects_related_runs_by_target_without_changing_history():
         task("daily_pnl_snapshot", "stock=10/5 fund=43/53/0"),
         task("fund_nav_backfill", "target=2026-12-11 fresh=45/53 awaiting_disclosure=5 "
              "source_unavailable=1 actions_pending=1 deferred=1", at="2026-12-12T00:40:00Z"),
-        task("eod_outcomes", "decision_loop=partial model_waiting_books=80 model_oldest_pending=2026-09-23 "
+        task("eod_outcomes", "decision_loop=partial model_waiting_books=80 model_recovered_marks=175 model_oldest_pending=2026-09-23 "
              "model_pending_reason=original_execution_or_mark_facts_missing"),
     ]
     before = summarize_task_health(tasks, recent_limit=1)
@@ -25,6 +25,7 @@ def test_cockpit_collects_related_runs_by_target_without_changing_history():
     assert "周复盘未完成" in fund["runs"][-1]["summary"]
     assert len(fund["runs"]) == 4 and all(row["status"] == "partial" for row in fund["runs"])
     assert "80 个组合" in settlement["summary"] and "2026-09-23" in settlement["summary"]
+    assert "本轮补记 175 条组合日估值" in settlement["summary"]
     assert before == summarize_task_health(tasks, recent_limit=1)
     assert before["failed_count"] == 5 and len(before["failed_recent"]) == 1
 

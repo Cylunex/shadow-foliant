@@ -11,7 +11,7 @@ from fund.nav_disclosure import FIELDS, describe
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FAILED_STATES = {"error", "failed", "timeout", "interrupted", "degraded", "partial"}
 
-_MODEL_NUMBERS = ("requested", "observed", "settled", "waiting_books")
+_MODEL_NUMBERS = ("requested", "observed", "settled", "waiting_books", "recovered_marks")
 
 
 def format_eod_models(result: dict) -> str:
@@ -21,6 +21,11 @@ def format_eod_models(result: dict) -> str:
         "observed": result.get("execution_fact_count"),
         "settled": sum((result.get("settled") or {}).values()) + sum(
             sum(day.get("cohorts_settled", {}).values()) for day in recovered.values()),
+        "recovered_marks": sum(
+            1 for day, session in recovered.items() for book, mark in session.items()
+            if book != "cohorts_settled" and mark.get("trade_date") == day
+            and mark.get("status") in ("verified", "indicative")
+        ),
         "waiting_books": result.get("waiting_books"),
         "oldest_pending": result.get("oldest_pending_date"),
         "pending_reason": result.get("pending_reason"),
@@ -244,7 +249,9 @@ def task_issues(tasks):
             waiting = metrics.get("model_waiting_books")
             if waiting and metrics.get("model_pending_reason") == "original_execution_or_mark_facts_missing":
                 kind, title = "settlement", "模型组合待结算"
-                summary = f"{waiting} 个组合缺少原交易日成交或估值数据"
+                summary = f"{waiting} 个组合仍待补齐原交易日成交或估值数据"
+                if metrics.get("model_recovered_marks"):
+                    summary += f" · 本轮补记 {metrics['model_recovered_marks']} 条组合日估值"
                 if metrics.get("model_oldest_pending"):
                     summary += f" · 最早待处理日 {metrics['model_oldest_pending']}"
         elif name.startswith("iwencai_openapi_shadow") and status in {"partial", "degraded"}:
