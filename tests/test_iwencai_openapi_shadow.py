@@ -41,6 +41,11 @@ class Session:
 
 def test_exact_queries_and_fixed_order():
     assert ORDER == ('低价擒牛', '低估值', '主力资金', '小市值', '净利增长')
+    assert all('沪深两市A股' in QUERIES[group] for group in ORDER[:-1])
+    assert QUERIES['低估值'] == (
+        '沪深两市A股，非ST，非科创板，非创业板，市盈率(ttm)<=20，'
+        '市净率<=1.5，股息率>=1%，资产负债率<=30%，流通市值由小到大'
+    )
     assert '上一交易日主力资金净流入额由大到小排名' in QUERIES['主力资金']
     assert '显示上一交易日主力资金净流入额' in QUERIES['主力资金']
     assert '显示最新价、归母净利润同比增长率、成交额' in QUERIES['低价擒牛']
@@ -559,6 +564,21 @@ def test_identical_latest_and_close_aliases_are_not_false_ambiguity(conflict):
     checks = source._semantic_checks('低价擒牛', rows, QUERIES['低价擒牛'], '2026-10-20')
     assert checks['local_conditions_verified'] is (not conflict)
     assert checks['field_evidence'][0]['ambiguous_numeric_fields'] is conflict
+
+
+@pytest.mark.parametrize('day, conflict, verified', [
+    ('2026-10-20', False, True), ('2026-10-20', True, False),
+    ('2026-10-19', False, False), (None, False, False),
+])
+def test_latest_price_only_echoes_an_identical_expected_session_close(day, conflict, verified):
+    rows = [{'股票代码': f'600{i:03}.SH', '股票简称': '样例',
+             '最新价': '10.00', '收盘价[20261020]': 11 if conflict and i == 19 else 10,
+             '归母净利润同比增长率': 120., '成交额[20261020]': float(i + 1),
+             '净利润来源说明': '最新净利润来源于2026年三季报'} for i in range(20)]
+    checks = source._semantic_checks('低价擒牛', rows, QUERIES['低价擒牛'], day)
+    assert checks['local_conditions_verified'] is verified
+    assert checks['field_evidence'][0]['selected_field'] == ('收盘价[20261020]' if verified else None)
+    assert checks['field_evidence'][0]['ambiguous_numeric_fields'] is not verified
 
 
 @pytest.mark.parametrize('cap', ['流通市值', '流通a股市值', 'a股流通市值', 'a股市值(不含限售股)'])

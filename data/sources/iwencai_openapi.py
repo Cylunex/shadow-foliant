@@ -160,7 +160,7 @@ def _numeric(value) -> bool:
     return _number(value) is not None
 
 
-def _field_evidence(rows: list[dict], aliases: tuple[str, ...]) -> tuple[str | None, dict]:
+def _field_evidence(rows: list[dict], aliases: tuple[str, ...], *, market_day=None) -> tuple[str | None, dict]:
     candidates = _field_candidates(rows[0], aliases)
     sample = rows[:20]
     details = []
@@ -178,16 +178,20 @@ def _field_evidence(rows: list[dict], aliases: tuple[str, ...]) -> tuple[str | N
         })
     full_numeric = [field for field in candidates[:6]
                     if all(_numeric(row.get(field)) for row in sample)]
-    # The provider can echo latest price and close as separate identical columns.
-    # Only collapse this known price alias family, for the same dated basis and
-    # identical values on every row; conflicting prices remain ambiguous.
+    # Only collapse price aliases with identical values and the same date.
+    # A bare 最新价 can echo a dated close for the expected session only.
     if (len(full_numeric) > 1 and set(aliases) == {'收盘价', '最新价', '股价'}
             and all(_DATE_FIELD.sub('', field) in aliases for field in full_numeric)
-            and len({_DATE_FIELD.search(field).group(1) if _DATE_FIELD.search(field)
-                     else None for field in full_numeric}) == 1
             and all(len({_number(row.get(field)) for field in full_numeric}) == 1
                     for row in sample)):
-        full_numeric = full_numeric[:1]
+        dates = {match.group(1) if (match := _DATE_FIELD.search(field)) else None
+                 for field in full_numeric}
+        expected = str(market_day or '').replace('-', '')[:8]
+        close = f'收盘价[{expected}]'
+        if len(dates) == 1:
+            full_numeric = full_numeric[:1]
+        elif expected and set(full_numeric) == {'最新价', close}:
+            full_numeric = [close]
     selected = full_numeric[0] if len(full_numeric) == 1 else None
     return selected, {
         'aliases': list(aliases)[:3], 'candidates': details,
@@ -348,7 +352,8 @@ def _semantic_checks(name: str, rows: list[dict], query: str,
                 'market_as_of_verified': False,
                 'local_conditions_verified': False, 'eligible_top_n_count': 0}
     sample = rows[:20]
-    evidence = [_field_evidence(sample, aliases) for aliases in _REQUIRED_FIELDS[name]]
+    evidence = [_field_evidence(sample, aliases, market_day=expected_market_as_of)
+                for aliases in _REQUIRED_FIELDS[name]]
     selected_fields = [field for field, _ in evidence]
     field_evidence = [item for _, item in evidence]
     required = all(field is not None for field in selected_fields)
