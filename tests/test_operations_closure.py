@@ -414,6 +414,59 @@ def manual_queue(report_store, monkeypatch):
     return task_control
 
 
+def test_manual_queue_cold_start_under_backup_lock(report_store, manual_queue, monkeypatch):
+    """A fresh worker must not attempt DDL when the queue is already current."""
+    def connect(_):
+        conn = report_store.connect()
+        if report_store._is_postgres:
+            conn.cursor().execute("SET LOCAL lock_timeout = '500ms'")
+        else:
+            conn.execute("PRAGMA query_only = ON")
+        return conn
+
+    monkeypatch.setattr(manual_queue, "db_connect", connect)
+    with closing(report_store.connect()) as reader:
+        if report_store._is_postgres:
+            reader.cursor().execute("LOCK TABLE manual_task_runs IN ACCESS SHARE MODE")
+        manual_queue._INITIALIZED = False
+        manual_queue._init_db()
+        assert manual_queue._INITIALIZED
+        if report_store._is_postgres:
+            def read_only(path):
+                conn = connect(path)
+                conn.cursor().execute("SET TRANSACTION READ ONLY")
+                return conn
+
+            monkeypatch.setattr(manual_queue, "db_connect", read_only)
+            manual_queue._INITIALIZED = False
+            manual_queue._init_db()
+            assert manual_queue._INITIALIZED
+
+
+def test_manual_queue_migrates_missing_fields_and_indexes(report_store, manual_queue):
+    with closing(report_store.connect()) as conn:
+        cur = conn.cursor()
+        cur.execute("DROP INDEX idx_manual_task_runs_queue")
+        cur.execute("ALTER TABLE manual_task_runs DROP COLUMN heartbeat_at")
+        cur.execute("ALTER TABLE manual_task_runs DROP COLUMN max_attempts")
+        cur.execute("""INSERT INTO manual_task_runs
+            (run_id, task_name, requested_by, status, requested_at, attempts)
+            VALUES ('old', 'sample', 'fixture', 'queued', '2026-01-01', 1)""")
+        conn.commit()
+    manual_queue._INITIALIZED = False
+    manual_queue._init_db()
+    with closing(report_store.connect()) as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT attempts, max_attempts, heartbeat_at FROM manual_task_runs WHERE run_id='old'")
+        assert tuple(cur.fetchone()) == (1, 2, None)
+        if report_store._is_postgres:
+            cur.execute("SELECT to_regclass('idx_manual_task_runs_queue') IS NOT NULL")
+            assert cur.fetchone()[0]
+        else:
+            cur.execute("PRAGMA index_list(manual_task_runs)")
+            assert 'idx_manual_task_runs_queue' in {r[1] for r in cur.fetchall()}
+
+
 def test_task_catalog_retains_sparse_runs_and_orders_by_actual_instant(report_store, manual_queue):
     task_control = manual_queue
     conn = report_store.connect()

@@ -153,37 +153,68 @@ def _auto_submit_dependencies(task_name: str, max_attempts: int,
     return results
 
 
-def _init_db() -> None:
-    global _INITIALIZED
-    if _INITIALIZED:
-        return
-    with _INIT_LOCK:
-        if _INITIALIZED:
+_QUEUE_UPGRADES = {
+    'attempts': 'INTEGER NOT NULL DEFAULT 0',
+    'max_attempts': 'INTEGER NOT NULL DEFAULT 2',
+    'worker_id': 'TEXT',
+    'heartbeat_at': 'TEXT',
+}
+_QUEUE_INDEXES = {
+    'idx_manual_task_runs_recent': 'requested_at',
+    'idx_manual_task_runs_task': 'task_name, requested_at',
+    'idx_manual_task_runs_queue': 'status, requested_at',
+}
+
+
+def _queue_schema(cur):
+    if USE_POSTGRES:
+        cur.execute("""
+            SELECT ARRAY(SELECT attname FROM pg_attribute
+                         WHERE attrelid = queue.id AND attnum > 0 AND NOT attisdropped),
+                   ARRAY(SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                         WHERE i.indrelid = queue.id AND i.indisvalid)
+            FROM (SELECT to_regclass('manual_task_runs') AS id) queue
+        """)
+        columns, indexes = cur.fetchone()
+        return set(columns), set(indexes)
+    cur.execute('PRAGMA table_info(manual_task_runs)')
+    columns = {row[1] for row in cur.fetchall()}
+    cur.execute('PRAGMA index_list(manual_task_runs)')
+    return columns, {row[1] for row in cur.fetchall()}
+
+
+def _ensure_queue_schema(cur):
+    # ADD COLUMN IF NOT EXISTS 也会申请 AccessExclusiveLock，回放时可中断备库导出。
+    columns, indexes = _queue_schema(cur)
+    if USE_POSTGRES:
+        if _QUEUE_UPGRADES.keys() <= columns and _QUEUE_INDEXES.keys() <= indexes:
             return
-        conn = db_connect(_DB_PATH)
-        cur = conn.cursor()
-        if not USE_POSTGRES:
-            # 仅供隔离单测在显式注入临时连接时先于 jobs_hub 初始化。
-            cur.execute('''
-                CREATE TABLE IF NOT EXISTS job_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_name TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    finished_at TEXT,
-                    status TEXT NOT NULL,
-                    error TEXT
-                )
-            ''')
-            cur.execute('''
-                CREATE TABLE IF NOT EXISTS indicator_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    symbol TEXT NOT NULL,
-                    snapshot_date TEXT NOT NULL,
-                    indicators TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(symbol, snapshot_date)
-                )
-            ''')
+        # 仅缺表、缺列或缺索引时串行初始化，等锁期间其它进程可能已补齐。
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('foliant.manual_task_runs'))")
+        columns, indexes = _queue_schema(cur)
+    else:
+        # 仅供隔离单测在显式注入临时连接时先于 jobs_hub 初始化。
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS job_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_name TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                status TEXT NOT NULL,
+                error TEXT
+            )
+        ''')
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS indicator_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                snapshot_date TEXT NOT NULL,
+                indicators TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(symbol, snapshot_date)
+            )
+        ''')
+    if not columns:
         cur.execute('''
             CREATE TABLE IF NOT EXISTS manual_task_runs (
                 run_id TEXT PRIMARY KEY,
@@ -203,36 +234,26 @@ def _init_db() -> None:
                 UNIQUE(requested_by, task_name, idempotency_key)
             )
         ''')
-        # 兼容上一版已经创建的表。PG 可 IF NOT EXISTS；SQLite 先看 PRAGMA。
-        new_columns = {
-            'attempts': 'INTEGER NOT NULL DEFAULT 0',
-            'max_attempts': 'INTEGER NOT NULL DEFAULT 2',
-            'worker_id': 'TEXT',
-            'heartbeat_at': 'TEXT',
-        }
-        if USE_POSTGRES:
-            for name, ddl in new_columns.items():
-                cur.execute(f'ALTER TABLE manual_task_runs ADD COLUMN IF NOT EXISTS {name} {ddl}')
-        else:
-            cur.execute('PRAGMA table_info(manual_task_runs)')
-            existing = {row[1] for row in cur.fetchall()}
-            for name, ddl in new_columns.items():
-                if name not in existing:
-                    cur.execute(f'ALTER TABLE manual_task_runs ADD COLUMN {name} {ddl}')
-        cur.execute('''
-            CREATE INDEX IF NOT EXISTS idx_manual_task_runs_recent
-            ON manual_task_runs(requested_at)
-        ''')
-        cur.execute('''
-            CREATE INDEX IF NOT EXISTS idx_manual_task_runs_task
-            ON manual_task_runs(task_name, requested_at)
-        ''')
-        cur.execute('''
-            CREATE INDEX IF NOT EXISTS idx_manual_task_runs_queue
-            ON manual_task_runs(status, requested_at)
-        ''')
-        conn.commit()
-        conn.close()
+    else:
+        guard = ' IF NOT EXISTS' if USE_POSTGRES else ''
+        for name, ddl in _QUEUE_UPGRADES.items():
+            if name not in columns:
+                cur.execute(f'ALTER TABLE manual_task_runs ADD COLUMN{guard} {name} {ddl}')
+    for name, fields in _QUEUE_INDEXES.items():
+        if name not in indexes:
+            cur.execute(f'CREATE INDEX IF NOT EXISTS {name} ON manual_task_runs({fields})')
+
+
+def _init_db() -> None:
+    global _INITIALIZED
+    if _INITIALIZED:
+        return
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return
+        with closing(db_connect(_DB_PATH)) as conn:
+            _ensure_queue_schema(conn.cursor())
+            conn.commit()
         _INITIALIZED = True
 
 
