@@ -15,6 +15,17 @@ LABELS = {
 FIELDS = {key: "awaiting_disclosure" if key == "target_date_absent_at_source" else key for key in LABELS}
 
 
+# 沪深开市是必要条件。汇丰亚洲债券 BC 人民币还要求香港营业。
+# 按港交所通告 CT/075/25、CT/077/26 排除已知全日休市，半日市仍计入。
+# 仅用于披露时限，不据此推断是否有净值或改写收益目标日。
+_HK_CLOSED = frozenset("""
+    2026-01-01 2026-02-17 2026-02-18 2026-02-19 2026-04-03 2026-04-06 2026-04-07
+    2026-05-01 2026-05-25 2026-06-19 2026-07-01 2026-10-01 2026-10-19 2026-12-25
+    2027-01-01 2027-02-08 2027-02-09 2027-03-26 2027-03-29 2027-04-05 2027-05-13
+    2027-06-09 2027-07-01 2027-09-16 2027-10-01 2027-10-08 2027-12-27
+""".split())
+
+
 def recent_sessions(store, as_of):
     """Walk only continuous two-source calendar evidence, never guess from weekdays."""
     current = date.fromisoformat(as_of)
@@ -26,30 +37,33 @@ def recent_sessions(store, as_of):
             break
         if state.get("latest_confirmed_open_date") == day:
             opened.append(day)
-            if len(opened) == 4:
+            if sum(d not in _HK_CLOSED for d in opened) == 4:
                 break
         current -= timedelta(days=1)
     return opened
 
 
 def absence(code, profile, latest, target, as_of, sessions):
-    """Operational grace periods in mainland sessions, not promised publication times."""
+    """Operational grace periods in applicable sessions, not promised publication times."""
     if not latest or latest >= target:
         return "nav_anomaly"
     kind = str((profile or {}).get("ftype") or "").upper()
-    if code == "968103":
-        limit = 1  # HSBC BC RMB: prior mainland opening day's NAV.
+    joint = code == "968103"
+    if joint:
+        limit = 1  # HSBC BC RMB: prior joint opening day's NAV.
     elif "QDII" in kind or "海外" in kind or (profile or {}).get("category") == "qdii":
         limit = 2
     else:
         limit = 0
+    # Keep the mainland target even when it falls on a Hong Kong holiday.
+    clock = [day for day in sessions if day not in _HK_CLOSED] if joint else sessions
     if target not in sessions:
-        return "nav_overdue" if sessions and target < sessions[-1] and len(sessions) == 4 else "calendar_unknown"
-    # Check the *oldest* missing day. A new target must not reset an earlier deadline.
-    missing = [day for day in sessions if day > latest]
-    if len(missing) == len(sessions) and len(sessions) < 4:
+        return "nav_overdue" if len(clock) >= 4 and target < sessions[-1] else "calendar_unknown"
+    if latest < sessions[-1] and len(clock) < 4:
         return "calendar_unknown"
-    if len(missing) > limit + 1 or (limit and len(missing) == limit + 1 and as_of > sessions[0]):
+    # Check the *oldest* missing day. A new target must not reset an earlier deadline.
+    missing = [day for day in clock if day > latest]
+    if len(missing) > limit + 1 or (limit and len(missing) == limit + 1 and as_of > missing[0]):
         return "nav_overdue"
     return "overseas_pending" if limit else "target_date_absent_at_source"
 

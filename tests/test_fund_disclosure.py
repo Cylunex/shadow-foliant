@@ -112,3 +112,33 @@ def test_gap_report_preserves_missing_reason_and_exposes_provider_status(monkeyp
     gaps = daily_pnl.fund_gap_report()["days"][0]["gaps"]
     assert all(g["reason"] == "nav_date_mismatch" for g in gaps)
     assert [g["nav_status"] for g in gaps] == ["overseas_pending", "source_unavailable"]
+
+
+def test_hsbc_holiday_changes_only_disclosure_age_and_keeps_mainland_target():
+    from fund.nav_disclosure import recent_sessions
+
+    days = [f"2026-12-{day}" for day in (25, 24, 23, 22, 21)]
+    store = Mock()
+    store.calendar_consensus.side_effect = lambda day, inclusive: {
+        "ready": day >= days[-1], "latest_confirmed_open_date": min(day, days[0])}
+    sessions = recent_sessions(store, "2026-12-26")
+    assert sessions == days
+    for target in days[:2]:
+        assert absence(CODE, {}, days[2], target, "2026-12-26", sessions) == "overseas_pending"
+        # 24 日为半日市。22 日后仍无披露的旧缺口不能因此延长。
+        assert absence(CODE, {}, days[3], target, "2026-12-26", sessions) == "nav_overdue"
+    assert absence("000043", {"ftype": "QDII"}, days[3], days[0], "2026-12-26", sessions) == "nav_overdue"
+    assert absence(CODE, {}, days[2], days[1], "2026-12-28", ["2026-12-28", *days[:4]]) == "overseas_pending"
+    assert absence(CODE, {}, days[2], days[1], "2026-12-29", ["2026-12-29", "2026-12-28", *days[:3]]) == "nav_overdue"
+
+
+def test_hsbc_holiday_does_not_override_missing_calendar_or_real_nav():
+    sessions = ["2027-12-27", "2027-12-24", "2027-12-23", "2027-12-22"]
+    assert absence(CODE, {}, sessions[1], sessions[0], sessions[0], sessions) == "overseas_pending"
+    assert absence(CODE, {}, sessions[2], sessions[0], sessions[0], sessions[:2]) == "calendar_unknown"
+    assert absence(CODE, {}, sessions[0], sessions[1], sessions[0], sessions) == "nav_anomaly"
+
+
+def test_interrupted_calendar_cannot_prove_overdue_across_easter_closures():
+    sessions = ["2026-04-08", "2026-04-07", "2026-04-03", "2026-04-02"]
+    assert absence(CODE, {}, "2026-03-31", "2026-04-01", sessions[0], sessions) == "calendar_unknown"

@@ -1375,7 +1375,7 @@ def _kline_sina_qfq(code: str, period: str = "1y", interval: str = "1d") -> pd.D
 
     原 qfq 链 east_qfq(东财 push2his fqt=1)+ akshare_qfq(stock_zh_a_hist 也走东财)**全是东财**,
     机房 IP 被封时整个 qfq 取不到 → 技术分析只能退 raw(除权跳空毁形态/缠论/因子)。
-    现取数 = 新浪 getKLineData 清洁 JSON(不复权)÷ qfq.js 复权因子(round 2),与原 akshare
+    现取数 = 新浪 getKLineData 清洁 JSON(不复权)÷ qfq.js 复权因子(股票保留两位小数，场内基金三位),与原 akshare
     stock_zh_a_daily(adjust='qfq') **逐字段一致**(2026-06-27 阶段2 实测 沪/深/创业/科创 4 票 241 行
     OHLC max|Δ|=0、Volume 全等),是 qfq 的真跨公司兜底,且免去 akshare 的 JS 解密依赖。
     返回 fetcher 同款格式(DatetimeIndex='Date' + 大写 OCHLV, Volume 单位'股')或空 DF。仅日线。

@@ -7,7 +7,7 @@
 落地能力:
   · kline(code, period, interval, adjust)
       raw  —— getKLineData 清洁 JSON(不复权,volume 本就「股」)。
-      qfq  —— raw ÷ qfq.js 复权因子(round 2),与 akshare stock_zh_a_daily(adjust='qfq') 同口径,
+      qfq  —— raw ÷ qfq.js 复权因子(股票保留两位小数，场内基金三位),与 akshare stock_zh_a_daily(adjust='qfq') 同口径,
               但用清洁 JSON 取 raw + 直接读因子,**免 py_mini_racer JS 解密**。
               因子稀疏(只在除权日变),用 merge_asof(backward) 取「最近一个 ≤ 当日的因子」
               —— 等价 akshare 的 outer-merge + ffill,但不会凭空造 bar。
@@ -141,8 +141,9 @@ def kline(code: str, period: str = "1y", interval: str = "1d", adjust: str = "qf
         r = raw.reset_index().sort_values('Date')
         m = pd.merge_asof(r, fdf, on='Date', direction='backward')   # 每日取「最近 ≤ 当日」的因子
         m = m.set_index('Date')
+        decimals = 3 if C.is_listed_fund(code) else 2
         for c in ('Open', 'High', 'Low', 'Close'):
-            m[c] = (m[c] / m['qfq_factor']).round(2)   # 前复权:除以因子(与 akshare 同口径)
+            m[c] = (m[c] / m['qfq_factor']).round(decimals)
         # Volume 不复权(与 akshare qfq 一致);丢掉无因子的早期行
         m = m.dropna(subset=['Close', 'qfq_factor'])
         return m[['Open', 'High', 'Low', 'Close', 'Volume']]

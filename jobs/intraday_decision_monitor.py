@@ -19,6 +19,7 @@ from data.listed_security_names import (
     DISCLOSED_NAMES, display_names, row_key, security_key, valid_name, with_display_name,
     with_snapshot_names,
 )
+from data.sources._common import is_listed_fund
 from notify.stock_report import price as display_price
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -350,7 +351,7 @@ def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, An
     missing_asset_types: dict[str, list[str]] = {}
     for symbol in missing:
         asset_type = (
-            "fund_or_etf" if symbol.startswith(("15", "16", "18", "50", "51", "52", "56", "58"))
+            "fund_or_etf" if is_listed_fund(symbol)
             else "a_share" if symbol[:1] in {"0", "2", "3", "4", "6", "8", "9"}
             else "unsupported_or_unknown"
         )

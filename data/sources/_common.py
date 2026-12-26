@@ -45,6 +45,12 @@ def norm_code(code: str) -> str:
     return c.zfill(6) if c.isdigit() and len(c) <= 6 else str(code).strip()
 
 
+def is_listed_fund(code: str) -> bool:
+    """沪深场内基金（含 ETF、LOF）的证券代码段。"""
+    c = norm_code(code)
+    return len(c) == 6 and c.isdigit() and c.startswith(("15", "16", "18", "50", "51", "52", "56", "58"))
+
+
 def em_secid(code: str) -> str:
     """6 位代码 → 东财 secid('1.xxxxxx'=沪 / '0.xxxxxx'=深/京)。与 datahub._em_secid 同口径。
     沪(1):6/68(主板/科创)、5(基金 ETF/LOF)、11/13(债)、900(沪 B)。
