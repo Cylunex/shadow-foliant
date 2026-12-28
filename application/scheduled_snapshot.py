@@ -780,9 +780,9 @@ class ScheduledSnapshotService:
 
             self.capsule_reader = DecisionLoopService(self.store).capsule
         if self.intraday_reader is None:
-            from jobs.intraday_decision_monitor import latest_snapshot
+            from jobs.intraday_decision_monitor import persisted_snapshot
 
-            self.intraday_reader = latest_snapshot
+            self.intraday_reader = persisted_snapshot
         if self.closing_plan_reader is None:
             from jobs.closing_trade_plans import latest_snapshot as closing_snapshot
 

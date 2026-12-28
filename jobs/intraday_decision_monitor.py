@@ -15,11 +15,13 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from application.holding_review import ACTION_RANK
+from application.market_prices import shanghai_instant
 from data.listed_security_names import (
     DISCLOSED_NAMES, display_names, row_key, security_key, valid_name, with_display_name,
     with_snapshot_names,
 )
 from data.sources._common import is_listed_fund
+from jobs.schedule_policy import intraday_quote_ttl_minutes
 from notify.stock_report import price as display_price
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -260,8 +262,22 @@ def _parse_quote_time(value: Any, now: datetime) -> tuple[datetime, str]:
         return now, "retrieved_at_invalid_provider_time"
 
 
+def _quote_current(stamp: datetime | None, now: datetime, stale_minutes: int) -> bool:
+    return (stamp is not None and stamp.date() == now.date()
+            and -timedelta(minutes=1) <= now - stamp <= timedelta(minutes=stale_minutes))
+
+
+def _quote_age(stamp: datetime | None, now: datetime) -> float | None:
+    return round(max(0, (now - stamp).total_seconds()) / 60, 2) if stamp else None
+
+
+def _coverage_blocked(quality: dict[str, Any]) -> bool:
+    minimum = float(os.getenv("INTRADAY_CRITICAL_QUOTE_COVERAGE", "0.70"))
+    return quality["status"] == "error" or quality["coverage"] < minimum
+
+
 def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, Any]],
-                  now: datetime, stale_minutes: int = 8,
+                  now: datetime, stale_minutes: int | None = None,
                   mode: str = "intraday") -> dict[str, Any]:
     """Assess quote freshness for an explicit decision context.
 
@@ -271,6 +287,8 @@ def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, An
     and next-session planning but is never labelled intraday-executable.
     """
     mode = "post_close" if mode == "post_close" else "intraday"
+    if stale_minutes is None:
+        stale_minutes = intraday_quote_ttl_minutes()
     pool = list(pool)
     rows: dict[str, dict[str, Any]] = {}
     stale, missing, valid = [], [], []
@@ -292,14 +310,16 @@ def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, An
                 declared_source if declared_source and declared_source != "provider"
                 else "retrieved_at" if raw_stamp else "missing"
             )
-        age_minutes = max(0.0, (now - stamp).total_seconds() / 60.0)
-        is_stale = bool(raw_stamp) and age_minutes > stale_minutes
+        timestamp_valid = bool(raw_stamp) and stamp_source not in {
+            "missing", "retrieved_at_invalid_provider_time",
+        }
         intraday_actionable = bool(
-            mode == "intraday" and raw_stamp and price and price > 0 and not is_stale
+            mode == "intraday" and timestamp_valid and price and price > 0
+            and _quote_current(stamp, now, stale_minutes)
         )
         closing_current = bool(
             mode == "post_close"
-            and raw_stamp
+            and timestamp_valid and stamp <= now + timedelta(minutes=1)
             and price and price > 0
             and stamp.date() == now.date()
             and (stamp.hour, stamp.minute) >= (15, 0)
@@ -321,13 +341,13 @@ def assess_quotes(pool: Iterable[dict[str, Any]], quotes: dict[str, dict[str, An
         rows[symbol] = {
             "price": round(price, 3) if price and price > 0 else None,
             "change_pct": _finite(quote.get("change_pct")) if isinstance(quote, dict) else None,
-            "quote_as_of": stamp.isoformat(timespec="seconds"),
+            "quote_as_of": stamp.isoformat(timespec="seconds") if timestamp_valid else None,
             "quote_time_source": stamp_source,
             "quote_provider": quote.get("source") if isinstance(quote, dict) else None,
             "tradeable": quote.get("tradeable") is True if isinstance(quote, dict) else False,
             "trading_blocked": quote.get("tradeable") is False or quote.get("suspended") is True,
             "quote_adjustment": str(quote.get("adjustment_basis") or "") if isinstance(quote, dict) else "",
-            "quote_age_minutes": round(age_minutes, 2),
+            "quote_age_minutes": _quote_age(stamp, now) if timestamp_valid else None,
             "freshness": freshness,
             "price_actionable": intraday_actionable,
             "price_actionability_scope": "research_threshold_only",
@@ -399,9 +419,14 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
         from analysis.trade_plan import build_trade_plan
         from data.research_store import ResearchStore
 
-        panel = ResearchStore(ensure_schema=False).load_daily_panel_from_manifest(
-            manifest_id, symbols=missing
-        )
+        # The formal run is frozen. A known off-universe holding needs only
+        # a local cache recheck until its daily series recovers.
+        lookup = [s for s in missing if not str(plans.get(s, {}).get("price_basis", "")).startswith(
+            "fixed_node_warmed_qfq_cache"
+        )]
+        panel = (ResearchStore(ensure_schema=False).load_daily_panel_from_manifest(
+            manifest_id, symbols=lookup
+        ) if lookup else pd.DataFrame())
     except Exception:
         LOGGER.exception("intraday plan source unavailable")
         return
@@ -428,32 +453,39 @@ def _build_missing_plans(formal: dict[str, Any], pool: list[dict[str, Any]],
             continue
         basis = "formal_manifest_qfq"
         bar_day = None
+        blockers = []
+        diagnostics = {}
         try:
             frame = panel[panel["symbol"].astype(str).str[-6:] == symbol].copy() if not panel.empty else pd.DataFrame()
             if frame.empty and "holding" in (item.get("sources") or []):
                 # Funds/ETFs and holdings outside the A-share selection universe
-                # are absent from the formal manifest. Fixed nodes may reuse the
-                # warmed qfq cache; the 20-minute loop never enters this branch.
+                # are absent from the formal manifest. Only use the warmed cache.
                 # A live request can fall back to raw prices or include today's unfinished bar.
                 frame = datahub.kline(symbol, "1y", "1d", cache_only=True, adjust="qfq")
                 quality = datahub.kline_quality(frame)
+                written_at = frame.attrs.get("datahub_cache_written_at")
+                diagnostics = {
+                    "cache_age_days": quality.get("cache_age_days"),
+                    "cache_reason": quality.get("reason"),
+                    "input_cached_at": datetime.fromtimestamp(written_at, SHANGHAI).isoformat(
+                        timespec="seconds") if written_at is not None else None,
+                }
                 if not quality.get("actionable"):
-                    plans[symbol] = {
-                        "available": False, "action": "hold", "action_cn": "不动",
-                        "blockers": [f"持仓 qfq 日 K 不可用：{quality.get('reason') or 'unknown'}"],
-                        "price_basis": "fixed_node_warmed_qfq_cache",
-                    }
-                    continue
+                    blockers.append(f"持仓 qfq 日 K 不可用：{quality.get('reason') or 'unknown'}")
                 basis = f"fixed_node_warmed_qfq_cache:{quality.get('source') or 'unknown'}"
             if not frame.empty and "trade_date" in frame.columns:
                 frame = frame.sort_values("trade_date")
                 frame.index = pd.to_datetime(frame["trade_date"], errors="coerce")
             bar_day = datahub.latest_daily_bar_date(frame)
             if not bar_day or bar_day != expected_day:
+                blockers.append(f"日线日期不符，需 {expected_day or '待核'}，实际 {bar_day or '缺失'}")
+            elif is_listed_fund(symbol) and not datahub.last_bar_traded(frame):
+                blockers.append("场内基金末根日线缺少有效成交量")
+            if blockers:
                 plans[symbol] = {
                     "available": False, "action": "hold", "action_cn": "不动",
-                    "blockers": [f"日线日期不符，需 {expected_day or '待核'}，实际 {bar_day or '缺失'}"],
-                    "price_basis": basis, "input_bar_date": bar_day, "plan_as_of": None,
+                    "blockers": blockers, "price_basis": basis, "expected_bar_date": expected_day,
+                    "input_bar_date": bar_day, "plan_as_of": None, **diagnostics,
                 }
                 continue
             frame = frame.rename(columns={
@@ -491,6 +523,10 @@ def _holding_decision(item: dict[str, Any], quote: dict[str, Any], plan: dict[st
     price = quote.get("price")
     if fail_closed or not quote.get("price_actionable"):
         return {"action": "data_insufficient", "action_cn": "数据不足", "reason": "行情缺失或陈旧，暂不给价"}
+    if not plan.get("available"):
+        detail = "；".join(str(reason) for reason in (plan.get("blockers") or [])[:2])
+        return {"action": "data_insufficient", "action_cn": "数据不足", "source": "data_quality",
+                "reason": f"持仓计划不可用，{detail or '缺少有效交易计划'}，暂不给价"}
     snap = snapshot_loader(item["symbol"]) or {}
     cost = item.get("cost_price")
     pnl = round((price - cost) / cost * 100, 2) if price and cost and cost > 0 else None
@@ -1044,8 +1080,12 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
     quotes = quote_loader([row["symbol"] for row in pool]) or {}
     named = with_snapshot_names({"monitor_pool": pool, "plans": plans}, display_names(quotes))
     pool, plans = named["monitor_pool"], named["plans"]
-    stale_minutes = max(1, int(os.getenv("INTRADAY_QUOTE_STALE_MINUTES", "8")))
-    quality = assess_quotes(pool, quotes, current, stale_minutes=stale_minutes)
+    if now is None:
+        # A slow provider or manifest read must not move the observation clock backwards.
+        current = datetime.now(SHANGHAI)
+        if not trading_session(current):
+            return early_skip("outside_a_share_trading_session")
+    quality = assess_quotes(pool, quotes, current)
     from application.alert_inputs import bind_execution_evidence
     quality["execution_evidence"] = bind_execution_evidence(pool, quality["items"], formal.get("run_id"), current)
     plan_missing = [row["symbol"] for row in pool if not (plans.get(row["symbol"]) or {}).get("available")]
@@ -1055,8 +1095,7 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
     quality["plan_missing_symbols"] = plan_missing
     if plan_missing and quality["status"] == "success":
         quality["status"] = "degraded"
-    critical_coverage = float(os.getenv("INTRADAY_CRITICAL_QUOTE_COVERAGE", "0.70"))
-    fail_closed = quality["status"] == "error" or quality["coverage"] < critical_coverage
+    fail_closed = _coverage_blocked(quality)
     states = _event_state(previous)
     cooldown = max(60, int(os.getenv("INTRADAY_ALERT_COOLDOWN_MINUTES", "60")))
     events: list[dict[str, Any]] = []
@@ -1096,8 +1135,8 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
         override = (holding_overrides or {}).get(symbol) if is_holding else None
         row_fail_closed = fail_closed or not plan.get("available")
         base_decision = (
-            _holding_decision(item, quote, plan, snapshot_loader, row_fail_closed)
-            if is_holding else _candidate_decision(quote, plan, row_fail_closed)
+            _holding_decision(item, quote, plan, snapshot_loader, fail_closed)
+            if is_holding else _candidate_decision(quote, plan, fail_closed)
         )
         base_action = str(base_decision.get("action") or "hold")
         base_source = str(base_decision.get("source") or (
@@ -1191,7 +1230,7 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
         for kind, active in (("entry", entry), ("stop", stop), ("target", target)):
             _transition(events, states, f"{symbol}:{kind}", bool(active), current,
                         {"trigger_type": kind, "symbol": symbol, "item": row}, cooldown)
-        # Fixed nodes may have guarded a sell to reduce/hold. The twenty-minute
+        # Fixed nodes may have guarded a sell to reduce/hold. The polling
         # path has no holding override; comparing only the guarded final rank
         # would invent an upgrade for the same unresolved upstream sell request.
         prior_holding = previous_holdings.get(symbol) or {}
@@ -1328,12 +1367,70 @@ def run_cycle(*, now: datetime | None = None, allow_plan_build: bool = False,
     return snapshot
 
 
-def latest_snapshot(snapshot_loader: Callable | None = None) -> dict[str, Any]:
+def persisted_snapshot(snapshot_loader: Callable | None = None, *, now: datetime | None = None) -> dict[str, Any]:
+    """Read the original baseline for the next cycle, including the original guarded actions."""
     if snapshot_loader is None:
         from jobs.jobs_hub import get_indicator_snapshot
         snapshot_loader = get_indicator_snapshot
     value = snapshot_loader(SNAPSHOT_KEY) or {}
-    today = datetime.now(SHANGHAI).date().isoformat()
+    today = (shanghai_instant(now) or datetime.now(SHANGHAI)).date().isoformat()
     if value.get("trade_date") != today:
         return {"status": "missing", "reason": "today_intraday_snapshot_unavailable", "data": None}
     return {"status": value.get("status") or "success", "data": value}
+
+
+def latest_snapshot(snapshot_loader: Callable | None = None, *, now: datetime | None = None) -> dict[str, Any]:
+    """Recheck saved quotes on a private view. Never fetch, rearm alerts or promote a rejected quote."""
+    current = shanghai_instant(now) or datetime.now(SHANGHAI)
+    result = persisted_snapshot(snapshot_loader, now=current)
+    if not result.get("data"):
+        return result
+    view = dict(result["data"])
+    quality = dict(view.get("data_quality") or {})
+    ttl = intraday_quote_ttl_minutes()
+    if isinstance(quality.get("stale_minutes"), int) and quality["stale_minutes"] > 0:
+        ttl = min(ttl, quality["stale_minutes"])
+    quality.update(checked_at=current.isoformat(timespec="seconds"), stale_minutes=ttl,
+                   quote_age_minutes=_quote_age(shanghai_instant(quality.get("quote_as_of")), current),
+                   snapshot_age_minutes=_quote_age(shanghai_instant(view.get("generated_at")), current),
+                   snapshot_valid=quality.get("valid"), snapshot_status=result["status"])
+    sections = ("holdings", "formal_top5", "formal_top15_watch")
+    valid, stale = set(), set(quality.get("stale_symbols") or [])
+    missing = set(quality.get("missing_symbols") or [])
+    for section in sections:
+        view[section] = [dict(row) for row in view.get(section) or []]
+        for row in view[section]:
+            symbol = row["symbol"]
+            stamp = shanghai_instant(row.get("quote_as_of"))
+            row["quote_age_minutes"] = _quote_age(stamp, current)
+            if symbol in missing:
+                continue
+            if (row.get("price_actionable") is True and _quote_current(stamp, current, ttl)
+                    and row.get("quote_time_source") not in {"missing", "retrieved_at_invalid_provider_time"}):
+                valid.add(symbol)
+            else:
+                stale.add(symbol)
+
+    # A holding may also appear in the formal list. Count it once and gate both copies.
+    valid -= stale | missing
+    requested = quality.get("requested") or len(valid | stale | missing)
+    coverage = len(valid) / requested if requested else 1.0
+    status = result["status"]
+    if status == "success" and (stale or coverage < 0.9):
+        status = "degraded"
+    quality.update(status=status, requested=requested, valid=len(valid), coverage=round(coverage, 4),
+                   stale_symbols=sorted(stale))
+    fail_closed = _coverage_blocked(quality)
+    for section in sections:
+        for row in view[section]:
+            if row["symbol"] not in valid:
+                row.update(price_actionable=False, price_usable=False, freshness="stale_or_missing",
+                           price_context="unusable")
+            elif not fail_closed:
+                continue
+            reason = "回读时行情缺失或陈旧，暂不给价" if not row.get("price_actionable") else "有效报价覆盖不足，暂不给价"
+            row.update(action="data_insufficient", action_cn="数据不足", reason=reason,
+                       decision_source="data_quality", requested_action="data_insufficient",
+                       requested_action_cn="数据不足", requested_reason=reason, requested_source="data_quality")
+    view.update(status=status, data_quality=quality)
+    return {"status": status, "data": view}

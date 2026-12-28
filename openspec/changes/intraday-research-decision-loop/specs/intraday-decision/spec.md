@@ -36,7 +36,7 @@ as-of。TOP5 MUST 为高优先级，TOP15 其余 MUST 为观察级。
 
 ## Requirement: 轻量状态化轮询
 
-系统 MUST 在 A 股交易时段每 20 分钟批量拉取监控池报价，午休和非交易日 MUST 跳过。轮询 MUST NOT
+系统 MUST 在 A 股交易时段默认每 5 分钟批量拉取监控池报价，午休和非交易日 MUST 跳过。轮询 MUST NOT
 逐股请求问财、F10、慢 K 线或调用 LLM。
 
 ### Scenario: 阈值穿越和重新进入
@@ -50,6 +50,18 @@ as-of。TOP5 MUST 为高优先级，TOP15 其余 MUST 为观察级。
 
 系统 MUST 保存区分 `holdings`、`formal_top5`、`formal_top15_watch` 和 `wencai_reference` 的完整当日快照，
 并 MUST 提供 Agent 只读查询。即时通知 SHOULD 只发送有界摘要。
+
+### Scenario: 回读时部分报价过期
+
+- **WHEN** 查询时间与某标的报价时间相差超过报价有效期
+- **THEN** 回读 MUST 按证券去重统计有效数，区分生成时与当前的覆盖情况，过期标的显示数据不足
+- **AND** 查询 MUST NOT 请求新行情、改写已存档的决策或触发通知
+
+### Scenario: 场内基金报价有效但前复权日线未更新
+
+- **WHEN** 持仓不在正式日线清单内，缓存过期或末根日期与正式行情基准不符
+- **THEN** 计划 MUST 保留实际末根日期和要求日期，并标记不可用
+- **AND** 盘中报价单独判断时效，MUST NOT 用报价或零成交量记录补齐交易计划
 
 ## Requirement: 可复现的独立选股对照
 

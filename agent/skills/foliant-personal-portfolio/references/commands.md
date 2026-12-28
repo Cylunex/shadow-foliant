@@ -33,6 +33,11 @@
 
 ## 核对账户和通知
 
+读取 `portfolio.intraday` 时，用 `data_quality.checked_at` 和各行 `quote_as_of` 核对时效。
+`snapshot_valid` 是生成时有效数，`valid` 是回读时仍有效的数量。过期报价只用于回顾。
+若报价有效但缺计划，查看 `plans[代码]` 中的 `expected_bar_date`、`input_bar_date`、
+`input_cached_at` 和 `blockers`。缓存写入时间不能代替末根日线日期。
+
 | 查询 | 判断依据 |
 | --- | --- |
 | `portfolio.alerts {"trade_date":"2026-01-05","symbol":"600001"}` | 指定上海交易日，可选 symbol 和 event_key。snapshot_only 是普通事件，not_attempted 是未调用渠道，unknown 保留未知。按 event_key 关联同一次风险，attempt_key 区分尝试。accepted 只表示渠道接受。 |

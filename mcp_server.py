@@ -847,7 +847,7 @@ def semantic_search(query: str, top_k: int = 8, source_types: Optional[List[str]
 
 
 # =========================== 任务触发(手动跑定时任务) ===========================
-from jobs.schedule_policy import EVENING_TIMES, WEEKEND_TIMES
+from jobs.schedule_policy import EVENING_TIMES, INTRADAY_POLL_MINUTES, WEEKEND_TIMES
 
 _TASKS = {
     'morning_strategy':         ('📊 晨间市场报告(AI研判+昨日收益)', '09:00'),
@@ -855,7 +855,7 @@ _TASKS = {
     'fund_valuation_signal':    ('📈 基金估值信号', '09:05'),
     'unified_selection':        ('🎯 综合选股 TOP15 + 最终TOP5', '09:45'),
     'morning_portfolio':        ('☀️ 早盘持仓分析(买卖提示+浮盈+异动)', '10:05'),
-    'intraday_decision_monitor': ('⏱️ 持仓+正式候选阈值监控', '交易时段每20分钟'),
+    'intraday_decision_monitor': ('⏱️ 持仓+正式候选阈值监控', f'交易时段每{INTRADAY_POLL_MINUTES}分钟'),
     'mx_selection_review':      ('🔍 妙想第二意见', '10:30'),
     'noon_report':              ('☀️ 午间报告', '12:00'),
     'afternoon_portfolio':      ('📊 尾盘持仓分析', '14:30'),

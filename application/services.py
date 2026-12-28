@@ -1350,6 +1350,11 @@ class PortfolioAccessService:
         else:
             summary = "当日盘中决策快照尚不可用"
         warnings = []
+        if quality.get("checked_at") and quality.get("stale_symbols"):
+            warnings.append(
+                f"回读时有效报价 {quality.get('valid', 0)}/{quality.get('requested', 0)}，"
+                f"时效上限 {quality['stale_minutes']} 分钟，过期报价仅供历史参考"
+            )
         if status in {"degraded", "failed"}:
             warnings.append("部分行情陈旧、缺失或价格计划不足；相关动作已失败关闭")
         return tool_result(

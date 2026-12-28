@@ -246,6 +246,22 @@ def _agent_error(error, *, default_status: int = 500):
     )
 
 
+def _accepts_gzip(request: Request | None) -> bool:
+    if request is None:
+        return False
+    for coding in request.headers.get("accept-encoding", "").lower().split(","):
+        name, _, parameter = coding.partition(";")
+        if name.strip() == "gzip":
+            if not parameter:
+                return True
+            key, _, value = parameter.partition("=")
+            try:
+                return key.strip() == "q" and 0 < float(value) <= 1
+            except ValueError:
+                return False
+    return False
+
+
 def _agent_result(
     value, *, max_bytes: int = 262144, status_code: int = 200,
     request: Request | None = None,
@@ -258,11 +274,7 @@ def _agent_result(
     if len(rendered) <= max_bytes:
         return JSONResponse(safe_value, status_code=status_code)
     compressed = gzip.compress(rendered, compresslevel=6, mtime=0)
-    accepted_encodings = {
-        item.split(";", 1)[0].strip().lower()
-        for item in str(request.headers.get("accept-encoding") if request else "").split(",")
-    }
-    if "gzip" in accepted_encodings and len(compressed) <= max_bytes:
+    if _accepts_gzip(request) and len(compressed) <= max_bytes:
         return Response(
             content=compressed,
             status_code=status_code,
@@ -785,12 +797,12 @@ def agent_portfolio_summary():
     "/api/machine/v1/agent/portfolio/intraday-decision",
     operation_id="get_agent_portfolio_intraday_decision",
 )
-def agent_portfolio_intraday_decision():
+def agent_portfolio_intraday_decision(request: Request):
     from application.runtime import get_application_services
 
     try:
         return _agent_result(
-            get_application_services().portfolio.intraday_decision(), max_bytes=262144
+            get_application_services().portfolio.intraday_decision(), max_bytes=262144, request=request
         )
     except Exception as exc:
         return _agent_error(exc)

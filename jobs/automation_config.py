@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import Dict, List, Any, Optional
 
 from db_compat import connect as db_connect, USE_POSTGRES
-from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES
+from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES, INTRADAY_POLL_MINUTES
 from jobs.schedule_policy import DAILY_BACKTEST_RETRY_TIMES, EVENING_TIMES, MARKET_DATA_TIMES, WEEKEND_TIMES
 
 _DB_PATH = _bootstrap.db_path('jobs_snapshots.db')
@@ -85,7 +85,7 @@ REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     'intraday_decision_monitor': {
         'cn': '⏱️ 持仓与正式候选盘中阈值监控',
-        'schedule': 'A股交易时段每20分钟（午休/非交易日跳过）',
+        'schedule': f'A股交易时段每{INTRADAY_POLL_MINUTES}分钟（午休/非交易日跳过）',
         'category': '核心', 'default': True, 'core': True,
         'description': '只批量刷新持仓+正式TOP15报价；买入区/止损/止盈/动作升级或行情整体降级时提醒，不调用LLM/问财/F10/慢K线',
     },

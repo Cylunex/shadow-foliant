@@ -148,3 +148,36 @@ def test_prefetch_requires_clean_current_bar_and_preserves_stale_cache(clock, tm
     assert not result["qfq_warmed"]
     assert path.stat().st_mtime_ns == before
     pd.testing.assert_frame_equal(pd.read_pickle(path), past)
+
+
+def test_fund_prefetch_rejects_old_and_untraded_bars_then_uses_verified_qfq(clock, monkeypatch, tmp_path):
+    from data.sources import tencent
+    day = "2026-12-08"
+    past = pd.DataFrame({"Close": [1.123], "Volume": [100]}, index=pd.to_datetime(["2026-12-02"]))
+    current = pd.DataFrame({"Close": [1.128], "Volume": [0]}, index=pd.to_datetime([day]))
+    path = tmp_path / "164902_1y_1d_qfq.pkl"
+    past.to_pickle(path)
+    before = path.stat().st_mtime_ns
+    monkeypatch.setattr(datahub, "_kline_sina_qfq", lambda *args: past.copy())
+    monkeypatch.setattr(datahub, "_kline_eastmoney", lambda *args: pd.DataFrame())
+    monkeypatch.setattr(datahub, "_slice_by_days", lambda frame, days: frame)
+    def provider(code, base, interval, adjust):
+        assert adjust == "qfq"
+        return current.copy()
+    monkeypatch.setattr(tencent, "kline", provider)
+    def route(key, sources, *, accept, empty, **kwargs):
+        for name, fetch in sources:
+            frame = fetch()
+            if not frame.empty and accept(frame):
+                return frame
+        return empty
+    monkeypatch.setattr(datahub, "_route", route)
+    def warm():
+        return datahub.prefetch_kline("164902", periods=("1y",), adjust="qfq", expected_day=day)
+    result = warm()
+    assert not result["qfq_warmed"] and result["qfq_last_seen"] == day
+    assert path.stat().st_mtime_ns == before
+    pd.testing.assert_frame_equal(pd.read_pickle(path), past)
+    current["Volume"] = 100
+    assert warm()["qfq_warmed"]
+    pd.testing.assert_frame_equal(pd.read_pickle(path), current)

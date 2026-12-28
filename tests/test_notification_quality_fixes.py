@@ -324,7 +324,7 @@ def test_intraday_qq_retains_etf_stop_precision_and_whole_risk_reasons(monkeypat
 
     etf = {'symbol': '159611', 'name': '电力ETF', 'cost_price': 1.153}
     quote = {'price': 1.032, 'price_actionable': True}
-    decision = _holding_decision(etf, quote, {'stop_loss': 1.035}, lambda _: {}, False)
+    decision = _holding_decision(etf, quote, {'available': True, 'stop_loss': 1.035}, lambda _: {}, False)
     body = format_fixed_summary({
         'generated_at': NOW.isoformat(), 'data_quality': {'status': 'success'},
         'holdings': [

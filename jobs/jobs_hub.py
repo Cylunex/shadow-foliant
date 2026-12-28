@@ -36,7 +36,7 @@ from agent_tool_groups import share_macro_us_for_scan
 from jobs.isolated_runtime import record_outcome
 from jobs.task_health import scheduled_outcome
 from jobs.task_history import dependency_satisfied, scheduled_today
-from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES
+from jobs.schedule_policy import BENCHMARK_REFRESH_TIMES, FUND_NAV_BACKFILL_TIMES, INTRADAY_POLL_MINUTES
 from jobs.schedule_policy import DAILY_BACKTEST_RETRY_TIMES, EVENING_TIMES, MARKET_DATA_TIMES, REVISION_REPLAY_TIMES, WEEKEND_TIMES
 
 import schedule
@@ -2117,6 +2117,11 @@ class _JobsHub:
         开关关闭则静默跳过(不进线程池、不刷日志,避免 30min 级任务刷屏);未登记的任务照常运行;
         开关系统异常 → 照常运行(绝不因配置层故障误杀定时任务)。这样 webui 的开关对核心任务真正生效。"""
         def runner(*a, **kw):
+            if name == 'intraday_decision_monitor':
+                # 午休和盘外不为每次轮询启动独立进程。子进程仍要重新核验时段与交易日。
+                from jobs.intraday_decision_monitor import trading_session
+                if not trading_session():
+                    return
             try:
                 from automation_config import is_enabled, REGISTRY
                 if name in REGISTRY and not is_enabled(name):
@@ -4425,6 +4430,8 @@ def task_kline_prefetch():
                 _add(s.get('code') if isinstance(s, dict) else getattr(s, 'code', None))
         except Exception as e:
             print(f'[kline_prefetch] 持仓加载失败: {e}')
+        holding_codes = set(codes)
+        holding_gaps = {}
         # 2) 监测
         try:
             from monitor_db import monitor_db
@@ -4473,12 +4480,21 @@ def task_kline_prefetch():
             try:
                 r = datahub.prefetch_kline(c, expected_day=expected_day)
                 qfq_ok += int(bool(r.get('qfq_warmed')))
+                if c in holding_codes and not r.get('qfq_warmed'):
+                    holding_gaps[c] = r.get('qfq_last_seen', 'no_bar')
                 if r.get('bars'):
                     ok += 1
                     bars += r['bars']
             except Exception:
-                pass
+                if c in holding_codes:
+                    holding_gaps[c] = 'prefetch_failed'
         msg = f'universe={len(pool)} attempted={attempted} warmed={ok} total_bars={bars} qfq_warmed={qfq_ok}'
+        for c in pool[attempted:]:
+            if c in holding_codes:
+                holding_gaps[c] = 'not_attempted'
+        if holding_gaps:
+            gaps = ','.join(f'{code}@{last}' for code, last in list(holding_gaps.items())[:10])
+            msg += f' expected={expected_day} holding_qfq_missing={len(holding_gaps)} last_seen={gaps}'
         print(f'[kline_prefetch] {msg}')
         # 优化(2026-06-29):K线焐热命中率过低 = 外部源整体不可达 → **跳过**后面更慢的因子焐热 + 多因子海选。
         # 它们注定也焐不上(同样的源),硬跑只会:①磨到 1800s 硬超时 ②占着源/_ROUTE_POOL 拖垮并发跑的
@@ -5891,14 +5907,27 @@ def _morning_ai_review(n: int, sell_list, buy_list, movers, mkt_line: str = '', 
         return ''
 
 
-def _run_fixed_intraday(label: str, *, holding_overrides: dict = None) -> dict:
-    """固定节点复用同一个盘中快照；价位只从本地正式 manifest 构建。"""
+def _run_scheduled_intraday(*, fixed: bool, holding_overrides: dict = None) -> dict:
+    """各任务在独立进程中运行。固定节点等候写锁，轮询冲突时让行。"""
+    import fcntl
     from jobs.intraday_decision_monitor import run_cycle
-    return run_cycle(
-        allow_plan_build=True,
-        notify_changes=True,
-        holding_overrides=holding_overrides or {},
-    )
+
+    os.makedirs(_bootstrap.DB_DIR, exist_ok=True)
+    with open(_bootstrap.db_path('.intraday_decision.lock'), 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if fixed else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'status': 'skipped', 'reason': 'intraday_cycle_running'}
+        current = datetime.now(_RUN_TIMEZONE)
+        return run_cycle(
+            allow_plan_build=fixed or (current.hour, current.minute) >= (10, 5),
+            notify_changes=True,
+            holding_overrides=holding_overrides or {},
+        )
+
+
+def _run_fixed_intraday(label: str, *, holding_overrides: dict = None) -> dict:
+    return _run_scheduled_intraday(fixed=True, holding_overrides=holding_overrides)
 
 
 def task_a500_constituents_refresh():
@@ -5935,7 +5964,7 @@ def _intraday_job_log_status(result: dict) -> str:
 
 
 def task_intraday_decision_monitor():
-    """交易时段每20分钟只做一次全池批量报价和状态变化判断。"""
+    """交易时段每轮只做一次全池批量报价和状态变化判断。"""
     job = 'intraday_decision_monitor'
     from jobs.intraday_decision_monitor import trading_session
     if not trading_session():
@@ -5944,13 +5973,7 @@ def task_intraday_decision_monitor():
         return
     started = datetime.now().isoformat()
     try:
-        from jobs.intraday_decision_monitor import run_cycle
-        # After the first fixed node is due, recover missing plans from the
-        # current formal run. The cycle still enforces quote and plan quality.
-        current = datetime.now(_RUN_TIMEZONE)
-        result = run_cycle(now=current,
-                           allow_plan_build=(current.hour, current.minute) >= (10, 5),
-                           notify_changes=True)
+        result = _run_scheduled_intraday(fixed=False)
         status = str(result.get('status') or 'error')
         quality = result.get('data_quality') or {}
         progress = (f"run={result.get('selection_run_id') or 'none'} "
@@ -7021,7 +7044,7 @@ def register_default_jobs():
       09:15/09:30 strategy_prefetch     — 问财外部参考首取 / 仅补缓存缺口
       09:45 unified_selection           — 本地多赛道正式选股；问财只对照，红蓝只复核TOP5
       10:05 morning_portfolio           — ☀️ 持仓 + 正式TOP5/TOP15 早盘价格计划
-      每20分钟 intraday_decision_monitor— ⏱️ 仅批量报价，阈值穿越/动作升级才提醒
+      交易时段 intraday_decision_monitor— ⏱️ 仅批量报价，阈值穿越/动作升级才提醒
       10:30 mx_selection_review         — 妙想五组参考 + 正式TOP5诊断(D:分歧才推)
       11:20 noon_portfolio              — 🕦 持仓 + 正式TOP5/TOP15 午间复核
       12:00 noon_report                 — 📊 午盘简报(大盘)
@@ -7083,9 +7106,10 @@ def register_default_jobs():
     hub.register('strategy_prefetch',           '09:15', task_strategy_prefetch)  # 盘前预取 5 条问财外部参考
     hub.register('strategy_prefetch_retry',     '09:30', task_strategy_prefetch_retry)  # 只补09:15缺口；不阻断本地主链
     hub.register('unified_selection',           '09:45', task_unified_selection)
-    # ---- 持仓+正式候选三点与20分钟轻轮询；红蓝对抗已并入 unified_selection。----
+    # ---- 持仓+正式候选三点与轻轮询；红蓝对抗已并入 unified_selection。----
     hub.register('morning_portfolio',           '10:05', task_morning_portfolio)
-    hub.register('intraday_decision_monitor',   'every:20:minutes', task_intraday_decision_monitor)
+    hub.register('intraday_decision_monitor',   f'every:{INTRADAY_POLL_MINUTES}:minutes',
+                 task_intraday_decision_monitor)
     hub.register('mx_selection_review',         '10:30', task_mx_selection_review)
     hub.register('iwencai_openapi_shadow',      '10:40', task_iwencai_openapi_shadow)
     hub.register('iwencai_openapi_shadow_afternoon', '14:45', task_iwencai_openapi_shadow_afternoon)

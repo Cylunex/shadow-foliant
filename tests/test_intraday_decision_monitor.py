@@ -916,11 +916,31 @@ def test_guarded_prior_sell_does_not_reescalate_in_light_monitor():
     assert result["holdings"][0]["action"] == "sell"
 
 
-def test_scheduler_registers_twenty_minute_monitor():
-    import inspect
+def test_scheduler_polls_inside_quote_lifetime(monkeypatch):
+    from jobs import automation_config, schedule_policy
+    monkeypatch.setattr(jobs_hub, "_REGISTERED", False)
+    monkeypatch.setattr(jobs_hub, "schedule", jobs_hub.schedule.Scheduler())
+    monkeypatch.setattr(jobs_hub.hub, "_registered", [])
+    jobs_hub.register_default_jobs()
+    rows = [row for row in jobs_hub.hub._registered if row["name"] == "intraday_decision_monitor"]
+    assert len(rows) == 1 and rows[0]["when"] == "every:5:minutes"
+    assert rows[0]["job"].interval < schedule_policy.intraday_quote_ttl_minutes()
+    assert "每5分钟" in automation_config.REGISTRY[rows[0]["name"]]["schedule"]
+    monkeypatch.setattr(monitor, "trading_session", lambda: False)
+    def unexpected_dispatch(name):
+        raise AssertionError("off-session tick reached dependency checks")
+    monkeypatch.setattr(jobs_hub, "_dependency_decision", unexpected_dispatch)
+    rows[0]["job"].job_func()
 
-    source = inspect.getsource(jobs_hub.register_default_jobs)
-    assert "'intraday_decision_monitor',   'every:20:minutes'" in source
+
+def test_overlapping_poll_does_not_overwrite_fixed_node(tmp_path, monkeypatch):
+    import fcntl
+    monkeypatch.setattr(jobs_hub._bootstrap, "DB_DIR", str(tmp_path))
+    monkeypatch.setattr(monitor, "run_cycle", lambda **kw: {"status": "success"})
+    with (tmp_path / ".intraday_decision.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert jobs_hub._run_scheduled_intraday(fixed=False)["status"] == "skipped"
+    assert jobs_hub._run_scheduled_intraday(fixed=False)["status"] == "success"
 
 
 def test_fixed_node_confirms_bar_day_instead_of_copying_manifest_date(monkeypatch):
@@ -936,7 +956,7 @@ def test_fixed_node_confirms_bar_day_instead_of_copying_manifest_date(monkeypatc
     def load(symbol, *args, **kwargs):
         assert kwargs == {"adjust": "qfq", "cache_only": True}
         day = {"510001": "2026-09-02", "510002": "2026-09-09", "510003": "2026-09-10"}[symbol]
-        return pd.DataFrame({"Close": [10]}, index=pd.to_datetime([day]))
+        return pd.DataFrame({"Close": [10], "Volume": [100]}, index=pd.to_datetime([day]))
 
     def build(symbol, frame, **kwargs):
         built.append(symbol)
@@ -957,3 +977,124 @@ def test_fixed_node_confirms_bar_day_instead_of_copying_manifest_date(monkeypatc
     reused = monitor._plans_from_previous({"selection_run_id": "example", "plans": plans}, "example")
     assert reused["510002"]["available"] and not reused["510001"]["available"]
     assert plans["510001"]["available"]
+
+
+def test_read_rechecks_each_quote_at_eight_minutes_without_mutating_trigger_history(monkeypatch):
+    from copy import deepcopy
+    from datetime import timezone
+    monkeypatch.setenv("INTRADAY_QUOTE_STALE_MINUTES", "8")
+    stamp = datetime(2026, 12, 28, 10, 37, tzinfo=TZ)
+    saved = monitor.run_cycle(
+        now=stamp, formal_loader=lambda: _formal("2026-12-28"),
+        holdings_loader=lambda: [{"code": code, "quantity": 100, "cost_price": 10}
+                                 for code in ("000001", "600002")],
+        quote_loader=lambda codes: {code: {
+            "price": 8, "quote_time": (stamp - timedelta(seconds=1) if code == "600002"
+                                        else stamp).isoformat()} for code in codes},
+        snapshot_loader=lambda key: {"selection_run_id": "formal-run-1", "plans": _plans()},
+        snapshot_saver=lambda *args: None, notify_changes=False,
+    )
+    original = deepcopy(saved)
+    def read(minutes):
+        return monitor.latest_snapshot(lambda key: saved,
+                                       now=(stamp + timedelta(minutes=minutes)).astimezone(timezone.utc))
+    assert read(6)["status"] == "success"
+    edge = read(8)["data"]
+    assert edge["data_quality"]["stale_symbols"] == ["600002"]
+    assert edge["data_quality"]["valid"] == 3 and edge["data_quality"]["coverage"] == 0.75
+    held = {row["symbol"]: row for row in edge["holdings"]}
+    assert held["000001"]["action"] == "sell"
+    for row in (held["600002"], edge["formal_top5"][0]):
+        assert row["action"] == "data_insufficient" and not row["price_actionable"]
+    result = PortfolioAccessService(intraday_snapshot_loader=lambda: read(9)).intraday_decision()
+    quality = result["data"]["data_quality"]
+    assert result["status"] == quality["status"] == "degraded"
+    assert quality["valid"] == 0 and quality["snapshot_valid"] == 4
+    assert quality["snapshot_age_minutes"] == 9 and quality["quote_age_minutes"] > 9
+    assert "0/4" in result["warnings"][0] and quality["checked_at"].endswith("10:46:00+08:00")
+    assert result["data"]["generated_at"] == saved["generated_at"]
+    assert result["data"]["formal_top15_watch"][0]["quote_age_minutes"] == 9
+    for group in ("holdings", "formal_top5", "formal_top15_watch"):
+        for row in result["data"][group]:
+            assert not row["price_usable"] and not row["price_actionable"]
+            assert row["action"] == row["requested_action"] == "data_insufficient"
+    assert saved == original
+    assert monitor.latest_snapshot(lambda _: saved, now=stamp + timedelta(days=1))["status"] == "missing"
+
+
+def test_invalid_and_future_quote_times_do_not_become_current():
+    now = datetime(2026, 12, 28, 14, 24, tzinfo=TZ)
+    for stamp in ("bad", None, (now + timedelta(minutes=10)).isoformat()):
+        quality = monitor.assess_quotes([{"symbol": "600001"}],
+                                        {"600001": {"price": 10, "quote_time": stamp}}, now)
+        assert quality["valid"] == 0
+        assert not quality["items"]["600001"]["price_actionable"]
+
+
+def test_fund_plan_reports_cache_age_and_last_bar_then_rechecks_local_cache(monkeypatch):
+    import datahub
+    from data import research_store
+    from analysis import trade_plan
+
+    formal = _formal("2026-12-28")
+    formal["metadata"]["market_as_of"] = "2026-12-25"
+    pool = [{"symbol": "164902", "sources": ["holding"]}]
+    plans, loads = {}, []
+    def load_manifest(*args, **kwargs):
+        loads.append(kwargs["symbols"])
+        return pd.DataFrame()
+    monkeypatch.setattr(research_store, 'ResearchStore', lambda **kw: SimpleNamespace(
+        load_daily_panel_from_manifest=load_manifest))
+    monkeypatch.setattr(trade_plan, "build_trade_plan", lambda *args, **kw: {"available": True})
+    stamp = datetime(2026, 12, 24, 18, 35, tzinfo=TZ)
+    frame = pd.DataFrame({"Close": [1.123], "Volume": [100]}, index=pd.to_datetime(["2026-12-17"]))
+    frame.attrs.update(datahub_cache_written_at=stamp.timestamp(), datahub_cache_age_days=3.8)
+    def local(symbol, period, interval, **kwargs):
+        assert (symbol, period, interval) == ("164902", "1y", "1d")
+        assert kwargs == {"adjust": "qfq", "cache_only": True}
+        return frame
+    monkeypatch.setattr(datahub, "kline", local)
+    def check():
+        monitor._build_missing_plans(formal, pool, plans, lambda _: {})
+        return plans["164902"]
+    blocked = check()
+    assert blocked["cache_reason"] == "stale_cache_3.8d"
+    assert blocked["input_bar_date"] == "2026-12-17" and blocked["expected_bar_date"] == "2026-12-25"
+    assert blocked["input_cached_at"] == stamp.isoformat() and blocked["plan_as_of"] is None
+    decision = monitor._holding_decision(pool[0], {"price": 1.123, "price_actionable": True},
+                                         blocked, lambda _: {}, False)
+    assert decision["action"] == "data_insufficient"
+    assert "行情缺失" not in decision["reason"] and "2026-12-17" in decision["reason"]
+    frame.attrs["datahub_cache_age_days"] = 0.5
+    assert not check()["available"]  # Freshly written file with the same old bar.
+    frame.index = pd.to_datetime(["2026-12-25"])
+    frame["Volume"] = 0
+    assert not check()["available"]
+    frame["Volume"] = 100
+    assert check()["available"] and plans["164902"]["plan_as_of"] == "2026-12-25"
+    assert loads == [["164902"]]
+
+
+def test_intraday_http_preserves_large_quote_and_plan_payload_for_gzip_clients(monkeypatch):
+    import gzip
+    import json
+    from starlette.requests import Request
+    from application import runtime
+    from webui.api_server import agent_portfolio_intraday_decision
+
+    snapshot = {"trade_date": "2026-12-28", "status": "degraded",
+                "data_quality": {"requested": 69, "valid": 69, "plan_missing_symbols": ["164902"]},
+                "plans": {"164902": {"available": False, "input_bar_date": "2026-12-17"}},
+                "holdings": [{"symbol": f"600{i:03d}", "reason": "历史记录" * 500} for i in range(54)]}
+    service = PortfolioAccessService(intraday_snapshot_loader=lambda: {"status": "degraded", "data": snapshot})
+    monkeypatch.setattr(runtime, "get_application_services", lambda: SimpleNamespace(portfolio=service))
+    def get(encoding):
+        request = Request({"type": "http", "headers": [(b"accept-encoding", encoding)]})
+        return agent_portfolio_intraday_decision(request)
+    response = get(b"gzip")
+    assert response.headers["content-encoding"] == "gzip" and len(response.body) <= 262144
+    data = json.loads(gzip.decompress(response.body))["data"]
+    assert data["data_quality"] == snapshot["data_quality"]
+    assert data["plans"]["164902"]["input_bar_date"] == "2026-12-17"
+    assert json.loads(get(b"identity").body)["data"] is None
+    assert json.loads(get(b"gzip;q=0, identity").body)["data"] is None

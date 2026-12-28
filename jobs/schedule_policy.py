@@ -1,6 +1,19 @@
-"""统一保存夜间与周末批任务时间，避免调度、Web/MCP 展示和文档口径漂移。"""
+"""统一保存盘中、夜间与周末任务时间，避免调度、Web/MCP 展示和文档口径漂移。"""
 
 from datetime import datetime
+import os
+
+
+def intraday_quote_ttl_minutes() -> int:
+    try:
+        return max(1, int(os.getenv("INTRADAY_QUOTE_STALE_MINUTES", "8")))
+    except ValueError:
+        return 8
+
+
+# 为报价源延迟和任务调度留余量，不延长报价有效期。
+INTRADAY_POLL_MINUTES = min(5, max(1, intraday_quote_ttl_minutes() - 2))
+
 
 # BaoStock 的日线与复权因子不是收盘即完成。盘后数据链统一在这里留出
 # 可见的安全缓冲，避免 jobs_hub、Web 开关页和文档各自维护一套时间。

@@ -42,5 +42,6 @@ coverage 和 as-of。
 ## 调度
 
 固定节点继续使用 `unified_selection`、`morning_portfolio`、`noon_portfolio`、
-`afternoon_portfolio`。新增的 interval job 只负责 20 分钟批量报价和状态变化提醒；它在非交易日、
-09:30–11:30/13:00–15:00 之外（含午休）返回 skipped。
+`afternoon_portfolio`。交易时段默认每 5 分钟批量刷新报价，为 8 分钟的有效期留出调度和取数时间。
+非交易日、午休及交易时段外跳过。固定节点与轮询在共享目录加写锁，保护触发状态和投递回执。
+查询按逐条报价时间重新核对有效性，只更新返回视图。下一轮监控仍以持久化的原始决策为基准。

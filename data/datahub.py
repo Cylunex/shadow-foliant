@@ -1777,6 +1777,15 @@ def latest_daily_bar_date(frame: pd.DataFrame) -> str | None:
     return dates[-1].date().isoformat()
 
 
+def last_bar_traded(frame: pd.DataFrame) -> bool:
+    """A dated but zero-volume fund mark cannot establish a traded daily bar."""
+    try:
+        volume = float(frame["Volume" if "Volume" in frame else "volume"].iloc[-1])
+        return math.isfinite(volume) and volume > 0
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
 def prefetch_kline(code: str, periods=("1y", "6mo", "1mo"), interval: str = "1d",
                    adjust: str = "both", *, expected_day: str | None = None) -> dict:
     """盘后按交易日核对清洗后的末根日线。日期不符则继续路由，保留原缓存时间。"""
@@ -1805,10 +1814,26 @@ def prefetch_kline(code: str, periods=("1y", "6mo", "1mo"), interval: str = "1d"
     # 前复权独立校验，原始行情不能替代前复权数据。
     if adjust in ('qfq', 'both'):
         try:
-            qdf = _route("kline_qfq_prefetch",
-                         [("east_qfq", lambda: _kline_eastmoney(code, base, interval, 'qfq')),
-                          ("sina_qfq", lambda: _kline_sina_qfq(code, base, interval))],
-                         empty=pd.DataFrame(), timeout=10, accept=current)
+            from data.sources._common import is_listed_fund
+            fund_daily = is_listed_fund(code) and interval in ('1d', 'daily', '101')
+            sources = [("east_qfq", lambda: _kline_eastmoney(code, base, interval, 'qfq')),
+                       ("sina_qfq", lambda: _kline_sina_qfq(code, base, interval))]
+            if fund_daily:
+                from data.sources import tencent
+                # The adapter requires qfqday. Never substitute raw prices or live quotes.
+                sources.append(("tencent", lambda: _slice_by_days(
+                    tencent.kline(code, base, interval, adjust='qfq'), _period_days(base))))
+
+            def accept_qfq(frame):
+                clean = _sanitize_kline(frame)
+                day = latest_daily_bar_date(clean)
+                if day:
+                    out["qfq_last_seen"] = max(day, out.get("qfq_last_seen", ""))
+                return ((expected_day is None or day == expected_day)
+                        and (not fund_daily or last_bar_traded(clean)))
+
+            qdf = _route("kline_qfq_prefetch", sources,
+                         empty=pd.DataFrame(), timeout=10, accept=accept_qfq)
             qdf = _sanitize_kline(qdf)
             if isinstance(qdf, pd.DataFrame) and not qdf.empty:
                 for p in periods:
